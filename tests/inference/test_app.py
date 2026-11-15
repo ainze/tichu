@@ -665,3 +665,15 @@ def test_act_answers_honest_out_of_turn_poll(tmp_path, trick_kind):
         assert body["action"]["kind"] in ("Pass", "BombInterrupt"), (difficulty, body)
         if body["action"]["kind"] == "BombInterrupt":
             assert body["action"]["player"] == 3
+
+
+def test_act_accepts_private_state_without_schupfen_given(tmp_path):
+    """v8 (#102): schupfen_given is optional on the wire â€” an existing client
+    that never sends it must still get a 200."""
+    app = create_app(_make_config(tmp_path))
+    client = TestClient(app)
+    state = deal_initial_state(seed=0)
+    blob = private_state_to_json(state.private_view(state.public.current_player))
+    del blob["schupfen_given"]
+    r = client.post("/act", json={"difficulty": "master", "private_state": blob})
+    assert r.status_code == 200, r.text

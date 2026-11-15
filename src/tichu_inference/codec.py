@@ -362,6 +362,12 @@ def private_state_to_json(ps: PrivateState) -> dict:
         "schupfen_received": [
             None if c is None else card_to_id(c) for c in ps.schupfen_received
         ],
+        # v8 (ADR-0046, #102): self-only cards this seat passed [to_next,
+        # to_partner, to_previous]; per-slot null before the exchange resolves.
+        # Optional on decode — clients that omit it get three nulls.
+        "schupfen_given": [
+            None if c is None else card_to_id(c) for c in ps.schupfen_given
+        ],
     }
 
 
@@ -375,11 +381,15 @@ def private_state_from_json(blob: dict, *, require_v7: bool = False) -> PrivateS
             f"got {sorted(blob.keys())}"
         )
     received = blob.get("schupfen_received", (None, None, None))
+    given = blob.get("schupfen_given", (None, None, None))
     return PrivateState(
         player=int(blob["player"]),
         hand=frozenset(id_to_card(i) for i in blob["hand"]),
         public=public_state_from_json(blob["public"], require_v7=require_v7),
         schupfen_received=tuple(
             None if i is None else id_to_card(i) for i in received
+        ),  # type: ignore[arg-type]
+        schupfen_given=tuple(
+            None if i is None else id_to_card(i) for i in given
         ),  # type: ignore[arg-type]
     )
