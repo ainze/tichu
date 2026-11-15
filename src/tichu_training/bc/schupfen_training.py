@@ -15,9 +15,9 @@ Two dataset sources:
   seat — featurised at a synthetic pre-schupfen `GameState` built from
   `parsed_round.start_hands`. `grand_tichu_callers` is populated from
   the parsed round (the calls are public by the time schupfen happens);
-  `tichu_callers` is left empty (Tichu featurises at first-non-pass-play
-  per ADR-0018, so at schupfen time no Tichu calls have been recorded
-  in the pipeline's timeline). Targets are the seat's three schupfen
+  `tichu_callers` holds only non-starter header (pre-schupfen) calls,
+  see `pre_schupfen_tichu_callers` (#105); all other Tichu calls featurise
+  at first-non-pass-play per ADR-0018. Targets are the seat's three schupfen
   cards mapped through `card_slots.card_slot`.
 """
 
@@ -248,6 +248,22 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                 )
 
 
+def pre_schupfen_tichu_callers(parsed_round) -> frozenset[int]:
+    """Seats certainly known to have called Tichu BEFORE the exchange (#105).
+
+    BSW logs a header `Tichu:` line (before `Schupfen:`) for real pre-schupfen
+    calls AND for the round starter's call, which is made after the exchange,
+    just before leading (15% of starter-rounds vs 0.34% for the other seats).
+    The two cannot be told apart for the starter, so the starter is dropped.
+    The starter is the first seat to play or pass in `Rundenverlauf`.
+    """
+    starter = next(
+        (a.player for a in parsed_round.plays if a.kind in ("play", "pass")),
+        None,
+    )
+    return frozenset(s for s in parsed_round.header_tichu_callers if s != starter)
+
+
 def _schupfen_examples_for_round(
     parsed_round,
     *,
@@ -263,9 +279,10 @@ def _schupfen_examples_for_round(
     Featurise moment: synthetic pre-schupfen `GameState` from
     `parsed_round.start_hands`. `grand_tichu_callers` is populated
     (calls are public by schupfen time — round order is Grand-Tichu →
-    Schupfen → Tichu → Tricks). `tichu_callers` is left empty (the
-    pipeline times Tichu calls at first-non-pass-play per ADR-0018,
-    so no Tichu calls are recorded in this featurise moment).
+    Schupfen → Tichu → Tricks). `tichu_callers` holds only the
+    `pre_schupfen_tichu_callers` (#105): non-starter header calls. Every
+    other Tichu call is post-schupfen (the pipeline times those at
+    first-non-pass-play per ADR-0018).
     """
     import dataclasses
 
@@ -274,6 +291,7 @@ def _schupfen_examples_for_round(
     from tichu_training.featurizer import featurize
 
     out: list[SchupfenExample] = []
+    early_callers = pre_schupfen_tichu_callers(parsed_round)
     schupfen_by_seat = {a.player: a for a in parsed_round.schupfen}
     for seat in range(4):
         action = schupfen_by_seat.get(seat)
@@ -298,6 +316,13 @@ def _schupfen_examples_for_round(
             acting_seat=seat,
             scores=start_scores,
         )
+        if early_callers:
+            seat_state = dataclasses.replace(
+                seat_state,
+                public=dataclasses.replace(
+                    seat_state.public, tichu_callers=early_callers,
+                ),
+            )
         private = seat_state.private_view(seat)
         features = featurize(private)
         hand_mask = np.zeros(CARD_SLOTS, dtype=np.float32)

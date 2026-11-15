@@ -21,7 +21,50 @@ small for the in-flight Tichu train/val-split work.
 
 from __future__ import annotations
 
+import random
+
 from tichu_training.bc.call_training import CallExample
+
+
+def grand_caller_order(parsed_round) -> tuple[int, ...]:
+    """The round's Grand Tichu callers in log-line order (the order of the
+    `Grosses Tichu` lines, kept by the parser as `ParsedAction(kind=
+    "grand_tichu")` entries in `plays`), de-duplicated keeping the first
+    occurrence (BSW logs occasionally repeat a seat). Any caller in the
+    `grand_tichu_callers` set without a line is appended in seat order."""
+    order: list[int] = []
+    for action in parsed_round.plays:
+        if action.kind == "grand_tichu" and action.player not in order:
+            order.append(action.player)
+    order.extend(s for s in sorted(parsed_round.grand_tichu_callers) if s not in order)
+    return tuple(order)
+
+
+def visible_grand_callers(
+    order: tuple[int, ...], seat: int, *, game_id: str, round_index: int,
+) -> frozenset[int]:
+    """The Grand Tichu callers `seat` sees at its own Grand Tichu decision
+    (#103), given the round's de-duplicated caller `order`.
+
+    * A **caller** sees the callers listed before its own line.
+    * A **non-caller** has no line, so its decision time is unknown. It is
+      placed at a uniformly random slot among the k+1 positions of the k-caller
+      order and sees the callers before that slot. The slot is seeded from
+      (game_id, round_index, seat), so rows are reproducible.
+
+    Why not "a non-caller sees ALL callers": it makes what a row sees depend on
+    its label. Non-callers would always see every caller, callers only the
+    earlier ones, so a visible caller would predict "decline" even when no seat
+    reacts to anyone. In a seeded null simulation (independent calls at p=0.08,
+    random log order) that rule gave P(call | opponent call visible) = 0.042 vs
+    0.087 otherwise, a fabricated opponent-call effect. The random slot gives
+    0.080 vs 0.080. Under a real effect the random slot can only attenuate it
+    (some non-callers are shown fewer callers than they actually saw); it never
+    invents one."""
+    if seat in order:
+        return frozenset(order[:order.index(seat)])
+    rng = random.Random(f"grand-slot:{game_id}:{round_index}:{seat}")
+    return frozenset(order[:rng.randint(0, len(order))])
 
 
 def grand_tichu_examples_for_round(
@@ -40,11 +83,16 @@ def grand_tichu_examples_for_round(
     the Grand Tichu decision is "me" (ADR-0046 point 2), matching the rollout
     and `play_full_round`. `game_id`/`round_id` flow onto each example
     (game-level split key + bundle provenance). `start_scores` is the game
-    score at the start of the round (#104)."""
+    score at the start of the round (#104).
+
+    `grand_tichu_callers` is the callers this seat saw before deciding, per
+    `visible_grand_callers` (#103): earlier lines for a caller, a seeded random
+    slot for a non-caller. Never the seat's own call (that is the label)."""
     from tichu_engine.state import GameState, PublicState, Trick
     from tichu_training.featurizer import featurize
 
     callers = parsed_round.grand_tichu_callers
+    order = grand_caller_order(parsed_round)
     out: list[CallExample] = []
     for seat in range(4):
         public = PublicState(
@@ -53,6 +101,9 @@ def grand_tichu_examples_for_round(
             scores=start_scores,
             trick=Trick.empty(),
             pending_decision=None,
+            grand_tichu_callers=visible_grand_callers(
+                order, seat, game_id=game_id, round_index=parsed_round.round_index,
+            ),
         )
         state = GameState(hands=parsed_round.pre_deal_hands, public=public)
         private = state.private_view(seat)
