@@ -213,9 +213,10 @@ def test_caller_rows_agree_with_eval_and_rollout_grand_states():
     Tichu decision: a caller's row shows exactly the callers declared before it.
     With the log in seat order (how `_ask_grand` / `_solicit_grand` ask), each
     calling seat's training row equals the featurized state the runners build."""
+    # The rollout builds its Grand Tichu state with the same shared builder.
+    from tichu_engine.state import grand_tichu_decision_state
     from tichu_eval.play_full import _ask_grand
     from tichu_training.featurizer import featurize
-    from tichu_training.ppo.rollout import _grand_state
 
     callers = (0, 1, 3)  # seat order; 3 called over partner 1 (eval asks anyway)
     rows = _grand_rows(callers)
@@ -235,8 +236,9 @@ def test_caller_rows_agree_with_eval_and_rollout_grand_states():
     )
     for seat in callers:
         eval_state = seen_states[seat]
-        rollout_state = _grand_state(
-            prefixes, seat, frozenset(c for c in callers if c < seat),
+        rollout_state = grand_tichu_decision_state(
+            prefixes, seat,
+            grand_tichu_callers=frozenset(c for c in callers if c < seat),
         )
         assert eval_state.public.grand_tichu_callers == \
             rollout_state.public.grand_tichu_callers

@@ -21,7 +21,7 @@ from typing import NamedTuple, Protocol, Sequence
 from tichu_engine.engine import step
 from tichu_engine.legality import ConcreteAction, Pass, bomb_window_queue, legal_actions
 from tichu_engine.state import (
-    GameState, MahjongWishPending, PublicState, SchupfenPending, Trick,
+    GameState, MahjongWishPending, SchupfenPending, grand_tichu_decision_state,
 )
 from tichu_ml.agent import Agent
 from tichu_ml.rule_agent import RuleAgent
@@ -429,7 +429,8 @@ def _solicit_grand(
             seen = callers[id(run)]
             if (seat + 2) % _NUM_PLAYERS in seen:
                 continue
-            grand_state = _grand_state(prefixes, seat, seen)
+            grand_state = grand_tichu_decision_state(
+                prefixes, seat, grand_tichu_callers=frozenset(seen))
             items.append((run, grand_state.private_view(seat), grand_state))
         if not items:
             continue
@@ -497,23 +498,6 @@ def _maybe_solicit_tichu(
             hands=run.state.hands,
             public=replace(run.state.public, tichu_callers=callers),
         )
-
-
-def _grand_state(grand_prefixes: Sequence, seat: int, callers=frozenset()) -> GameState:
-    """The synthetic (8,8,8,8) deal-time state `seat` decides its Grand-Tichu
-    Call on, with the Grand callers already asked. `current_player` is the asked
-    seat: at v8 the Seat To Act there is "me" (ADR-0046 point 2)."""
-    hands = tuple(frozenset(p) for p in grand_prefixes)
-    return GameState(
-        hands=hands,
-        public=PublicState(
-            current_player=seat,
-            hand_sizes=tuple(len(h) for h in hands),
-            scores=(0, 0),
-            trick=Trick.empty(),
-            grand_tichu_callers=frozenset(callers),
-        ),
-    )
 
 
 def _calls(agent: Agent, private_state, kind: str) -> bool:

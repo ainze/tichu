@@ -19,7 +19,7 @@ Phoenix substitution rank is inferred when ambiguous:
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable
+from typing import Callable, Container, Iterable, Iterator
 
 from tichu_engine.cards import MAHJONG, PHOENIX
 from tichu_engine.combinations import CardOrSpecial
@@ -45,7 +45,9 @@ from tichu_engine.state import (
     SchupfenPending,
     Trick,
 )
-from tichu_training.bsw.records import ParsedAction, ParsedRound
+from tichu_training.bsw.records import (
+    ParsedAction, ParsedGame, ParsedRound, rounds_with_start_scores,
+)
 
 
 @dataclass
@@ -89,6 +91,26 @@ class ReplayResult:
             return None
         final = self.final_state.public.scores
         return (final[0] - self.start_scores[0], final[1] - self.start_scores[1])
+
+
+def replay_game(
+    game: ParsedGame,
+    *,
+    only_rounds: Container[int] | None = None,
+    early_stop: Callable[["ReplayResult"], bool] | None = None,
+) -> Iterator[tuple[ParsedRound, tuple[int, int], ReplayResult]]:
+    """Replay each round of `game` from its round-start game score (#104).
+
+    Yields `(parsed_round, start_scores, replay)`. `only_rounds` (round indices)
+    skips the others before replaying them; `early_stop` is `replay_round`'s.
+    The shared loop for every consumer that replays a whole game, so a round is
+    never replayed from 0-0 by accident."""
+    for parsed_round, start in rounds_with_start_scores(game):
+        if only_rounds is not None and parsed_round.round_index not in only_rounds:
+            continue
+        yield parsed_round, start, replay_round(
+            parsed_round, early_stop=early_stop, start_scores=start,
+        )
 
 
 def replay_round(

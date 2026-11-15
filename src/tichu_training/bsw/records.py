@@ -11,6 +11,7 @@ score consistency.
 """
 
 from dataclasses import dataclass, field
+from typing import Iterator
 
 from tichu_engine.combinations import CardOrSpecial
 
@@ -96,3 +97,43 @@ def round_start_scores(game: ParsedGame) -> tuple[tuple[int, int], ...]:
         t0 += r.ergebnis[0]
         t1 += r.ergebnis[1]
     return tuple(out)
+
+
+def rounds_with_start_scores(
+    game: ParsedGame,
+) -> Iterator[tuple[ParsedRound, tuple[int, int]]]:
+    """Each round of `game` with the game score at its start (`round_start_scores`).
+
+    The one pairing every per-round consumer (BC rows, call / schupfen rows, the
+    eval replays) uses, so none of them replays a round from 0-0 by accident."""
+    return zip(game.rounds, round_start_scores(game))
+
+
+def grand_caller_order(parsed_round: ParsedRound) -> tuple[int, ...]:
+    """The round's Grand Tichu callers in log-line order (the order of the
+    `Grosses Tichu` lines, kept by the parser as `ParsedAction(kind=
+    "grand_tichu")` entries in `plays`), de-duplicated keeping the first
+    occurrence (BSW logs occasionally repeat a seat). Any caller in the
+    `grand_tichu_callers` set without a line is appended in seat order."""
+    order: list[int] = []
+    for action in parsed_round.plays:
+        if action.kind == "grand_tichu" and action.player not in order:
+            order.append(action.player)
+    order.extend(s for s in sorted(parsed_round.grand_tichu_callers) if s not in order)
+    return tuple(order)
+
+
+def pre_schupfen_tichu_callers(parsed_round: ParsedRound) -> frozenset[int]:
+    """Seats certainly known to have called Tichu BEFORE the exchange (#105).
+
+    BSW logs a header `Tichu:` line (before `Schupfen:`) for real pre-schupfen
+    calls AND for the round starter's call, which is made after the exchange,
+    just before leading (15% of starter-rounds vs 0.34% for the other seats).
+    The two cannot be told apart for the starter, so the starter is dropped.
+    The starter is the first seat to play or pass in `Rundenverlauf`.
+    """
+    starter = next(
+        (a.player for a in parsed_round.plays if a.kind in ("play", "pass")),
+        None,
+    )
+    return frozenset(s for s in parsed_round.header_tichu_callers if s != starter)

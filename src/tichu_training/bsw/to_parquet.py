@@ -46,9 +46,9 @@ from tichu_training.action_space import ACTION_SPACE_VERSION
 from tichu_training.bc.dataset import BCExample, _KIND_TO_DECISION_TYPE
 from tichu_training.bsw.parser import parse_tch
 from tichu_training.bsw.records import (
-    ParsedAction, ParsedGame, ParsedRound, game_team_totals, round_start_scores,
+    ParsedAction, ParsedGame, ParsedRound, game_team_totals,
 )
-from tichu_training.bsw.replay import ReplayResult, replay_round
+from tichu_training.bsw.replay import ReplayResult, replay_game
 from tichu_training.featurizer import FEATURIZER_VERSION
 
 
@@ -230,10 +230,9 @@ def _process_game(
     want_calls = "calls" in bundle_tasks
     want_schupfen = "schupfen" in bundle_tasks
     want_belief = "belief" in bundle_tasks
-    for parsed_round, start in zip(game.rounds, round_start_scores(game)):
-        # #104: replay from the game's running total, so every row of the
-        # round featurises the real round-start game score.
-        replay = replay_round(parsed_round, start_scores=start)
+    # #104: each round replays from the game's running total, so every row of
+    # the round featurises the real round-start game score.
+    for parsed_round, start, replay in replay_game(game):
         rounds_total += 1
         failure = _classify_round_failure(game_id, parsed_round, replay)
         if failure is not None:

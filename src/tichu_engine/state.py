@@ -296,7 +296,7 @@ def schupfen_start_state(
     *,
     grand_tichu_callers: frozenset[int] = frozenset(),
     acting_seat: int = 0,
-    scores: tuple[int, int] = (0, 0),
+    start_scores: tuple[int, int] = (0, 0),
 ) -> GameState:
     """The canonical round-start state at the Schupfen Decision.
 
@@ -310,17 +310,46 @@ def schupfen_start_state(
     Block) take their defaults, which is correct: nothing has been played.
 
     `acting_seat` sets `current_player`, which the engine advances through the
-    seats during Schupfen — the featurizer one-hots it at an ABSOLUTE slot, so a
-    training emitter MUST pin it to the seat it is featurising.
+    seats during Schupfen. At v8 the featurizer encodes it as the Seat To Act
+    relative to the acting seat (ADR-0046), so a training emitter MUST set it to
+    the seat it is featurising, or every row would read "someone else to act".
 
-    `scores` is the game score at the start of this round (#104); default 0-0.
+    `start_scores` is the game score at the start of this round (#104); default 0-0.
     """
     public = PublicState(
         current_player=acting_seat,
         hand_sizes=tuple(len(h) for h in hands),  # type: ignore[arg-type]
-        scores=scores,
+        scores=start_scores,
         trick=Trick.empty(),
         pending_decision=SchupfenPending(submitted=(None, None, None, None)),
         grand_tichu_callers=grand_tichu_callers,
     )
     return GameState(hands=tuple(hands), public=public)
+
+
+def grand_tichu_decision_state(
+    hands: tuple[frozenset[CardOrSpecial], ...],
+    seat: int,
+    *,
+    grand_tichu_callers: frozenset[int] = frozenset(),
+    start_scores: tuple[int, int] = (0, 0),
+) -> GameState:
+    """The synthetic deal-time state `seat` decides its Grand Tichu Call on.
+
+    ONE definition shared by BC row emission (`bc.call_emit`), the co-train
+    rollout, `play_full_round` and the human drift reference, so training and the
+    runners cannot drift apart. `hands` are the four 8-card pre-deal hands.
+    `current_player` is `seat`: at v8 the Seat To Act at this decision is "me"
+    (ADR-0046 point 2). `grand_tichu_callers` are the callers `seat` sees before
+    deciding; `start_scores` is the game score at the start of the round (#104).
+    No pending decision: the engine has no Grand Tichu phase.
+    """
+    hands = tuple(frozenset(h) for h in hands)
+    public = PublicState(
+        current_player=seat,
+        hand_sizes=tuple(len(h) for h in hands),  # type: ignore[arg-type]
+        scores=start_scores,
+        trick=Trick.empty(),
+        grand_tichu_callers=frozenset(grand_tichu_callers),
+    )
+    return GameState(hands=hands, public=public)

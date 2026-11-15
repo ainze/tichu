@@ -235,8 +235,8 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                 continue
             sw = _sample_weight_for(stem, self.recency_cutoff_game_id, self.recency_weight)
             valid_rounds = self._manifest[stem]
-            from tichu_training.bsw.records import round_start_scores
-            for parsed_round, start in zip(game.rounds, round_start_scores(game)):
+            from tichu_training.bsw.records import rounds_with_start_scores
+            for parsed_round, start in rounds_with_start_scores(game):
                 if parsed_round.round_index not in valid_rounds:
                     continue
                 yield from _schupfen_examples_for_round(
@@ -246,22 +246,6 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                     sample_weight=sw,
                     start_scores=start,
                 )
-
-
-def pre_schupfen_tichu_callers(parsed_round) -> frozenset[int]:
-    """Seats certainly known to have called Tichu BEFORE the exchange (#105).
-
-    BSW logs a header `Tichu:` line (before `Schupfen:`) for real pre-schupfen
-    calls AND for the round starter's call, which is made after the exchange,
-    just before leading (15% of starter-rounds vs 0.34% for the other seats).
-    The two cannot be told apart for the starter, so the starter is dropped.
-    The starter is the first seat to play or pass in `Rundenverlauf`.
-    """
-    starter = next(
-        (a.player for a in parsed_round.plays if a.kind in ("play", "pass")),
-        None,
-    )
-    return frozenset(s for s in parsed_round.header_tichu_callers if s != starter)
 
 
 def _schupfen_examples_for_round(
@@ -287,6 +271,7 @@ def _schupfen_examples_for_round(
     import dataclasses
 
     from tichu_engine.state import schupfen_start_state
+    from tichu_training.bsw.records import pre_schupfen_tichu_callers
     from tichu_training.card_slots import card_slot
     from tichu_training.featurizer import featurize
 
@@ -297,16 +282,16 @@ def _schupfen_examples_for_round(
         action = schupfen_by_seat.get(seat)
         if action is None:
             continue   # malformed round; skip
-        # current_player MUST equal the acting seat to match inference. The
-        # featurizer one-hots current_player AND grand_tichu_callers at ABSOLUTE
-        # slots, so the head can only localise the caller relative to itself via
-        # (grand_caller - current_player) % 4 — e.g. to learn "the caller is my
-        # partner". The engine advances current_player through the seats during
-        # schupfen (engine._apply_schupfen), so the served state at seat S's turn
-        # has current_player == S. Pinning it to 0 here made that relationship
-        # unlearnable for seats 1..3 (3/4 of examples): the head could not tell
-        # "partner called" from "opponent called" and collapsed to "any grand
-        # call -> give Dog to partner". See tests/.../test_schupfen_training.py.
+        # current_player MUST equal the acting seat to match inference: the
+        # engine advances current_player through the seats during schupfen
+        # (engine._apply_schupfen), so the served state at seat S's turn has
+        # current_player == S. At v8 the featurizer encodes it, and the Grand
+        # Tichu callers, relative to the acting seat (ADR-0046), so any other
+        # value would read "someone else to act". History: when these slots
+        # were absolute (pre-v8), pinning it to 0 made "partner called" vs
+        # "opponent called" unlearnable for seats 1..3 and the head collapsed to
+        # "any grand call -> give Dog to partner" (a3438f9). See
+        # tests/.../test_schupfen_training.py.
         # v7 (ADR-0044): built by the ENGINE's own round-start constructor, not
         # a hand-maintained literal, so a new PublicState field cannot silently
         # default differently here than at inference.
@@ -314,7 +299,7 @@ def _schupfen_examples_for_round(
             parsed_round.start_hands,
             grand_tichu_callers=parsed_round.grand_tichu_callers,
             acting_seat=seat,
-            scores=start_scores,
+            start_scores=start_scores,
         )
         if early_callers:
             seat_state = dataclasses.replace(

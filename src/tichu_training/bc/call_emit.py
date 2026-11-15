@@ -24,20 +24,7 @@ from __future__ import annotations
 import random
 
 from tichu_training.bc.call_training import CallExample
-
-
-def grand_caller_order(parsed_round) -> tuple[int, ...]:
-    """The round's Grand Tichu callers in log-line order (the order of the
-    `Grosses Tichu` lines, kept by the parser as `ParsedAction(kind=
-    "grand_tichu")` entries in `plays`), de-duplicated keeping the first
-    occurrence (BSW logs occasionally repeat a seat). Any caller in the
-    `grand_tichu_callers` set without a line is appended in seat order."""
-    order: list[int] = []
-    for action in parsed_round.plays:
-        if action.kind == "grand_tichu" and action.player not in order:
-            order.append(action.player)
-    order.extend(s for s in sorted(parsed_round.grand_tichu_callers) if s not in order)
-    return tuple(order)
+from tichu_training.bsw.records import grand_caller_order
 
 
 def visible_grand_callers(
@@ -88,24 +75,20 @@ def grand_tichu_examples_for_round(
     `grand_tichu_callers` is the callers this seat saw before deciding, per
     `visible_grand_callers` (#103): earlier lines for a caller, a seeded random
     slot for a non-caller. Never the seat's own call (that is the label)."""
-    from tichu_engine.state import GameState, PublicState, Trick
+    from tichu_engine.state import grand_tichu_decision_state
     from tichu_training.featurizer import featurize
 
     callers = parsed_round.grand_tichu_callers
     order = grand_caller_order(parsed_round)
     out: list[CallExample] = []
     for seat in range(4):
-        public = PublicState(
-            current_player=seat,
-            hand_sizes=(8, 8, 8, 8),
-            scores=start_scores,
-            trick=Trick.empty(),
-            pending_decision=None,
+        state = grand_tichu_decision_state(
+            parsed_round.pre_deal_hands, seat,
             grand_tichu_callers=visible_grand_callers(
                 order, seat, game_id=game_id, round_index=parsed_round.round_index,
             ),
+            start_scores=start_scores,
         )
-        state = GameState(hands=parsed_round.pre_deal_hands, public=public)
         private = state.private_view(seat)
         features = featurize(private)
         handle = parsed_round.handles[seat]

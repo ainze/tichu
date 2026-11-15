@@ -14,7 +14,7 @@ from tichu_engine.legality import ConcreteAction
 from tichu_engine.state import PrivateState
 from tichu_ml.agent import Agent
 from tichu_training.bsw.records import ParsedAction, ParsedGame
-from tichu_training.bsw.replay import replay_round
+from tichu_training.bsw.replay import replay_game
 
 
 _PARSED_KIND_TO_DECISION_TYPE: dict[str, str] = {
@@ -94,8 +94,8 @@ def decisions_from_game(parsed_game: ParsedGame) -> Iterator[EvalDecision]:
     decision (skipping Tichu/Grand-Tichu calls and phantom passes the parser
     emits but the engine doesn't step through).
     """
-    for parsed_round in parsed_game.rounds:
-        result = replay_round(parsed_round)
+    # Each round replays from its round-start game score (#104), as the BC rows do.
+    for _parsed_round, _start, result in replay_game(parsed_game):
         for (parsed, engine_action), state in zip(
             result.decisions, result.pre_decision_states
         ):

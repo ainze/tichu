@@ -24,9 +24,8 @@ from tichu_engine.state import (
     DragonGivePending,
     GameState,
     MahjongWishPending,
-    PublicState,
     SchupfenPending,
-    Trick,
+    grand_tichu_decision_state,
 )
 from tichu_ml.agent import Agent
 
@@ -304,20 +303,10 @@ def _ask_grand(
     live client does. That is what lets MLAgent decline a grand over its
     partner's. `current_player` is the asked seat: at v8 the Seat To Act at the
     Grand Tichu decision is "me" (ADR-0046 point 2)."""
-    hands = tuple(frozenset(p) for p in grand_prefixes)
-    base = PublicState(
-        current_player=0,
-        hand_sizes=tuple(len(h) for h in hands),
-        scores=(0, 0),
-        trick=Trick.empty(),
-    )
     callers: set[int] = set()
     for seat in range(4):
-        grand_state = GameState(
-            hands=hands,
-            public=replace(base, current_player=seat,
-                           grand_tichu_callers=frozenset(callers)),
-        )
+        grand_state = grand_tichu_decision_state(
+            grand_prefixes, seat, grand_tichu_callers=frozenset(callers))
         called = _calls(agents[seat], grand_state.private_view(seat), "grand")
         if decision_observer is not None:
             decision_observer(seat, "grand", grand_state, called)
