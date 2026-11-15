@@ -225,16 +225,60 @@ def test_greedy_gate_fills_both_opponents_in_a_single_eval(tmp_path):
 
 # --- extra_opponents: FIXED external models the candidate must ALSO beat -------------
 
-def _write_rollout_opponent(path):
+def _write_rollout_opponent(path, *, stamp=True, feature_dim=_D):
     """A fixed external opponent in rollout-weights format ({"models": {net: sd}}),
-    test arch — what `extra_opponents[*].path` points at (e.g. a shipped champion)."""
+    test arch — what `extra_opponents[*].path` points at (e.g. a shipped champion).
+    Stamped with this run's featurizer version unless `stamp=False` (a legacy,
+    pre-v8 file)."""
+    from tichu_training.featurizer import FEATURIZER_VERSION
+
+    d = feature_dim
     models = {
-        "play": BCModel(_D, skill_buckets=10, **_MODEL),
-        "schupfen": SchupfenNetwork(_D, skill_dim=8, hidden=16),
-        "tichu": TichuCallNetwork(_D, skill_dim=8, hidden=16),
-        "grand": GrandTichuCallNetwork(_D, skill_dim=8, hidden=16),
+        "play": BCModel(d, skill_buckets=10, **_MODEL),
+        "schupfen": SchupfenNetwork(d, skill_dim=8, hidden=16),
+        "tichu": TichuCallNetwork(d, skill_dim=8, hidden=16),
+        "grand": GrandTichuCallNetwork(d, skill_dim=8, hidden=16),
     }
-    torch.save({"models": {k: m.state_dict() for k, m in models.items()}}, str(path))
+    state = {"models": {k: m.state_dict() for k, m in models.items()}}
+    if stamp:
+        state["featurizer_version"] = FEATURIZER_VERSION
+    torch.save(state, str(path))
+
+
+def test_an_unstamped_extra_opponent_fails_at_setup(tmp_path):
+    # ADR-0046 point 9: an unstamped file is pre-v8 and is never loaded as current;
+    # the check runs at setup, before any training, and names both versions.
+    import pytest
+    from tichu_training.featurizer import FEATURIZER_VERSION
+    from tichu_training.ppo.opponent_files import OpponentVersionError
+
+    config = _greedy_config(tmp_path, threshold=-1e9)
+    opp_path = tmp_path / "legacy_opponent.pt"
+    _write_rollout_opponent(opp_path, stamp=False)
+    config["promotion_gate"]["extra_opponents"] = [{"name": "legacy", "path": str(opp_path)}]
+
+    with pytest.raises(OpponentVersionError, match=FEATURIZER_VERSION):
+        run_cotrain_training(config, progress=False)
+    assert not (Path(config["run_dir"]) / "ppo_log.csv").exists()
+
+
+def test_a_declared_v7_extra_opponent_is_scored_by_the_greedy_gate(tmp_path):
+    # The same legacy file, declared `featurizer: v7` and kept out of the rollout,
+    # is a gate-only opponent: rebuilt at the v7 width and scored every window.
+    from tichu_training import featurizer_v7_frozen
+
+    torch.manual_seed(0)
+    config = _greedy_config(tmp_path, threshold=-1e9)
+    opp_path = tmp_path / "served_v7.pt"
+    _write_rollout_opponent(opp_path, stamp=False,
+                            feature_dim=featurizer_v7_frozen.FEATURIZER_OUTPUT_DIM)
+    config["promotion_gate"]["extra_opponents"] = [
+        {"name": "served", "path": str(opp_path), "featurizer": "v7", "rollout": False}]
+
+    run_cotrain_training(config, progress=False)
+
+    rows = _gate_rows(Path(config["run_dir"]))
+    assert rows and {r["opponent"] for r in rows} == {"champion", "served"}
 
 
 def test_extra_opponents_adds_a_third_fixed_opponent_to_the_beat_all_gate(tmp_path):

@@ -305,6 +305,15 @@ class MLAgent(Agent):
             (private_state.player + 2) % 4 in private_state.public.grand_tichu_callers
         ):
             return False
+        # Pre-v8 Grand Tichu nets were trained (and gate-evaluated) with
+        # `current_player` pinned to 0 at this decision; v8 dropped the pin
+        # (Seat To Act = "me", ADR-0046 point 2). Restore it for a frozen
+        # older featurizer only, so a v7 gate opponent behaves as it did.
+        if kind == "grand" and self._fz.FEATURIZER_VERSION != _DEFAULT_FEATURIZER.FEATURIZER_VERSION:
+            private_state = dataclasses.replace(
+                private_state,
+                public=dataclasses.replace(private_state.public, current_player=0),
+            )
         try:
             logits = self._run(module, private_state)
             if not _is_finite(logits):
