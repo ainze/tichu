@@ -379,16 +379,19 @@ def build_offline_agent(*, theta_o_dir, arch: dict | None = None,
     )
 
 
-def build_export_agent(*, export_dir, skill_decile: int = 9):
+def build_export_agent(*, export_dir, skill_decile: int = 9, featurizer=None):
     """The ship-bar opponent: a plain MLAgent over a TorchScript export dir
-    (iter_06225's `policy.pt` + standalone nets)."""
+    (iter_06225's `policy.pt` + standalone nets). `featurizer` injects an older
+    featurizer for an older export (e.g. `featurizer_v7_frozen`, ADR-0046);
+    None = the live one."""
     from tichu_inference.ml_agent import MLAgent
 
     d = Path(export_dir)
+    extra = {} if featurizer is None else {"featurizer": featurizer}
     return MLAgent(
         d / "policy.pt", skill_decile=skill_decile,
         schupfen_path=d / "schupfen.pt", tichu_call_path=d / "tichu_call.pt",
-        grand_call_path=d / "grand_tichu_call.pt",
+        grand_call_path=d / "grand_tichu_call.pt", **extra,
     )
 
 

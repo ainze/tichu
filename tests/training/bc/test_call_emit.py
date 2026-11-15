@@ -43,3 +43,26 @@ def test_tichu_extraction_is_invariant_to_replay_truncation():
                 assert a.sample_weight == b.sample_weight
             seen_rounds += 1
     assert seen_rounds > 0, "no validated rounds in sample data — fixture broken"
+
+
+def test_grand_rows_are_featurized_with_seat_to_act_me():
+    """ADR-0046 point 2: each seat's Grand Tichu row has Seat To Act = "me"
+    (the v7-era `current_player=0` pin is gone), and its own 8 cards."""
+    from tichu_engine.state import GameState, PublicState, Trick
+    from tichu_training.bc.call_emit import grand_tichu_examples_for_round
+    from tichu_training.featurizer import SECTION_DIMS, SECTION_OFFSETS, featurize
+
+    tch = sorted(_SAMPLES.glob("*.tch"))[0]
+    rnd = parse_tch(tch.read_bytes().decode("utf-8"), game_id=tch.stem).rounds[0]
+    examples = grand_tichu_examples_for_round(
+        rnd, skill_lookup={}, neutral_decile=10, sample_weight=1.0,
+    )
+    off, dim = SECTION_OFFSETS["seat_to_act"], SECTION_DIMS["seat_to_act"]
+    for seat, ex in enumerate(examples):
+        np.testing.assert_array_equal(ex.features[off:off + dim], [1, 0, 0, 0])
+        hands = tuple(frozenset(h) for h in rnd.pre_deal_hands)
+        expected = featurize(GameState(hands=hands, public=PublicState(
+            current_player=seat, hand_sizes=(8, 8, 8, 8), scores=(0, 0),
+            trick=Trick.empty(),
+        )).private_view(seat))
+        np.testing.assert_array_equal(ex.features, expected)

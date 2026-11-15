@@ -12,17 +12,27 @@ what the original returned on its v6 prefix. Comparing weight tensors instead
 would pass while the column PERMUTATION was wrong — and it is easy to get wrong,
 because the pre-projection layout is `[features, skill_emb]`, so v6's skill
 columns sit at 591:655 and must move to 824:888.
+
+v8 (ADR-0046) is non-additive, so widening ends at v7 and refuses a v8 target.
 """
 
+import pytest
 import torch
 
 from tichu_training.bc.call_model import TichuCallNetwork
 from tichu_training.bc.heads import BCModel
 from tichu_training.bc.schupfen_model import SchupfenNetwork
-from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM
 from tichu_training.widen import widen_to_current_featurizer
 
 V6_DIM = 591
+# Net Widening is only valid into an ADDITIVE layout, so its one target is v7.
+# v8 is non-additive (ADR-0046) and is refused.
+FEATURIZER_OUTPUT_DIM = 824
+
+
+def _widen(old, new):
+    return widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM,
+                                       target_featurizer_version="v7")
 
 
 def _v7_vector_from(v6: torch.Tensor) -> torch.Tensor:
@@ -42,7 +52,7 @@ def test_widened_call_network_is_function_identical():
         expected = old(features, skill)
 
     new = TichuCallNetwork(FEATURIZER_OUTPUT_DIM, skill_dim=8, hidden=16)
-    widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM)
+    _widen(old, new)
     new.eval()
     with torch.no_grad():
         got = new(_v7_vector_from(features), skill)
@@ -60,7 +70,7 @@ def test_widened_schupfen_network_is_function_identical():
         expected = old(features, skill)
 
     new = SchupfenNetwork(FEATURIZER_OUTPUT_DIM, skill_dim=8, hidden=16)
-    widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM)
+    _widen(old, new)
     new.eval()
     with torch.no_grad():
         got = new(_v7_vector_from(features), skill)
@@ -81,7 +91,7 @@ def test_widened_bc_model_is_function_identical():
         expected = old(features, skill)["play"]
 
     new = BCModel(feature_dim=FEATURIZER_OUTPUT_DIM, **kw)
-    widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM)
+    _widen(old, new)
     new.eval()
     with torch.no_grad():
         got = new(_v7_vector_from(features), skill)["play"]
@@ -105,7 +115,7 @@ def test_widening_into_a_mask_consuming_model_zeroes_the_mask_columns():
         expected = old(features, skill)["play"]
 
     new = BCModel(feature_dim=FEATURIZER_OUTPUT_DIM, use_legal_mask=True, **kw)
-    widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM)
+    _widen(old, new)
     new.eval()
 
     from tichu_training.bc.decision_types import HEAD_LOGIT_DIMS
@@ -114,3 +124,18 @@ def test_widening_into_a_mask_consuming_model_zeroes_the_mask_columns():
         with torch.no_grad():
             got = new(_v7_vector_from(features), skill, mask)["play"]
         torch.testing.assert_close(got, expected)
+
+
+def test_widening_refuses_a_non_additive_target():
+    """ADR-0046: v8 permutes inputs per acting seat, which no zero-padded weight
+    surgery reproduces. The default target is the live (v8) featurizer, and
+    asking for it must fail loudly instead of building a silently wrong net."""
+    from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM as V8_DIM
+
+    old = TichuCallNetwork(V6_DIM, skill_dim=8, hidden=16)
+    new = TichuCallNetwork(V8_DIM, skill_dim=8, hidden=16)
+    with pytest.raises(ValueError, match="additive"):
+        widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM)
+    with pytest.raises(ValueError, match="additive"):
+        widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM,
+                                    target_featurizer_version="v8")

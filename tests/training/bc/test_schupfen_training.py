@@ -111,8 +111,8 @@ def _build_parsed_round(*, grand_callers, tichu_callers, seat0_pass):
     )
 
 
-def _current_player_section(features):
-    """Extract the 4-dim current_player one-hot section from a feature vector."""
+def _seat_to_act_section(features):
+    """Extract the 4-dim Seat To Act one-hot (v8; v7's `current_player`)."""
     offset = sum(
         v for k, v in SECTION_DIMS.items()
         if k in ("own_hand", "hand_sizes", "team_scores", "round_points",
@@ -176,29 +176,28 @@ def test_per_round_features_encode_grand_tichu_callers_and_leave_tichu_callers_e
     )
     examples = _schupfen_examples_for_round(parsed, skill_lookup={}, neutral_decile=10,
                                             sample_weight=1.0)
-    for ex in examples:
+    for seat, ex in enumerate(examples):
         grand_sec = _grand_tichu_callers_section(ex.features)
         tichu_sec = _tichu_callers_section(ex.features)
-        # grand-tichu callers populated as {1, 2}
-        assert grand_sec[0] == 0.0
-        assert grand_sec[1] == 1.0
-        assert grand_sec[2] == 1.0
-        assert grand_sec[3] == 0.0
+        # grand-tichu callers {1, 2}, seat-relative (v8, ADR-0046)
+        expected = np.zeros(4, dtype=np.float32)
+        for caller in (1, 2):
+            expected[(caller - seat) % 4] = 1.0
+        np.testing.assert_array_equal(grand_sec, expected)
         # tichu callers ALL zero — empty by design
         assert (tichu_sec == 0.0).all(), (
             "tichu_callers must be empty at schupfen time (ADR-0018)"
         )
 
 
-def test_per_round_current_player_matches_acting_seat():
+def test_per_round_seat_to_act_is_me():
     """Regression: current_player MUST equal the acting seat in each emitted
-    example. The featurizer one-hots current_player and grand_tichu_callers at
-    ABSOLUTE slots, so the head can only localise the caller relative to itself
-    via (grand_caller - current_player) % 4. The engine advances current_player
-    through the seats during schupfen, so at seat S's turn the served state has
-    current_player == S. Pinning it to 0 (the original bug) made "is the caller
-    my partner?" unlearnable for seats 1..3, collapsing the head to "any grand
-    call -> give the Dog to partner" regardless of who actually called."""
+    example, so the v8 Seat To Act section reads "me" for every seat. The
+    engine advances current_player through the seats during schupfen, so at
+    seat S's turn the served state has current_player == S. Pinning it to 0
+    (the original v6 bug) made "is the caller my partner?" unlearnable for
+    seats 1..3, collapsing the head to "any grand call -> give the Dog to
+    partner" regardless of who actually called."""
     parsed = _build_parsed_round(
         grand_callers={0},   # partner of seat 2; an opponent of seats 1 and 3
         tichu_callers=set(),
@@ -208,11 +207,10 @@ def test_per_round_current_player_matches_acting_seat():
                                             sample_weight=1.0)
     assert len(examples) == 4
     for seat, ex in enumerate(examples):  # seat ordering preserved by the emitter
-        cp_sec = _current_player_section(ex.features)
-        expected = np.zeros(4, dtype=np.float32)
-        expected[seat] = 1.0
+        cp_sec = _seat_to_act_section(ex.features)
+        expected = np.array([1, 0, 0, 0], dtype=np.float32)
         assert (cp_sec == expected).all(), (
-            f"seat {seat}: current_player one-hot {cp_sec} != expected {expected}; "
+            f"seat {seat}: seat_to_act one-hot {cp_sec} != expected {expected}; "
             "training/inference skew on current_player would return"
         )
 
@@ -254,6 +252,8 @@ def test_per_round_features_match_the_engines_own_schupfen_state():
             example.features, expected,
             err_msg=f"seat {seat} features diverge from the engine's own state",
         )
-        # And the v7 block is dead here, which is what licenses widening the
-        # Call Networks rather than retraining them.
-        assert not example.features[591:].any()
+        # And the Rich History Block is dead here.
+        from tichu_training.featurizer import RICH_HISTORY_SECTIONS, SECTION_OFFSETS
+        for name in RICH_HISTORY_SECTIONS:
+            off = SECTION_OFFSETS[name]
+            assert not example.features[off:off + SECTION_DIMS[name]].any(), name

@@ -35,23 +35,24 @@ def grand_tichu_examples_for_round(
 ) -> list[CallExample]:
     """One CallExample per seat at the synthetic deal-time (8-card) state.
 
-    `current_player=0` is arbitrary — no engine step runs against this state;
-    the featurizer reads PrivateState fields directly. `game_id`/`round_id`
-    flow onto each example (game-level split key + bundle provenance)."""
+    `current_player` is the seat being featurized: at v8 the Seat To Act at
+    the Grand Tichu decision is "me" (ADR-0046 point 2), matching the rollout
+    and `play_full_round`. `game_id`/`round_id` flow onto each example
+    (game-level split key + bundle provenance)."""
     from tichu_engine.state import GameState, PublicState, Trick
     from tichu_training.featurizer import featurize
 
-    public = PublicState(
-        current_player=0,
-        hand_sizes=(8, 8, 8, 8),
-        scores=(0, 0),
-        trick=Trick.empty(),
-        pending_decision=None,
-    )
-    state = GameState(hands=parsed_round.pre_deal_hands, public=public)
     callers = parsed_round.grand_tichu_callers
     out: list[CallExample] = []
     for seat in range(4):
+        public = PublicState(
+            current_player=seat,
+            hand_sizes=(8, 8, 8, 8),
+            scores=(0, 0),
+            trick=Trick.empty(),
+            pending_decision=None,
+        )
+        state = GameState(hands=parsed_round.pre_deal_hands, public=public)
         private = state.private_view(seat)
         features = featurize(private)
         handle = parsed_round.handles[seat]
@@ -109,8 +110,8 @@ def tichu_examples_for_round(
         # seat's own call (the regular Tichu window closes when the seat plays
         # its first card). Slot `tichu_callers[seat]` IS the label — mask it
         # out or the classifier trivially solves the task. (Ported from main's
-        # label-leak fix; PR #27.)
-        mask_self_tichu_call(features, seat)
+        # label-leak fix; PR #27.) At v8 the own bit is relative slot 0.
+        mask_self_tichu_call(features)
         handle = parsed_round.handles[seat]
         skill = skill_lookup.get(handle, neutral_decile)
         if skill is None:  # nullable lookup (consolidated pass); default neutral

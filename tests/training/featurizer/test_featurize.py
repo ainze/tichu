@@ -1,4 +1,5 @@
-"""Featurizer (v4): shape, dtype, purity, version pinning."""
+"""Featurizer: shape, dtype, purity, version pinning. v8 specifics (Seat-Relative
+Encoding, rotation invariance, the dropped sections) live in test_featurize_v8.py."""
 
 import subprocess
 import sys
@@ -51,10 +52,11 @@ def _simple_private_state(player: int = 0) -> PrivateState:
     return PrivateState(player=player, hand=hand, public=public)
 
 
-def test_version_is_pinned_to_v7():
+def test_version_is_pinned_to_v8():
     # v6 (ADR-0038): played_by + schupfen_received + B-core + trick_leader.
     # v7 (ADR-0044): + the Rich History Block, appended.
-    assert FEATURIZER_VERSION == "v7"
+    # v8 (ADR-0046): Seat-Relative Encoding, non-additive, 27-dim cleanup.
+    assert FEATURIZER_VERSION == "v8"
 
 
 def test_dropped_sections_are_absent():
@@ -76,10 +78,9 @@ def test_dropped_sections_are_absent():
         )
 
 
-def test_v7_total_dim_is_824():
-    # 591 (v6) + 233 (the v7 Rich History Block). The v6 prefix width itself is
-    # pinned in test_v7_additive_prefix.py, which also proves it byte-identical.
-    assert FEATURIZER_OUTPUT_DIM == 824
+def test_v8_total_dim_is_797():
+    # v7's 824 minus declined_top (18), lead_summary (6), pass_pressure (3).
+    assert FEATURIZER_OUTPUT_DIM == 797
 
 
 def test_trick_top_combo_section_is_50_dims():
@@ -606,74 +607,8 @@ def test_played_by_attributes_each_card_to_its_player_relative_seat():
     assert planes2.sum() == 1.0
 
 
-def test_declined_top_encodes_max_declined_rank_per_opponent_relative_seat():
-    """`declined_top[3 opp × 6 types]` carries, per opponent (relative-seat
-    [next, partner, previous]) and per non-bomb intent type, the max primary
-    rank that opponent declined to beat, normalised rank/14. ADR-0028 / ADR-0038."""
-    hand = frozenset({Card(Suit.JADE, r) for r in range(2, 15)} | {MAHJONG})
-    pub = PublicState(
-        current_player=0, hand_sizes=(14, 14, 14, 14), scores=(0, 0),
-        trick=Trick.empty(),
-        declined_top_by_player=(
-            (0, 0, 0, 0, 0, 0),    # self  (seat 0) — never read
-            (13, 7, 0, 0, 0, 0),   # next  (seat 1): Single=13, Pair=7
-            (0, 0, 0, 0, 0, 0),    # partner (seat 2): none
-            (0, 0, 0, 0, 0, 10),   # previous (seat 3): Straight=10
-        ),
-    )
-    sec = _section(featurize(PrivateState(player=0, hand=hand, public=pub)),
-                   "declined_top").reshape(3, 6)
-    assert sec[0][0] == pytest.approx(13 / 14)   # next, Single
-    assert sec[0][1] == pytest.approx(7 / 14)    # next, Pair
-    assert sec[1].sum() == 0.0                    # partner, none
-    assert sec[2][5] == pytest.approx(10 / 14)   # previous, Straight
-
-
-def test_lead_summary_encodes_tricks_led_and_lowest_single_lead_relative_seat():
-    """`lead_summary[3 opp × 2]`: per opponent (relative-seat), tricks_led
-    normalised by a fixed cap, and the lowest single-lead rank / 14. ADR-0028."""
-    from tichu_training.featurizer import LEAD_TRICKS_CAP
-
-    hand = frozenset({Card(Suit.JADE, r) for r in range(2, 15)} | {MAHJONG})
-    pub = PublicState(
-        current_player=0, hand_sizes=(14, 14, 14, 14), scores=(0, 0),
-        trick=Trick.empty(),
-        lead_summary_by_player=(
-            (0, 0),    # self
-            (3, 4),    # next: led 3 tricks, lowest single lead rank 4
-            (0, 0),    # partner
-            (1, 14),   # previous: led 1 trick, lowest single lead rank 14
-        ),
-    )
-    sec = _section(featurize(PrivateState(player=0, hand=hand, public=pub)),
-                   "lead_summary").reshape(3, 2)
-    assert sec[0][0] == pytest.approx(3 / LEAD_TRICKS_CAP)  # next, tricks_led
-    assert sec[0][1] == pytest.approx(4 / 14)               # next, lowest single
-    assert sec[1].sum() == 0.0                               # partner
-    assert sec[2][0] == pytest.approx(1 / LEAD_TRICKS_CAP)  # previous, tricks_led
-    assert sec[2][1] == pytest.approx(14 / 14)              # previous, lowest single
-
-
-def test_pass_pressure_is_pass_fraction_per_opponent_relative_seat():
-    """`pass_pressure[3 opp]`: fraction of each opponent's play decisions that
-    were Passes, relative-seat ordered. No decisions → 0. ADR-0028."""
-    hand = frozenset({Card(Suit.JADE, r) for r in range(2, 15)} | {MAHJONG})
-    pub = PublicState(
-        current_player=0, hand_sizes=(14, 14, 14, 14), scores=(0, 0),
-        trick=Trick.empty(),
-        pass_stats_by_player=(
-            (0, 0),   # self
-            (3, 6),   # next: 3 of 6 → 0.5
-            (0, 0),   # partner: no decisions → 0
-            (2, 2),   # previous: 2 of 2 → 1.0
-        ),
-    )
-    sec = _section(featurize(PrivateState(player=0, hand=hand, public=pub)),
-                   "pass_pressure")
-    assert sec.shape == (3,)
-    assert sec[0] == pytest.approx(0.5)
-    assert sec[1] == 0.0
-    assert sec[2] == pytest.approx(1.0)
+# v8 (ADR-0046): `declined_top`, `lead_summary` and `pass_pressure` are dropped;
+# test_featurize_v8.py proves each is a function of a surviving section.
 
 
 def test_schupfen_received_encodes_self_received_cards_by_direction():

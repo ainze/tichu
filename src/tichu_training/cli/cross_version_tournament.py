@@ -40,6 +40,8 @@ import tichu_inference.ml_agent  # noqa: F401,E402
 _FEATURIZER_MODULES = {
     "v6": "tichu_training.featurizer",
     "v5_frozen": "tichu_training.featurizer_v5_frozen",
+    # v8 (ADR-0046): v7 Checkpoints play in a v8 process through this.
+    "v7_frozen": "tichu_training.featurizer_v7_frozen",
 }
 
 

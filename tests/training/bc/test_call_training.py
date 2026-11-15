@@ -101,28 +101,18 @@ def test_calling_rate_by_decile_groups_correctly():
 def test_mask_self_tichu_call_zeros_only_own_seat():
     """The mask must zero the calling seat's own bit and leave the other
     three seats' bits in the `tichu_callers` section untouched (those
-    encode opponents' calls, which are legitimate public context)."""
+    encode partner's and opponents' calls, legitimate public context).
+    v8 (ADR-0046): sections are seat-relative, so the own bit is slot 0."""
     feat = np.ones(FEATURIZER_OUTPUT_DIM, dtype=np.float32)
     base = SECTION_OFFSETS["tichu_callers"]
-    mask_self_tichu_call(feat, seat=1)
-    assert feat[base + 0] == 1.0
-    assert feat[base + 1] == 0.0  # the seat's own bit is gone
+    mask_self_tichu_call(feat)
+    assert feat[base + 0] == 0.0  # the seat's own bit ("me") is gone
+    assert feat[base + 1] == 1.0
     assert feat[base + 2] == 1.0
     assert feat[base + 3] == 1.0
     # Adjacent sections must be untouched.
     assert feat[base - 1] == 1.0
     assert feat[base + SECTION_DIMS["tichu_callers"]] == 1.0
-
-
-def test_mask_self_tichu_call_rejects_bad_seat():
-    feat = np.zeros(FEATURIZER_OUTPUT_DIM, dtype=np.float32)
-    for bad in (-1, 4, 7):
-        try:
-            mask_self_tichu_call(feat, seat=bad)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"expected ValueError for seat={bad}")
 
 
 def test_section_offsets_match_section_dims():

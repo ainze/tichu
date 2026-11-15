@@ -67,7 +67,7 @@ for gi, (gid, text) in enumerate(iter_archive(ARCHIVE)):
             seat = pa.player
             priv = ps.private_view(seat)
             feats = featurize(_with_round_local_scores(priv)).astype(np.float32)
-            mask_self_tichu_call(feats, seat)
+            mask_self_tichu_call(feats)  # v8: own bit is relative slot 0
             held = {c.rank for c in priv.hand if isinstance(c, Card) and 2 <= c.rank <= 14}
             states.append((feats, held))
         if len(states) >= MAX_STATES:

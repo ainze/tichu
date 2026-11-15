@@ -429,7 +429,7 @@ def _solicit_grand(
             seen = callers[id(run)]
             if (seat + 2) % _NUM_PLAYERS in seen:
                 continue
-            grand_state = _grand_state(prefixes, seen)
+            grand_state = _grand_state(prefixes, seat, seen)
             items.append((run, grand_state.private_view(seat), grand_state))
         if not items:
             continue
@@ -499,15 +499,15 @@ def _maybe_solicit_tichu(
         )
 
 
-def _grand_state(grand_prefixes: Sequence, callers=frozenset()) -> GameState:
-    """The synthetic (8,8,8,8) deal-time state the Grand-Tichu Call is decided on,
-    with the Grand callers already asked (`current_player` pinned to 0, as in
-    training)."""
+def _grand_state(grand_prefixes: Sequence, seat: int, callers=frozenset()) -> GameState:
+    """The synthetic (8,8,8,8) deal-time state `seat` decides its Grand-Tichu
+    Call on, with the Grand callers already asked. `current_player` is the asked
+    seat: at v8 the Seat To Act there is "me" (ADR-0046 point 2)."""
     hands = tuple(frozenset(p) for p in grand_prefixes)
     return GameState(
         hands=hands,
         public=PublicState(
-            current_player=0,
+            current_player=seat,
             hand_sizes=tuple(len(h) for h in hands),
             scores=(0, 0),
             trick=Trick.empty(),

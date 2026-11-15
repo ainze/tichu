@@ -46,7 +46,9 @@ import yaml
 
 from tichu_training.action_space import ACTION_SPACE_VERSION
 from tichu_training.checkpoint import Checkpoint
-from tichu_training.featurizer import (
+# v8 (ADR-0046) is non-additive, so this tool targets v7 explicitly (the frozen
+# v7 featurizer's constants), never the live featurizer.
+from tichu_training.featurizer_v7_frozen import (
     FEATURIZER_OUTPUT_DIM, FEATURIZER_VERSION, V6_FEATURIZER_OUTPUT_DIM,
 )
 from tichu_training.widen import widen_to_current_featurizer
@@ -112,7 +114,8 @@ def _widen_bc_checkpoint(src: Path, dest: Path, config: dict, net: str) -> None:
     old = _build(config, net, V6_FEATURIZER_OUTPUT_DIM, use_legal_mask=False)
     old.load_state_dict(state["model"])
     new = _build(config, net, FEATURIZER_OUTPUT_DIM)
-    widen_to_current_featurizer(old, new, old_feature_dim=V6_FEATURIZER_OUTPUT_DIM)
+    widen_to_current_featurizer(old, new, old_feature_dim=V6_FEATURIZER_OUTPUT_DIM,
+                                target_featurizer_version=FEATURIZER_VERSION)
 
     buf = io.BytesIO()
     torch.save({"model": new.state_dict(),
@@ -142,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
-    log.info("live featurizer=%s dim=%d (v6 prefix=%d)",
+    log.info("target featurizer=%s dim=%d (v6 prefix=%d)",
              FEATURIZER_VERSION, FEATURIZER_OUTPUT_DIM, V6_FEATURIZER_OUTPUT_DIM)
 
     if args.bc:
@@ -163,7 +166,8 @@ def main(argv: list[str] | None = None) -> int:
             old.load_state_dict(state["models"][net])
             new = _build(config, net, FEATURIZER_OUTPUT_DIM)
             widen_to_current_featurizer(old, new,
-                                        old_feature_dim=V6_FEATURIZER_OUTPUT_DIM)
+                                        old_feature_dim=V6_FEATURIZER_OUTPUT_DIM,
+                                        target_featurizer_version=FEATURIZER_VERSION)
             widened[net] = new.state_dict()
             log.info("widened opponent net %s", net)
         out = {k: v for k, v in state.items() if k != "models"}

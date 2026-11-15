@@ -2,8 +2,8 @@
 
 The **Perfect-Info Critic** (PTIE) sees all four hands at *training time*; the
 **Policy Network** sees only the info-set and is the only thing at inference.
-This module builds that train-time input — the 224-dim observable Feature Vector
-+ the three opponents' *true* hands on the Belief Model's `(3 × 56)` relative-seat
+This module builds that train-time input — the observable Feature Vector
+(`FEATURIZER_OUTPUT_DIM`, 797 at v8) + the three opponents' *true* hands on the Belief Model's `(3 × 56)` relative-seat
 grid (next/partner/previous; the same convention as `belief.emit`) — and the
 helpers the `Perfect-Info Value-Ceiling Test` gate is scored with.
 

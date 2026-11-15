@@ -55,9 +55,10 @@ from tichu_training.action_space import (
     wish_intent_index,
 )
 from tichu_training.card_slots import card_slot, slot_to_card
-# The featurizer is INJECTED per agent (default = the live v6 module) so a
-# v5-trained export can play in a v6 process via `featurizer_v5_frozen` for a
-# cross-version tournament. An injected `featurizer` must expose `featurize` and
+# The featurizer is INJECTED per agent (default = the live module, v8) so an
+# older export can play in a newer process: `featurizer_v7_frozen` for a v7
+# Checkpoint in the v8 promotion gate and eval (ADR-0046 point 9),
+# `featurizer_v5_frozen` for the v5 cross-version tournament. An injected `featurizer` must expose `featurize` and
 # `FEATURIZER_VERSION`. Only `featurize()` is version-dependent and routed per
 # agent; `_combination_to_action_index` is ACTION-SPACE-bound (v1, shared across
 # featurizer generations — verified byte-identical), so it stays module-level.

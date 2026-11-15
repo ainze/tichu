@@ -449,7 +449,10 @@ def test_agent_feeds_round_local_team_scores(tmp_path):
     ps = _play_state_with((900, 50), (10, 5, 20, 5))  # round-local (30, 10)
     feats, _ = agent._inputs(ps)
     off = SECTION_OFFSETS["team_scores"]
-    assert feats[0, off:off + 2].tolist() == pytest.approx([0.030, 0.010])
+    # v8 (ADR-0046) orders the section (mine, theirs); team = seat % 2.
+    team0, team1 = 0.030, 0.010
+    expected = [team0, team1] if ps.player % 2 == 0 else [team1, team0]
+    assert feats[0, off:off + 2].tolist() == pytest.approx(expected)
 
 
 def test_round_local_team_scores_pairs_teams_0_2_and_1_3():

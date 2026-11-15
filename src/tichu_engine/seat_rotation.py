@@ -2,11 +2,11 @@
 
 Tichu has no special seat. Moving every player `k` places round the table
 (seat `i` becomes seat `(i + k) % 4`) gives a game that plays out identically,
-so an agent should choose the same action either way. The featurizer still
-encodes some sections by absolute seat (hand sizes, round points, callers,
-`current_player`), and the trained nets are only approximately invariant to
-this. `tichu_inference.rotation_average` uses these helpers to average a net
-over all four rotations.
+so an agent should choose the same action either way. The v8 featurizer
+(ADR-0046) is exactly invariant to this: `featurize(rotate_private(pv, k)) ==
+featurize(pv)`, pinned in `tests/training/featurizer/test_featurize_v8.py`.
+Featurizers up to v7 encode some sections by absolute seat, so nets trained on
+them are only approximately invariant.
 
 Every per-seat field of the state is rotated here. `PER_SEAT_*` and `SEAT_FREE_*`
 list the fields explicitly so the tests fail when a field is added and nobody

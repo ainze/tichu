@@ -48,9 +48,8 @@ def record_human_round(parsed, *, deal: int, game, subject_teams) -> list[RoundL
     tracker = RoundTracker()
     rows: list[tuple] = []   # (seat, kind, state, action)
 
-    grand_state = _grand_state(parsed.pre_deal_hands)
     for seat in range(4):
-        rows.append((seat, "grand", grand_state, seat in grand))
+        rows.append((seat, "grand", _grand_state(parsed.pre_deal_hands, seat), seat in grand))
 
     called: set[int] = set()
     asked_tichu: set[int] = set()
@@ -139,11 +138,11 @@ def _teams(parsed, decile_of, min_decile) -> tuple[int, ...]:
     return tuple(t for t in (0, 1) if strong(t) and strong(t + 2))
 
 
-def _grand_state(pre_deal_hands) -> GameState:
-    """The `(8,8,8,8)` state the Grand-Tichu Call is decided on — the same shape
-    `play_full_round` asks the agents on."""
+def _grand_state(pre_deal_hands, seat: int) -> GameState:
+    """The `(8,8,8,8)` state `seat` decides its Grand-Tichu Call on — the same
+    shape `play_full_round` asks the agents on (Seat To Act = the asked seat)."""
     hands = tuple(frozenset(h) for h in pre_deal_hands)
-    public = PublicState(current_player=0, hand_sizes=tuple(len(h) for h in hands),
+    public = PublicState(current_player=seat, hand_sizes=tuple(len(h) for h in hands),
                          scores=(0, 0), trick=Trick.empty())
     return GameState(hands=hands, public=public)
 
