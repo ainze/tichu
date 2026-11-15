@@ -168,7 +168,8 @@ def test_per_round_features_encode_grand_tichu_callers_and_leave_tichu_callers_e
     (round-order: Grand-Tichu → Schupfen → Tichu → Tricks), so they MUST
     appear in the feature vector. Tichu calls happen later in the
     pipeline's timeline (ADR-0018: featurises at first-non-pass-play),
-    so the section must be empty at schupfen time."""
+    so the section must be empty at schupfen time. (Only a non-starter
+    HEADER call is pre-schupfen; see test_schupfen_pre_schupfen_calls.py.)"""
     parsed = _build_parsed_round(
         grand_callers={1, 2},
         tichu_callers={0},   # would be a bug if this leaks

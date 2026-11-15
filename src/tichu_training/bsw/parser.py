@@ -74,6 +74,7 @@ class _RoundBuilder:
         self.start: list[frozenset[CardOrSpecial]] = [frozenset()] * 4
         self.grand_tichu_callers: set[int] = set()
         self.tichu_callers: set[int] = set()
+        self.header_tichu_callers: set[int] = set()
         self.schupfen: list[ParsedAction | None] = [None, None, None, None]
         self.plays: list[ParsedAction] = []
         self.ergebnis: tuple[int, int] | None = None
@@ -96,6 +97,7 @@ class _RoundBuilder:
             plays=tuple(self.plays),
             ergebnis=self.ergebnis,
             handles=tuple(h or "" for h in self.handles),  # type: ignore[arg-type]
+            header_tichu_callers=frozenset(self.header_tichu_callers),
         )
 
 
@@ -185,6 +187,7 @@ def _parse_round_body(lines: list[str], start: int, *, round_index: int) -> tupl
         if m:
             seat = int(m.group(1))
             builder.tichu_callers.add(seat)
+            builder.header_tichu_callers.add(seat)
             builder.plays.append(ParsedAction(player=seat, kind="tichu"))
             i += 1
             continue

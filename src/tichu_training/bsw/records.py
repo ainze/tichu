@@ -42,6 +42,12 @@ class ParsedRound:
     # Downstream attribution (parquet `player_handle`, TrueSkill sweep) reads
     # from here, never from any game-level snapshot. See ADR-0010.
     handles: tuple[str, str, str, str] = ("", "", "", "")
+    # Seats with a `Tichu:` line in the round HEADER (before `Schupfen:`), as
+    # logged. Includes the round starter, whose post-exchange call BSW also
+    # writes there; see `bc.schupfen_training.pre_schupfen_tichu_callers` (#105).
+    # Not derivable from `plays`: a call at the top of `Rundenverlauf` also
+    # precedes the first play.
+    header_tichu_callers: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
