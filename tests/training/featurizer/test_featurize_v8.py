@@ -9,6 +9,7 @@
   each proven a deterministic function of sections that stay.
 """
 
+import dataclasses
 import random
 
 import numpy as np
@@ -28,6 +29,7 @@ from tichu_engine.state import (
     SchupfenPending,
     Trick,
     deal_for_schupfen,
+    grand_tichu_decision_state,
 )
 from tichu_training import featurizer_v7_frozen as fz7
 from tichu_training.featurizer import (
@@ -161,11 +163,30 @@ def test_mask_self_tichu_call_zeros_relative_slot_zero_only():
 # ---------------------------------------------------------------------------
 
 
+def _round_context(seed):
+    """Seeded game context the round starts from: unequal non-zero round-start
+    team scores, Grand Tichu callers and Tichu callers. Rollouts on their own
+    start 0-0 with no calls, which would leave `team_scores` and both caller
+    sections all-zero and let an absolute encoding of them pass unnoticed."""
+    rng = random.Random(f"context:{seed}")
+    t0 = rng.randrange(0, 1000, 5)
+    start = (t0, (t0 + rng.randrange(5, 600, 5)) % 1000)
+    if rng.random() < 0.5:
+        start = start[::-1]
+    grand = frozenset(s for s in range(4) if rng.random() < 0.35)
+    tichu = frozenset(s for s in range(4) if s not in grand and rng.random() < 0.35)
+    return start, grand, tichu
+
+
 def _rollout(seed):
     """Every state of one random round from the Schupfen on, with Bomb
-    Interrupts taken at random so the out-of-turn corners are reached."""
+    Interrupts taken at random so the out-of-turn corners are reached. The
+    round starts from `_round_context(seed)`."""
     rng = random.Random(seed)
+    start, grand, tichu = _round_context(seed)
     state = deal_for_schupfen(seed)
+    state = dataclasses.replace(state, public=dataclasses.replace(
+        state.public, scores=start, grand_tichu_callers=grand, tichu_callers=tichu))
     done = False
     while not done:
         yield state
@@ -187,10 +208,25 @@ def _rollout(seed):
 SEEDS = list(range(8)) + [16, 36, 43, 45, 59]
 
 
+def _grand_views(seed):
+    """Each seat's 8-card Grand Tichu decision (Seat To Act = "me"), seeing the
+    callers before it in seat order, at the round-start game score."""
+    start, grand, _ = _round_context(seed)
+    hands = deal_for_schupfen(seed).hands
+    prefixes = tuple(frozenset(sorted(h, key=repr)[:8]) for h in hands)
+    for seat in range(4):
+        callers = frozenset(c for c in grand if c < seat)
+        state = grand_tichu_decision_state(
+            prefixes, seat, grand_tichu_callers=callers, start_scores=start)
+        yield "grand", state.private_view(seat)
+
+
 def _decision_views():
-    """(kind, PrivateState) for every seat at every rollout state. A seat other
-    than the current player at an ordinary play state is a Bomb Window poll."""
+    """(kind, PrivateState) for every seat at every rollout state, plus each
+    seat's Grand Tichu decision. A seat other than the current player at an
+    ordinary play state is a Bomb Window poll."""
     for seed in SEEDS:
+        yield from _grand_views(seed)
         for state in _rollout(seed):
             pending = state.public.pending_decision
             for seat in range(4):
@@ -209,7 +245,32 @@ def _decision_views():
 
 def test_rollouts_cover_every_decision_kind():
     kinds = {kind for kind, _ in _decision_views()}
-    assert kinds == {"schupfen", "play", "bomb_window", "wish", "dragon"}
+    assert kinds == {"grand", "schupfen", "play", "bomb_window", "wish", "dragon"}
+
+
+# Every section indexed by seat (4 seats, 3 other seats, or (mine, theirs)).
+# A section here that stayed absolute would break rotation invariance, but only
+# on views where it is non-zero (and, for `team_scores`, unequal).
+PER_SEAT_SECTIONS = [
+    "hand_sizes", "team_scores", "round_points", "out_order", "tichu_callers",
+    "grand_tichu_callers", "seat_to_act", "trick_passes", "trick_leader",
+    "played_by", "schupfen_received", "declined_ctx", "declined_count",
+    "declined_len", "declined_bomb", "declined_stakes", "wish_void", "wish_soft",
+    "lead_profile", "pressure_profile",
+]
+
+
+def test_rotation_views_exercise_every_per_seat_section():
+    """Guards the rotation property against vacuous passes: every per-seat
+    section is non-zero in a real share of the views it is checked on, and the
+    round-start team scores differ between the teams."""
+    vecs = [featurize(pv) for _, pv in _decision_views()]
+    for name in PER_SEAT_SECTIONS:
+        share = np.mean([bool(_section(v, name).any()) for v in vecs])
+        assert share >= 0.02, f"{name} non-zero in only {share:.1%} of views"
+    unequal = np.mean([_section(v, "team_scores")[0] != _section(v, "team_scores")[1]
+                       for v in vecs])
+    assert unequal >= 0.5
 
 
 @pytest.mark.parametrize("k", [0, 1, 2, 3])
