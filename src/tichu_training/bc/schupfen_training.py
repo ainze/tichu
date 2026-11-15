@@ -235,7 +235,8 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                 continue
             sw = _sample_weight_for(stem, self.recency_cutoff_game_id, self.recency_weight)
             valid_rounds = self._manifest[stem]
-            for parsed_round in game.rounds:
+            from tichu_training.bsw.records import round_start_scores
+            for parsed_round, start in zip(game.rounds, round_start_scores(game)):
                 if parsed_round.round_index not in valid_rounds:
                     continue
                 yield from _schupfen_examples_for_round(
@@ -243,6 +244,7 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                     skill_lookup=self._skill_lookup,
                     neutral_decile=self._neutral_decile,
                     sample_weight=sw,
+                    start_scores=start,
                 )
 
 
@@ -252,8 +254,11 @@ def _schupfen_examples_for_round(
     skill_lookup: dict[str, int],
     neutral_decile: int,
     sample_weight: float,
+    start_scores: tuple[int, int] = (0, 0),
 ) -> list[SchupfenExample]:
     """Build one SchupfenExample per seat for a single validated round.
+
+    `start_scores` is the game score at the start of the round (#104).
 
     Featurise moment: synthetic pre-schupfen `GameState` from
     `parsed_round.start_hands`. `grand_tichu_callers` is populated
@@ -291,6 +296,7 @@ def _schupfen_examples_for_round(
             parsed_round.start_hands,
             grand_tichu_callers=parsed_round.grand_tichu_callers,
             acting_seat=seat,
+            scores=start_scores,
         )
         private = seat_state.private_view(seat)
         features = featurize(private)

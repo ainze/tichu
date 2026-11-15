@@ -32,13 +32,15 @@ def grand_tichu_examples_for_round(
     sample_weight: float,
     game_id: str = "",
     round_id: int = 0,
+    start_scores: tuple[int, int] = (0, 0),
 ) -> list[CallExample]:
     """One CallExample per seat at the synthetic deal-time (8-card) state.
 
     `current_player` is the seat being featurized: at v8 the Seat To Act at
     the Grand Tichu decision is "me" (ADR-0046 point 2), matching the rollout
     and `play_full_round`. `game_id`/`round_id` flow onto each example
-    (game-level split key + bundle provenance)."""
+    (game-level split key + bundle provenance). `start_scores` is the game
+    score at the start of the round (#104)."""
     from tichu_engine.state import GameState, PublicState, Trick
     from tichu_training.featurizer import featurize
 
@@ -48,7 +50,7 @@ def grand_tichu_examples_for_round(
         public = PublicState(
             current_player=seat,
             hand_sizes=(8, 8, 8, 8),
-            scores=(0, 0),
+            scores=start_scores,
             trick=Trick.empty(),
             pending_decision=None,
         )

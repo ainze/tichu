@@ -165,7 +165,9 @@ def _call_examples_for_game(
     if call_type == "tichu":
         from tichu_training.bsw.replay import replay_round
 
-    for parsed_round in game.rounds:
+    from tichu_training.bsw.records import round_start_scores
+
+    for parsed_round, start in zip(game.rounds, round_start_scores(game)):
         if parsed_round.round_index not in valid_rounds:
             continue
 
@@ -177,6 +179,7 @@ def _call_examples_for_game(
                 sample_weight=sample_weight,
                 game_id=stem,
                 round_id=parsed_round.round_index,
+                start_scores=start,
             ))
             continue
 
@@ -187,6 +190,7 @@ def _call_examples_for_game(
         # instead reuses its full replay (see call_emit.tichu_examples_for_round).
         replay = replay_round(
             parsed_round, early_stop=_all_seats_have_first_play,
+            start_scores=start,
         )
         if replay.final_state is None:
             continue  # round failed replay; manifest disagrees, skip

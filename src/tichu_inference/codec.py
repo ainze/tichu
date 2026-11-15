@@ -232,7 +232,10 @@ def public_state_to_json(public: PublicState) -> dict:
     return {
         "current_player": public.current_player,
         "hand_sizes": list(public.hand_sizes),
-        "scores": list(public.scores),
+        # Wire convention (#104): the game total at ROUND START — the round in
+        # progress excluded — which is what the live client sends. The engine
+        # adds banked trick points to `scores` mid-round; strip them here.
+        "scores": list(public.scores_at_round_start),
         "trick": trick_to_json(public.trick),
         "mahjong_wish": public.mahjong_wish,
         "pending_decision": _pending_to_json(public.pending_decision),
@@ -289,15 +292,25 @@ def _rich_history_from_json(blob: dict) -> RichHistory:
     )
 
 
+def _engine_scores(blob: dict, round_points: tuple[int, ...]) -> tuple[int, int]:
+    """Wire `scores` (round-start game total, #104) -> the engine convention,
+    where this round's banked points (`round_points_by_player`) are already
+    credited. Team = seat % 2. Inverse of `PublicState.scores_at_round_start`."""
+    s0, s1 = (int(x) for x in blob["scores"])
+    rp = round_points
+    return (s0 + rp[0] + rp[2], s1 + rp[1] + rp[3])
+
+
 def public_state_from_json(blob: dict, *, require_v7: bool = False) -> PublicState:
+    round_points = tuple(int(x) for x in blob.get("round_points_by_player", (0, 0, 0, 0)))
     return PublicState(
         current_player=int(blob["current_player"]),
         hand_sizes=tuple(int(x) for x in blob["hand_sizes"]),  # type: ignore[arg-type]
-        scores=tuple(int(x) for x in blob["scores"]),  # type: ignore[arg-type]
+        scores=_engine_scores(blob, round_points),
         trick=trick_from_json(blob["trick"]),
         mahjong_wish=blob.get("mahjong_wish"),
         pending_decision=_pending_from_json(blob.get("pending_decision")),
-        round_points_by_player=tuple(int(x) for x in blob.get("round_points_by_player", (0, 0, 0, 0))),  # type: ignore[arg-type]
+        round_points_by_player=round_points,  # type: ignore[arg-type]
         out_order=tuple(int(x) for x in blob.get("out_order", ())),
         tichu_callers=frozenset(int(x) for x in blob.get("tichu_callers", ())),
         grand_tichu_callers=frozenset(int(x) for x in blob.get("grand_tichu_callers", ())),

@@ -118,9 +118,12 @@ def test_per_seat_sections_are_me_next_partner_previous():
     assert out[1:].sum() == 0
 
 
-def test_team_scores_are_mine_then_theirs():
+def test_team_scores_are_mine_then_theirs_at_round_start():
+    """Engine `scores` (150, 320) include this round's banked trick points
+    (10, 20, 30, 40); v8 reads the round-START total (#104): mine (team 1) =
+    320 - 20 - 40 = 260, theirs (team 0) = 150 - 10 - 30 = 110."""
     vec = featurize(_seat1_state())
-    np.testing.assert_allclose(_section(vec, "team_scores"), [0.320, 0.150])
+    np.testing.assert_allclose(_section(vec, "team_scores"), [0.260, 0.110])
 
 
 def test_seat_to_act_is_me_on_an_ordinary_turn():
@@ -283,11 +286,14 @@ def test_pass_pressure_is_the_first_pressure_profile_value():
 def test_surviving_sections_carry_over_from_v7_for_seat_zero():
     """Sanity on 'nothing else is reordered': for seat 0 (where relative ==
     absolute, and mine == team 0) every v8 section equals the v7 one, with
-    `seat_to_act` equal to v7's `current_player`."""
+    `seat_to_act` equal to v7's `current_player`. `team_scores` is exempt:
+    v8 reads the round-start total, v7 the raw drifting `scores` (#104)."""
     for pv in _all_views():
         if pv.player != 0:
             continue
         v8, v7 = featurize(pv), fz7.featurize(pv)
         for name in SECTION_DIMS:
+            if name == "team_scores":
+                continue
             v7_name = "current_player" if name == "seat_to_act" else name
             np.testing.assert_array_equal(_section(v8, name), _v7(v7, v7_name), err_msg=name)

@@ -73,3 +73,20 @@ def game_team_totals(game: ParsedGame) -> tuple[int, int] | None:
     if t0 < _COMPLETE_GAME_THRESHOLD and t1 < _COMPLETE_GAME_THRESHOLD:
         return None
     return (t0, t1)
+
+
+def round_start_scores(game: ParsedGame) -> tuple[tuple[int, int], ...]:
+    """The game score `(team0, team1)` at the START of each round of `game`.
+
+    Parallel to `game.rounds`: entry i is the sum of rounds 0..i-1's
+    `ergebnis` (round 0 starts at 0-0). Works for Incomplete Sessions too —
+    the running total never needs the game to finish. This is the score a
+    v8 net sees in `team_scores` for every decision of that round (#104).
+    """
+    out: list[tuple[int, int]] = []
+    t0 = t1 = 0
+    for r in game.rounds:
+        out.append((t0, t1))
+        t0 += r.ergebnis[0]
+        t1 += r.ergebnis[1]
+    return tuple(out)

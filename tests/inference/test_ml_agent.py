@@ -406,11 +406,12 @@ def test_rank_actions_returns_legal_actions(tmp_path):
         assert a in legal
 
 
-# --- team_scores round-local normalisation (inference-side fix) --------------
-# The nets train on round-local scores (every round starts at 0; trick points
-# accrue to both `scores` and `round_points_by_player`), but /act carries the
-# GAME-cumulative score. MLAgent must feed the round-local team score —
-# (rp[0]+rp[2], rp[1]+rp[3]) — so served decisions match the training regime.
+# --- team_scores: game score for v8, round-local override for pre-v8 --------
+# Pre-v8 nets trained on round-local scores (every round started at 0; trick
+# points accrue to both `scores` and `round_points_by_player`), so MLAgent
+# overwrites `scores` with the round-local team score for them. A v8 net
+# (#104, ADR-0046) trained on the round-start GAME score and must see the
+# state's score untouched: its featurizer strips the round's banked points.
 
 def _play_state_with(scores, round_points):
     """A real post-schupfen play state with the given team scores + per-player
@@ -423,36 +424,58 @@ def _play_state_with(scores, round_points):
     return dataclasses.replace(state, public=pub).private_view(pub.current_player)
 
 
-def _build_dummy_agent(tmp_path):
+def _build_dummy_agent(tmp_path, featurizer=None):
+    from tichu_training import featurizer as live
+    fz = live if featurizer is None else featurizer
     from tichu_training.action_space import ACTION_SPACE_SIZE
-    from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM
-    artifact = _export_dummy(tmp_path, feature_dim=FEATURIZER_OUTPUT_DIM,
-                             action_space_size=ACTION_SPACE_SIZE)
-    return MLAgent(artifact)
+    artifact = _export_dummy(tmp_path, feature_dim=fz.FEATURIZER_OUTPUT_DIM,
+                             action_space_size=ACTION_SPACE_SIZE,
+                             featurizer_version=fz.FEATURIZER_VERSION)
+    return MLAgent(artifact, featurizer=fz)
 
 
-def test_decisions_invariant_to_cumulative_score_offset(tmp_path):
-    agent = _build_dummy_agent(tmp_path)
-    rp = (10, 5, 20, 5)  # team0 round-local = 30, team1 = 10
-    round_local = _play_state_with((30, 10), rp)
-    cumulative = _play_state_with((630, 410), rp)   # same round, +600/+400 banked earlier
-    assert agent.play_action_scores(round_local) == agent.play_action_scores(cumulative)
-
-
-def test_agent_feeds_round_local_team_scores(tmp_path):
-    # The team_scores section the model actually receives must be the round-local
-    # value (team-summed round_points / 1000) — NOT the cumulative /act scores and
-    # NOT a crude zero. Reading the fed feature slice isolates team_scores (#3)
-    # from the separate round_points section (#4).
-    from tichu_training.featurizer import SECTION_OFFSETS
-    agent = _build_dummy_agent(tmp_path)
-    ps = _play_state_with((900, 50), (10, 5, 20, 5))  # round-local (30, 10)
+def _fed_team_scores(agent, ps, fz):
     feats, _ = agent._inputs(ps)
-    off = SECTION_OFFSETS["team_scores"]
-    # v8 (ADR-0046) orders the section (mine, theirs); team = seat % 2.
-    team0, team1 = 0.030, 0.010
+    off = fz.SECTION_OFFSETS["team_scores"]
+    return feats[0, off:off + 2].tolist()
+
+
+def test_v8_agent_feeds_the_round_start_game_score(tmp_path):
+    """Engine state 900/50 with this round's banked points (10, 5, 20, 5):
+    round start = (900-30, 50-10) = (870, 40). The v8 agent feeds exactly
+    that, (mine, theirs) — no round-local override."""
+    agent = _build_dummy_agent(tmp_path)
+    ps = _play_state_with((900, 50), (10, 5, 20, 5))
+    team0, team1 = 0.870, 0.040
     expected = [team0, team1] if ps.player % 2 == 0 else [team1, team0]
-    assert feats[0, off:off + 2].tolist() == pytest.approx(expected)
+    from tichu_training import featurizer as live
+    assert _fed_team_scores(agent, ps, live) == pytest.approx(expected)
+
+
+def test_v8_agent_decisions_depend_on_the_game_score(tmp_path):
+    agent = _build_dummy_agent(tmp_path)
+    rp = (10, 5, 20, 5)
+    early = _play_state_with((30, 10), rp)
+    late = _play_state_with((930, 410), rp)
+    assert agent.play_action_scores(early) != agent.play_action_scores(late)
+
+
+def test_v7_agent_still_feeds_round_local_team_scores(tmp_path):
+    """Pre-v8 path unchanged: the frozen v7 featurizer sees the round-local
+    team score (team-summed round_points), absolute team order."""
+    from tichu_training import featurizer_v7_frozen as fz7
+    agent = _build_dummy_agent(tmp_path, featurizer=fz7)
+    ps = _play_state_with((900, 50), (10, 5, 20, 5))  # round-local (30, 10)
+    assert _fed_team_scores(agent, ps, fz7) == pytest.approx([0.030, 0.010])
+
+
+def test_v7_agent_decisions_invariant_to_cumulative_score_offset(tmp_path):
+    from tichu_training import featurizer_v7_frozen as fz7
+    agent = _build_dummy_agent(tmp_path, featurizer=fz7)
+    rp = (10, 5, 20, 5)
+    round_local = _play_state_with((30, 10), rp)
+    cumulative = _play_state_with((630, 410), rp)
+    assert agent.play_action_scores(round_local) == agent.play_action_scores(cumulative)
 
 
 def test_round_local_team_scores_pairs_teams_0_2_and_1_3():

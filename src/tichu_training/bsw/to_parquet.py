@@ -45,7 +45,9 @@ from tichu_engine.combinations import CardOrSpecial
 from tichu_training.action_space import ACTION_SPACE_VERSION
 from tichu_training.bc.dataset import BCExample, _KIND_TO_DECISION_TYPE
 from tichu_training.bsw.parser import parse_tch
-from tichu_training.bsw.records import ParsedAction, ParsedGame, ParsedRound, game_team_totals
+from tichu_training.bsw.records import (
+    ParsedAction, ParsedGame, ParsedRound, game_team_totals, round_start_scores,
+)
 from tichu_training.bsw.replay import ReplayResult, replay_round
 from tichu_training.featurizer import FEATURIZER_VERSION
 
@@ -228,8 +230,10 @@ def _process_game(
     want_calls = "calls" in bundle_tasks
     want_schupfen = "schupfen" in bundle_tasks
     want_belief = "belief" in bundle_tasks
-    for parsed_round in game.rounds:
-        replay = replay_round(parsed_round)
+    for parsed_round, start in zip(game.rounds, round_start_scores(game)):
+        # #104: replay from the game's running total, so every row of the
+        # round featurises the real round-start game score.
+        replay = replay_round(parsed_round, start_scores=start)
         rounds_total += 1
         failure = _classify_round_failure(game_id, parsed_round, replay)
         if failure is not None:
@@ -268,6 +272,7 @@ def _process_game(
                 neutral_decile=neutral_decile,
                 sample_weight=sample_weight,
                 game_id=_gid, round_id=rid,
+                start_scores=start,
             ))
         if want_schupfen:
             schupfen_examples.extend(_stamp_provenance(
@@ -276,6 +281,7 @@ def _process_game(
                     skill_lookup=skill_lookup,
                     neutral_decile=neutral_decile,
                     sample_weight=sample_weight,
+                    start_scores=start,
                 ),
                 game_id_int, rid, neutral_decile,
             ))
@@ -345,7 +351,7 @@ def _classify_round_failure(
             mode="illegal_action",
             detail=f"{kind}: {reason}",
         )
-    actual = replay.final_state.public.scores
+    actual = replay.round_scores
     if actual != parsed.ergebnis:
         return RoundFailure(
             game_id=game_id,

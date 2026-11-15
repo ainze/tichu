@@ -136,6 +136,18 @@ class PublicState:
     # accumulators.
     rich_history: RichHistory = RichHistory()
 
+    @property
+    def scores_at_round_start(self) -> tuple[int, int]:
+        """The game score `(team0, team1)` before this round's tricks.
+
+        The engine credits every banked trick (and Dragon gift) to BOTH
+        `scores` and `round_points_by_player`, so `scores` drifts upward
+        during a round; subtracting each team's banked round points recovers
+        the round-start total. After `_finalise_round` the round points are
+        reset, so this is then the new game total. Team = seat % 2."""
+        rp = self.round_points_by_player
+        return (self.scores[0] - rp[0] - rp[2], self.scores[1] - rp[1] - rp[3])
+
     def __post_init__(self) -> None:
         if not 0 <= self.current_player < NUM_PLAYERS:
             raise ValueError(f"current_player must be in [0, {NUM_PLAYERS}), got {self.current_player}")
@@ -260,6 +272,7 @@ def schupfen_start_state(
     *,
     grand_tichu_callers: frozenset[int] = frozenset(),
     acting_seat: int = 0,
+    scores: tuple[int, int] = (0, 0),
 ) -> GameState:
     """The canonical round-start state at the Schupfen Decision.
 
@@ -275,11 +288,13 @@ def schupfen_start_state(
     `acting_seat` sets `current_player`, which the engine advances through the
     seats during Schupfen — the featurizer one-hots it at an ABSOLUTE slot, so a
     training emitter MUST pin it to the seat it is featurising.
+
+    `scores` is the game score at the start of this round (#104); default 0-0.
     """
     public = PublicState(
         current_player=acting_seat,
         hand_sizes=tuple(len(h) for h in hands),  # type: ignore[arg-type]
-        scores=(0, 0),
+        scores=scores,
         trick=Trick.empty(),
         pending_decision=SchupfenPending(submitted=(None, None, None, None)),
         grand_tichu_callers=grand_tichu_callers,

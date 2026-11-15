@@ -266,3 +266,44 @@ def test_blob_without_schupfen_given_decodes_to_three_nones():
     restored = private_state_from_json(blob)
     assert restored.schupfen_given == (None, None, None)
     assert restored == ps
+
+
+# --- wire `scores` = round-start game total (#104) ---------------------------
+# The live client (August tape) sends `scores` constant for a whole round —
+# the game total BEFORE the round in progress — while `round_points_by_player`
+# grows. The engine instead credits banked tricks to `scores` mid-round. The
+# codec is the adapter between the two conventions.
+
+def _mid_round_public(scores, round_points):
+    return PublicState(
+        current_player=1, hand_sizes=(13, 14, 14, 14), scores=scores,
+        trick=Trick.empty(), round_points_by_player=round_points,
+    )
+
+
+def test_wire_scores_decode_to_the_engine_convention():
+    """Wire 940/460 at round start, this round banked (10, 20, 30, 40):
+    the engine holds 940+10+30 = 980 for team 0 and 460+20+40 = 520 for team 1."""
+    blob = public_state_to_json(_mid_round_public((0, 0), (10, 20, 30, 40)))
+    blob["scores"] = [940, 460]
+    pub = public_state_from_json(blob)
+    assert pub.scores == (980, 520)
+    assert pub.scores_at_round_start == (940, 460)
+
+
+def test_engine_scores_encode_to_the_round_start_total():
+    blob = public_state_to_json(_mid_round_public((980, 520), (10, 20, 30, 40)))
+    assert blob["scores"] == [940, 460]
+
+
+def test_v8_featurizer_sees_the_wire_game_score_untouched():
+    from tichu_training.featurizer import SECTION_OFFSETS, featurize
+    ps = PrivateState(
+        player=1, hand=frozenset({Card(Suit.SWORD, r) for r in range(2, 15)}) | {PHOENIX},
+        public=_mid_round_public((0, 0), (10, 20, 30, 40)),
+    )
+    blob = private_state_to_json(ps)
+    blob["public"]["scores"] = [940, 460]
+    vec = featurize(private_state_from_json(blob))
+    off = SECTION_OFFSETS["team_scores"]
+    assert vec[off:off + 2].tolist() == pytest.approx([0.460, 0.940])  # (mine, theirs)

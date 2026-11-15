@@ -83,7 +83,7 @@ def _worker_loop(
     try:
         from tichu_training.bsw.archive import iter_archive
         from tichu_training.bsw.parser import parse_tch
-        from tichu_training.bsw.records import game_team_totals
+        from tichu_training.bsw.records import game_team_totals, round_start_scores
         from tichu_training.bsw.replay import replay_round
         from tichu_training.action_space import bc_target_for_concrete, legal_mask
         from tichu_training.featurizer import featurize
@@ -106,12 +106,12 @@ def _worker_loop(
             # the acting player's seat. None for an Incomplete Session.
             team_totals = game_team_totals(game)
             valid_rounds = manifest_subset[stem]
-            for parsed_round in game.rounds:
+            for parsed_round, start in zip(game.rounds, round_start_scores(game)):
                 if stop_event.is_set():
                     break
                 if parsed_round.round_index not in valid_rounds:
                     continue
-                replay = replay_round(parsed_round)
+                replay = replay_round(parsed_round, start_scores=start)  # #104
                 if replay.final_state is None:
                     continue
                 team_outcome = float(

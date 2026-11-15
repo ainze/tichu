@@ -515,7 +515,8 @@ class MLAgent(Agent):
     # ------------------------------------------------------------
 
     def _inputs(self, private_state: PrivateState) -> tuple[torch.Tensor, torch.Tensor]:
-        private_state = _with_round_local_scores(private_state)
+        if _trained_on_round_local_scores(self._fz):
+            private_state = _with_round_local_scores(private_state)
         features = torch.from_numpy(self._fz.featurize(private_state)).unsqueeze(0)
         skill = torch.tensor([self._skill_decile], dtype=torch.long)
         return features, skill
@@ -561,9 +562,9 @@ class MLAgent(Agent):
 
 
 def round_local_team_scores(public) -> tuple[int, int]:
-    """The within-round team scores the nets were trained on.
+    """The within-round team scores the PRE-v8 nets were trained on.
 
-    Every training round (BC replay, co-train rollout, the position pool) starts
+    Every pre-v8 training round (BC replay, co-train rollout, the position pool) starts
     at `scores=(0, 0)`, and the engine credits each trick's points to BOTH
     `scores` and `round_points_by_player` from zero (engine.py). So the per-team
     sum of `round_points_by_player` IS the round-local team score — whereas the
@@ -572,6 +573,15 @@ def round_local_team_scores(public) -> tuple[int, int]:
     team 1 = seats {1, 3} (`_team_of` = seat % 2)."""
     rp = public.round_points_by_player
     return (rp[0] + rp[2], rp[1] + rp[3])
+
+
+def _trained_on_round_local_scores(featurizer) -> bool:
+    """True for a pre-v8 featurizer (the frozen v7 / v5 paths): those nets
+    trained on round-local `team_scores`, so serving overwrites the game score.
+    From v8 (#104, ADR-0046) the nets train on the round-start GAME score and
+    the state's `scores` reach the featurizer untouched."""
+    version = str(featurizer.FEATURIZER_VERSION)
+    return int(version.lstrip("v")) < 8
 
 
 def _with_round_local_scores(private_state: PrivateState) -> PrivateState:

@@ -284,9 +284,13 @@ def featurize(private_state: PrivateState) -> np.ndarray:
         out[cursor + rel(seat)] = pub.hand_sizes[seat] / 14.0
     cursor += SECTION_DIMS["hand_sizes"]
 
-    # 3. Team scores / 1000, (mine, theirs). Team = seat % 2.
-    out[cursor] = pub.scores[me % 2] / 1000.0
-    out[cursor + 1] = pub.scores[1 - me % 2] / 1000.0
+    # 3. Team scores / 1000, (mine, theirs). Team = seat % 2. The game score
+    # at ROUND START (#104): the engine adds banked trick points to `scores`
+    # mid-round, which `round_points` already carries — strip them so the
+    # section is constant for the whole round.
+    start = pub.scores_at_round_start
+    out[cursor] = start[me % 2] / 1000.0
+    out[cursor + 1] = start[1 - me % 2] / 1000.0
     cursor += SECTION_DIMS["team_scores"]
 
     # 4. Round points / 100, seat-relative.
