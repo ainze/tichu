@@ -22,7 +22,7 @@ import torch
 from tichu_training.bc.call_model import TichuCallNetwork
 from tichu_training.bc.heads import BCModel
 from tichu_training.bc.schupfen_model import SchupfenNetwork
-from tichu_training.widen import widen_to_current_featurizer
+from tichu_training.widen import widen_into_additive_featurizer
 
 V6_DIM = 591
 # Net Widening is only valid into an ADDITIVE layout, so its one target is v7.
@@ -31,7 +31,7 @@ FEATURIZER_OUTPUT_DIM = 824
 
 
 def _widen(old, new):
-    return widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM,
+    return widen_into_additive_featurizer(old, new, old_feature_dim=V6_DIM,
                                        target_featurizer_version="v7")
 
 
@@ -128,14 +128,15 @@ def test_widening_into_a_mask_consuming_model_zeroes_the_mask_columns():
 
 def test_widening_refuses_a_non_additive_target():
     """ADR-0046: v8 permutes inputs per acting seat, which no zero-padded weight
-    surgery reproduces. The default target is the live (v8) featurizer, and
-    asking for it must fail loudly instead of building a silently wrong net."""
+    surgery reproduces. There is no default target (the live featurizer, v8, is
+    not additive), and asking for v8 must fail loudly instead of building a
+    silently wrong net."""
     from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM as V8_DIM
 
     old = TichuCallNetwork(V6_DIM, skill_dim=8, hidden=16)
     new = TichuCallNetwork(V8_DIM, skill_dim=8, hidden=16)
+    with pytest.raises(TypeError, match="target_featurizer_version"):
+        widen_into_additive_featurizer(old, new, old_feature_dim=V6_DIM)
     with pytest.raises(ValueError, match="additive"):
-        widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM)
-    with pytest.raises(ValueError, match="additive"):
-        widen_to_current_featurizer(old, new, old_feature_dim=V6_DIM,
+        widen_into_additive_featurizer(old, new, old_feature_dim=V6_DIM,
                                     target_featurizer_version="v8")

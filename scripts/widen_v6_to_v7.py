@@ -51,7 +51,7 @@ from tichu_training.checkpoint import Checkpoint
 from tichu_training.featurizer_v7_frozen import (
     FEATURIZER_OUTPUT_DIM, FEATURIZER_VERSION, V6_FEATURIZER_OUTPUT_DIM,
 )
-from tichu_training.widen import widen_to_current_featurizer
+from tichu_training.widen import widen_into_additive_featurizer
 
 log = logging.getLogger("widen_v6_to_v7")
 
@@ -114,7 +114,7 @@ def _widen_bc_checkpoint(src: Path, dest: Path, config: dict, net: str) -> None:
     old = _build(config, net, V6_FEATURIZER_OUTPUT_DIM, use_legal_mask=False)
     old.load_state_dict(state["model"])
     new = _build(config, net, FEATURIZER_OUTPUT_DIM)
-    widen_to_current_featurizer(old, new, old_feature_dim=V6_FEATURIZER_OUTPUT_DIM,
+    widen_into_additive_featurizer(old, new, old_feature_dim=V6_FEATURIZER_OUTPUT_DIM,
                                 target_featurizer_version=FEATURIZER_VERSION)
 
     buf = io.BytesIO()
@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
                          use_legal_mask=False)
             old.load_state_dict(state["models"][net])
             new = _build(config, net, FEATURIZER_OUTPUT_DIM)
-            widen_to_current_featurizer(old, new,
+            widen_into_additive_featurizer(old, new,
                                         old_feature_dim=V6_FEATURIZER_OUTPUT_DIM,
                                         target_featurizer_version=FEATURIZER_VERSION)
             widened[net] = new.state_dict()

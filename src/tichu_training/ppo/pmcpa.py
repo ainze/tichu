@@ -385,13 +385,14 @@ def build_export_agent(*, export_dir, skill_decile: int = 9, featurizer=None):
     featurizer for an older export (e.g. `featurizer_v7_frozen`, ADR-0046);
     None = the live one."""
     from tichu_inference.ml_agent import MLAgent
+    from tichu_training import featurizer as live_featurizer
 
     d = Path(export_dir)
-    extra = {} if featurizer is None else {"featurizer": featurizer}
     return MLAgent(
         d / "policy.pt", skill_decile=skill_decile,
         schupfen_path=d / "schupfen.pt", tichu_call_path=d / "tichu_call.pt",
-        grand_call_path=d / "grand_tichu_call.pt", **extra,
+        grand_call_path=d / "grand_tichu_call.pt",
+        featurizer=featurizer or live_featurizer,
     )
 
 

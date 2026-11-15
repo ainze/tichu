@@ -18,10 +18,12 @@ v6-process game IS a v5-process game.
 Positive mean ⇒ the v6 agent out-scores the v5 champion per round; CI lower bound
 > 0 is the ship-grade verdict. Heavy job (process pool) — do NOT run while training
 is using the CPU (OOM, ADR-0034).
+
+Historical tool: the live featurizer is now v8 and no v6 module was frozen, so the
+v6 side fails at build time (`featurizer_versions.UnknownFeaturizerVersion`).
 """
 
 import argparse
-import importlib
 import sys
 from functools import partial
 from pathlib import Path
@@ -34,24 +36,21 @@ from tichu_ml.registry import build_agent
 # spawned tournament workers, mirroring check_cotrain / eval_matrix).
 import tichu_inference.ml_agent  # noqa: F401,E402
 
-# Featurizer selected by STRING TAG, never by passing the module object: a module
-# cannot be pickled, so a builder carrying one would die at the process-pool
-# boundary. The tag is resolved by import INSIDE the worker.
-_FEATURIZER_MODULES = {
-    "v6": "tichu_training.featurizer",
-    "v5_frozen": "tichu_training.featurizer_v5_frozen",
-    # v8 (ADR-0046): v7 Checkpoints play in a v8 process through this.
-    "v7_frozen": "tichu_training.featurizer_v7_frozen",
-}
+# Featurizer selected by VERSION STRING, never by passing the module object: a
+# module cannot be pickled, so a builder carrying one would die at the
+# process-pool boundary. The version is resolved by import INSIDE the worker,
+# through `featurizer_versions` (the one version -> module map). There is no v6
+# module any more (the live featurizer is v8), so "v6" fails there, loudly.
 
 
-def build_versioned_ml_agent(featurizer_tag: str, **kwargs):
-    """Spawn-safe `ml`-agent builder: resolve the featurizer by tag and inject it.
+def build_versioned_ml_agent(featurizer_version: str, **kwargs):
+    """Spawn-safe `ml`-agent builder: resolve the featurizer by version and inject it.
 
     Top-level (so workers can import it) and module-free in its bound args (only the
-    string tag + string paths cross the pickle boundary)."""
-    fz = importlib.import_module(_FEATURIZER_MODULES[featurizer_tag])
-    return build_agent("ml", featurizer=fz, **kwargs)
+    version string + string paths cross the pickle boundary)."""
+    from tichu_training.featurizer_versions import featurizer_module
+
+    return build_agent("ml", featurizer=featurizer_module(featurizer_version), **kwargs)
 
 
 def _export_paths(export_dir: str) -> dict:
@@ -70,7 +69,7 @@ def run(*, v6_export: str, v5_export: str, pool: str, v6_name: str, v5_name: str
     builders = {
         v6_name: partial(build_versioned_ml_agent, "v6",
                          skill_decile=skill_decile, **_export_paths(v6_export)),
-        v5_name: partial(build_versioned_ml_agent, "v5_frozen",
+        v5_name: partial(build_versioned_ml_agent, "v5",
                          skill_decile=skill_decile, **_export_paths(v5_export)),
     }
     positions = load_full_position_pool(Path(pool))

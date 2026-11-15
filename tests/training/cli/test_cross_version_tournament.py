@@ -46,7 +46,7 @@ def _export_v5_dummy(tmp_path):
 
 def test_v5_builder_pickles_and_round_trips_to_working_agent(tmp_path):
     artifact = _export_v5_dummy(tmp_path)
-    builder = partial(build_versioned_ml_agent, "v5_frozen",
+    builder = partial(build_versioned_ml_agent, "v5",
                       skill_decile=9, checkpoint_path=str(artifact))
 
     # The whole point: this must NOT raise "cannot pickle 'module' object".
@@ -59,8 +59,14 @@ def test_v5_builder_pickles_and_round_trips_to_working_agent(tmp_path):
     assert agent.act(ps) in legal_actions_for(ps)
 
 
-def test_v6_builder_selects_live_featurizer():
+def test_a_v6_builder_fails_clearly_instead_of_playing_the_live_featurizer():
+    # No v6 featurizer module exists in a v8 process; "v6" used to map silently to
+    # the live module (now v8). It must name the problem instead.
+    import pytest
+
+    from tichu_training.featurizer_versions import UnknownFeaturizerVersion
+
     builder = partial(build_versioned_ml_agent, "v6", skill_decile=9, checkpoint_path="unused")
     revived = pickle.loads(pickle.dumps(builder))  # pickles before it ever touches disk
-    assert revived.func is build_versioned_ml_agent
-    assert revived.args == ("v6",)
+    with pytest.raises(UnknownFeaturizerVersion, match="v6"):
+        revived()

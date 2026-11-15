@@ -20,6 +20,7 @@ from dataclasses import fields, replace
 from tichu_engine.legality import BombInterrupt, DragonGive
 from tichu_engine.rich_history import RichHistory
 from tichu_engine.state import (
+    NUM_PLAYERS,
     DragonGivePending,
     GameState,
     MahjongWishPending,
@@ -29,8 +30,6 @@ from tichu_engine.state import (
     SchupfenPending,
     Trick,
 )
-
-NUM_PLAYERS = 4
 
 # PublicState fields that are 4-tuples indexed by absolute seat.
 PER_SEAT_PUBLIC = (

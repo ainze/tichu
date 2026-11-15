@@ -18,20 +18,16 @@ Pre-v8 opponents are gate/eval only. They play through their frozen featurizer
 featurizer, so a pre-v8 opponent can never enter the rollout league.
 """
 
-import importlib
-
 import torch
 
+from tichu_training import featurizer_versions
 from tichu_training.featurizer import FEATURIZER_VERSION
 
 STAMP_KEY = "featurizer_version"
 
-# Pre-v8 generations a gate opponent may be declared as, and the frozen featurizer
-# module each plays through.
-_FROZEN_FEATURIZERS = {
-    "v7": "tichu_training.featurizer_v7_frozen",
-}
-_LIVE_FEATURIZER = "tichu_training.featurizer"
+# Older generations an `extra_opponents` entry may be declared as. Gate-only: each
+# plays through its frozen featurizer module (`featurizer_versions`).
+_GATE_ONLY_VERSIONS = ("v7",)
 
 
 class OpponentVersionError(ValueError):
@@ -40,13 +36,11 @@ class OpponentVersionError(ValueError):
 
 def featurizer_module(version: str):
     """The featurizer module an opponent of `version` plays through."""
-    if version == FEATURIZER_VERSION:
-        return importlib.import_module(_LIVE_FEATURIZER)
-    if version in _FROZEN_FEATURIZERS:
-        return importlib.import_module(_FROZEN_FEATURIZERS[version])
-    raise OpponentVersionError(
-        f"unknown opponent featurizer {version!r}: this run is {FEATURIZER_VERSION}; "
-        f"declarable pre-v8 gate featurizers: {sorted(_FROZEN_FEATURIZERS)}")
+    if not (featurizer_versions.is_live(version) or version in _GATE_ONLY_VERSIONS):
+        raise OpponentVersionError(
+            f"unknown opponent featurizer {version!r}: this run is {FEATURIZER_VERSION}; "
+            f"declarable gate-only featurizers: {sorted(_GATE_ONLY_VERSIONS)}")
+    return featurizer_versions.featurizer_module(version)
 
 
 def declared_featurizer(spec: dict) -> str:
@@ -54,10 +48,6 @@ def declared_featurizer(spec: dict) -> str:
     version = str(spec.get("featurizer", FEATURIZER_VERSION))
     featurizer_module(version)  # validates the name
     return version
-
-
-def is_pre_v8(version: str) -> bool:
-    return version != FEATURIZER_VERSION
 
 
 def check_opponent_version(state: dict, *, declared: str = FEATURIZER_VERSION,

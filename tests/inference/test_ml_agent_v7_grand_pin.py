@@ -4,7 +4,7 @@ Before v8 every caller pinned `current_player=0` at the Grand Tichu decision, so
 v7 Grand Tichu nets only ever saw seat 0 to act there. v8 dropped the pin (the
 Seat To Act is "me", ADR-0046 point 2), so `play_full_round` now hands the asked
 seat. A v7 gate opponent must keep seeing the pinned input — on the frozen-v7
-path only — and its scores stay round-local (`_with_round_local_scores`).
+path only — and its scores stay round-local. A v8 agent feeds the view as is.
 """
 
 from dataclasses import replace
@@ -69,5 +69,6 @@ def test_a_v8_agent_keeps_the_asked_seat_to_act_at_grand():
 
     agent.should_call(view, "grand")
 
-    expected = replace(view, public=replace(view.public, scores=(0, 0)))
-    assert np.array_equal(rec.seen[0], fz_v8.featurize(expected))
+    # v8 feeds the view unchanged: the asked seat to act and the view's scores
+    # (round-start game score, ADR-0046) — no pin, no round-local rewrite.
+    assert np.array_equal(rec.seen[0], fz_v8.featurize(view))

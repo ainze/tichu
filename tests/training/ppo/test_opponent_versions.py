@@ -109,7 +109,7 @@ def test_a_declared_v7_gate_opponent_is_scored_but_kept_out_of_the_rollout():
 
     assert ("served", "s.pt") in r.eval_cycle
     assert ("served", "s.pt") not in r.opp_cycle
-    assert r.featurizers == {"champion": FEATURIZER_VERSION, "served": "v7"}
+    assert r.featurizer_versions == {"champion": FEATURIZER_VERSION, "served": "v7"}
 
 
 def test_a_v7_opponent_in_the_rollout_league_fails_fast():
@@ -163,7 +163,7 @@ def test_a_v7_gate_opponent_and_a_v8_learner_play_a_paired_match(tmp_path, monke
 
     v7_path = tmp_path / "served_v7.pt"
     torch.manual_seed(1)
-    v7_models = _build_models(_ARCH, feature_dim=fz_v7.FEATURIZER_OUTPUT_DIM)
+    v7_models = _build_models(_ARCH, featurizer_version="v7")
     torch.save({"models": {k: m.state_dict() for k, m in v7_models.items()}}, str(v7_path))
     torch.manual_seed(2)
     learner = _build_models(_ARCH)
@@ -175,7 +175,7 @@ def test_a_v7_gate_opponent_and_a_v8_learner_play_a_paired_match(tmp_path, monke
         gate, learner, [("served", str(v7_path))], arch_cfg=_ARCH,
         positions=generate_full_position_pool(seed=3, n=n_deals),
         skill_decile=9, workers=1, export_root=tmp_path / "_gate_export",
-        featurizers={"served": "v7"},
+        featurizer_versions={"served": "v7"},
     )
 
     assert gate.n("served") == 2 * n_deals

@@ -58,11 +58,15 @@ from tichu_training.card_slots import card_slot, slot_to_card
 # The featurizer is INJECTED per agent (default = the live module, v8) so an
 # older export can play in a newer process: `featurizer_v7_frozen` for a v7
 # Checkpoint in the v8 promotion gate and eval (ADR-0046 point 9),
-# `featurizer_v5_frozen` for the v5 cross-version tournament. An injected `featurizer` must expose `featurize` and
-# `FEATURIZER_VERSION`. Only `featurize()` is version-dependent and routed per
-# agent; `_combination_to_action_index` is ACTION-SPACE-bound (v1, shared across
-# featurizer generations — verified byte-identical), so it stays module-level.
+# `featurizer_v5_frozen` for the v5 cross-version tournament. An injected
+# `featurizer` must expose `featurize` and `FEATURIZER_VERSION`; what a
+# generation's nets expect beyond the vector (round-local scores, the pinned
+# Grand Tichu seat) is looked up in `featurizer_versions`. Only `featurize()` is
+# routed per agent; `_combination_to_action_index` is ACTION-SPACE-bound (v1,
+# shared across featurizer generations, verified byte-identical), so it stays
+# module-level.
 from tichu_training import featurizer as _DEFAULT_FEATURIZER
+from tichu_training import featurizer_versions
 from tichu_training.concrete_resolver import resolution_cost_fn
 from tichu_training.featurizer import _combination_to_action_index
 
@@ -74,7 +78,7 @@ _NEUTRAL_SKILL = 10  # the embedding's neutral / cold-start row
 def load_policy_module(path: str | Path, *, featurizer=_DEFAULT_FEATURIZER):
     """Load an exported **policy** module, asserting featurizer + action-space versions.
 
-    The featurizer version asserted is the INJECTED featurizer's (default v6), so a
+    The featurizer version asserted is the INJECTED featurizer's (default: the live one), so a
     v5-stamped export loads iff built with `featurizer=featurizer_v5_frozen`. The
     action-space version is shared across featurizer generations (still `v1`)."""
     return load_exported(
@@ -134,7 +138,7 @@ class MLAgent(Agent):
         # Load each artifact from its path, then hand off to the shared
         # initialiser. `from_loaded` is the path-free entry point the serve
         # builder uses to share one already-loaded module across tier-views.
-        # `featurizer` (default v6) selects the feature generation + load-guard
+        # `featurizer` (default: the live one) selects the feature generation + load-guard
         # version — pass `featurizer_v5_frozen` to run a v5-trained export here.
         # Read the mask stamp from the artifact BEFORE _init_with_modules, which
         # only falls back to module introspection when this is unset.
@@ -230,7 +234,7 @@ class MLAgent(Agent):
             "tichu": float(tichu_threshold), "grand": float(grand_threshold),
         }
         self._skill_decile = int(skill_decile)
-        self._fz = featurizer  # injected featurizer (default v6); see __init__.
+        self._fz = featurizer  # injected featurizer (default: the live one); see __init__.
         self._module = policy_module
         # v7 (ADR-0044): whether this policy takes the legal mask as a trunk
         # input. Path loads read the artifact's stamp (set in __init__ before
@@ -307,9 +311,10 @@ class MLAgent(Agent):
             return False
         # Pre-v8 Grand Tichu nets were trained (and gate-evaluated) with
         # `current_player` pinned to 0 at this decision; v8 dropped the pin
-        # (Seat To Act = "me", ADR-0046 point 2). Restore it for a frozen
-        # older featurizer only, so a v7 gate opponent behaves as it did.
-        if kind == "grand" and self._fz.FEATURIZER_VERSION != _DEFAULT_FEATURIZER.FEATURIZER_VERSION:
+        # (Seat To Act = "me", ADR-0046 point 2). Restore it for those
+        # generations only, so a v7 gate opponent behaves as it did.
+        if kind == "grand" and featurizer_versions.pins_grand_seat_to_act(
+                self._fz.FEATURIZER_VERSION):
             private_state = dataclasses.replace(
                 private_state,
                 public=dataclasses.replace(private_state.public, current_player=0),
@@ -524,7 +529,7 @@ class MLAgent(Agent):
     # ------------------------------------------------------------
 
     def _inputs(self, private_state: PrivateState) -> tuple[torch.Tensor, torch.Tensor]:
-        if _trained_on_round_local_scores(self._fz):
+        if featurizer_versions.trained_on_round_local_scores(self._fz.FEATURIZER_VERSION):
             private_state = _with_round_local_scores(private_state)
         features = torch.from_numpy(self._fz.featurize(private_state)).unsqueeze(0)
         skill = torch.tensor([self._skill_decile], dtype=torch.long)
@@ -582,15 +587,6 @@ def round_local_team_scores(public) -> tuple[int, int]:
     team 1 = seats {1, 3} (`_team_of` = seat % 2)."""
     rp = public.round_points_by_player
     return (rp[0] + rp[2], rp[1] + rp[3])
-
-
-def _trained_on_round_local_scores(featurizer) -> bool:
-    """True for a pre-v8 featurizer (the frozen v7 / v5 paths): those nets
-    trained on round-local `team_scores`, so serving overwrites the game score.
-    From v8 (#104, ADR-0046) the nets train on the round-start GAME score and
-    the state's `scores` reach the featurizer untouched."""
-    version = str(featurizer.FEATURIZER_VERSION)
-    return int(version.lstrip("v")) < 8
 
 
 def _with_round_local_scores(private_state: PrivateState) -> PrivateState:

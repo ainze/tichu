@@ -31,6 +31,7 @@ from tichu_training.bc.call_model import GrandTichuCallNetwork, TichuCallNetwork
 from tichu_training.bc.heads import BCModel
 from tichu_training.bc.schupfen_model import SchupfenNetwork
 from tichu_training.bc.training import load_checkpoint, save_checkpoint
+from tichu_training import featurizer_versions
 from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM, FEATURIZER_VERSION
 from tichu_training.perfect_info import PERFECT_INFO_DIM
 from tichu_training.ppo.cotrain import (
@@ -67,9 +68,10 @@ def _arch_cfg(config) -> dict:
     return {k: config.get(k, {}) for k in _ARCH_CFG_KEYS}
 
 
-def _build_models(config, *, feature_dim: int = FEATURIZER_OUTPUT_DIM) -> dict:
-    # `feature_dim` is this run's featurizer width by default; a pre-v8 gate
-    # opponent (ADR-0046 point 9) is rebuilt at its own generation's width.
+def _build_models(config, *, featurizer_version: str = FEATURIZER_VERSION) -> dict:
+    # Built for this run's featurizer by default; an older gate opponent
+    # (ADR-0046 point 9) is rebuilt at its own generation's input width.
+    feature_dim = featurizer_versions.output_dim(featurizer_version)
     m = config.get("model", {})
     sm = config.get("schupfen_model", {})
     cm = config.get("call_model", {})
@@ -155,7 +157,7 @@ class GateOpponents(NamedTuple):
     opp_cycle: list[tuple[str, str]]        # what the ROLLOUT alternates over
     eval_cycle: list[tuple[str, str]]       # what the greedy eval SCORES
     observe_only: tuple[str, ...]           # scored, but never gates a promotion
-    featurizers: dict | None = None         # name -> featurizer version it plays through
+    featurizer_versions: dict[str, str]     # name -> featurizer version it plays through
 
 
 def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
@@ -190,11 +192,12 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
     in the greedy gate only; the batched rollout policies call the live
     featurizer, so such an entry must say `rollout: false`.
     """
-    from tichu_training.ppo.opponent_files import declared_featurizer, is_pre_v8
+    from tichu_training.featurizer_versions import is_live
+    from tichu_training.ppo.opponent_files import declared_featurizer
 
     opp_cycle = list(base_cycle)
     opponents = [name for name, _ in opp_cycle]
-    featurizers = {name: FEATURIZER_VERSION for name in opponents}
+    versions = {name: FEATURIZER_VERSION for name in opponents}
     eval_extras: list[tuple[str, str]] = []
     observe_only: list[str] = []
     off_cycle: list[str] = []
@@ -205,13 +208,13 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
         require = bool(spec.get("require", True))
         version = declared_featurizer(spec)
         rollout = bool(spec.get("rollout", require))
-        if rollout and is_pre_v8(version):
+        if rollout and not is_live(version):
             raise ValueError(
-                f"extra_opponent {name!r} is a pre-v8 ({version}) net and cannot "
+                f"extra_opponent {name!r} is a {version} net and cannot "
                 f"enter the rollout league (the rollout featurizes with "
                 f"{FEATURIZER_VERSION}); set `rollout: false` to keep it gate-only")
         opponents.append(name)
-        featurizers[name] = version
+        versions[name] = version
         eval_extras.append((name, path))
         if not require:
             observe_only.append(name)
@@ -231,7 +234,7 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
         opp_cycle=opp_cycle,
         eval_cycle=opp_cycle + [e for e in eval_extras if e[0] in off],
         observe_only=tuple(observe_only),
-        featurizers=featurizers,
+        featurizer_versions=versions,
     )
 
 
@@ -476,7 +479,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     champion_path = None
     gate_opp_cycle = None   # [(opponent_name, weights_path)] the rollout alternates over
     gate_eval_cycle = None  # gate_opp_cycle + observe-only extras — what the greedy eval scores
-    gate_featurizers: dict = {}  # opponent name -> featurizer version (ADR-0046 point 9)
+    gate_featurizer_versions: dict = {}  # opponent name -> featurizer version (ADR-0046 point 9)
     gate_log_path = run_dir / "promotion_gate.csv"
     _save_champion = None
     reanchor_on_promote = False
@@ -550,7 +553,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             gate_opp_cycle = resolved.opp_cycle
             gate_eval_cycle = resolved.eval_cycle
             gate_observe_only = list(resolved.observe_only)
-            gate_featurizers = dict(resolved.featurizers or {})
+            gate_featurizer_versions = dict(resolved.featurizer_versions)
             # A greedy window is ONE mini-tournament => 2*n_deals seat-swapped obs per
             # opponent, filled in a single eval (so gate.ready() trips immediately after
             # it); the sampled window instead accumulates positions_per_iter per iter.
@@ -652,7 +655,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             gate, models, gate_eval_cycle, arch_cfg=gate_arch_cfg,
             positions=eval_positions, skill_decile=skill_decile,
             workers=greedy_workers, export_root=run_dir / "_gate_export",
-            featurizers=gate_featurizers,
+            featurizer_versions=gate_featurizer_versions,
         )
         if progress:
             # Report the POOL DEPTH each opponent now carries, not just "done". Under

@@ -62,13 +62,13 @@ def export_live_models(models: dict, out_dir, *,
     (matches `export_nets` / `export_model`).
 
     `featurizer_version` is the generation the nets were built for (default: this
-    run's); a pre-v8 gate opponent is traced at its own width and stamped with its
+    run's); an older gate opponent is traced at its own width and stamped with its
     own version, so `MLAgent` loads it only with the matching frozen featurizer."""
-    from tichu_training.ppo.opponent_files import featurizer_module
+    from tichu_training.featurizer_versions import output_dim
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    width = featurizer_module(featurizer_version).FEATURIZER_OUTPUT_DIM
+    width = output_dim(featurizer_version)
     example = (torch.randn(1, width), torch.tensor([0], dtype=torch.long))
     paths: dict[str, str] = {}
     for net_key in _NET_TYPES:
@@ -102,13 +102,13 @@ def export_opponent(weights_path: str, arch_cfg: dict, out_dir, *,
     reconstructs the exact net shapes.
 
     The file's featurizer stamp is checked against `featurizer_version` (ADR-0046
-    point 9). A pre-v8 opponent (`"v7"`) is rebuilt at that generation's input
+    point 9). An older opponent (`"v7"`) is rebuilt at that generation's input
     width; the hidden arch is still `arch_cfg`'s."""
     from tichu_training.cli.train_cotrain import _build_models
     from tichu_training.ppo.opponent_files import featurizer_module, load_opponent_weights
 
-    width = featurizer_module(featurizer_version).FEATURIZER_OUTPUT_DIM
-    models = _build_models(arch_cfg, feature_dim=width)
+    featurizer_module(featurizer_version)  # a declarable opponent version
+    models = _build_models(arch_cfg, featurizer_version=featurizer_version)
     state = load_opponent_weights(weights_path, declared=featurizer_version)
     for net_key in _NET_TYPES:
         models[net_key].load_state_dict(state["models"][net_key])
@@ -118,7 +118,7 @@ def export_opponent(weights_path: str, arch_cfg: dict, out_dir, *,
 def greedy_pair_margins(
     learner_kwargs: dict, opp_kwargs: dict, positions, *,
     skill_decile: int, workers: int = 1,
-    opp_featurizer: str = FEATURIZER_VERSION,
+    opp_featurizer_version: str = FEATURIZER_VERSION,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Seat-swapped greedy learner-minus-opponent margins over `positions` as
     `(totals, call_bonuses)` — 2*len(positions) values each, one per paired
@@ -132,12 +132,12 @@ def greedy_pair_margins(
     iter27008 champion read as +0.14 overall while being +5.5 on card play and -5.4
     on calls — a trade invisible to a total-only gate for 27k iterations.
 
-    `opp_featurizer` is the generation the opponent's export was built for; a pre-v8
-    opponent's agent is built with its frozen featurizer injected (ADR-0046 point 9)."""
+    `opp_featurizer_version` is the generation the opponent's export was built for;
+    an older opponent's agent is built with its frozen featurizer injected (ADR-0046 point 9)."""
     from tichu_training.ppo.opponent_files import build_ml_agent_for
 
     builder_learner = partial(_build_agent, "ml", skill_decile=skill_decile, **learner_kwargs)
-    builder_opp = partial(build_ml_agent_for, opp_featurizer,
+    builder_opp = partial(build_ml_agent_for, opp_featurizer_version,
                           skill_decile=skill_decile, **opp_kwargs)
     totals, call_bonus = collect_pair_deltas(
         builder_learner, builder_opp, positions, workers=workers,
@@ -148,7 +148,7 @@ def greedy_pair_margins(
 def record_greedy_window(
     gate, learner_models: dict, opp_cycle, *,
     arch_cfg: dict, positions, skill_decile: int, workers: int, export_root,
-    featurizers: dict | None = None,
+    featurizer_versions: dict[str, str] | None = None,
 ) -> None:
     """Run ONE greedy mini-tournament of the live learner vs EACH pool opponent in
     `opp_cycle` (`[(name, weights_path), ...]`) and record the per-deal margins into
@@ -156,17 +156,18 @@ def record_greedy_window(
     — unlike the sampled gate's per-iteration accumulation — the verdict can be drawn
     immediately after. The learner is exported once and reused across opponents.
 
-    `featurizers` maps an opponent name to the featurizer version it plays through
-    (`GateOpponents.featurizers`); a name absent from it is this run's version."""
+    `featurizer_versions` maps an opponent name to the featurizer version it plays
+    through (`GateOpponents.featurizer_versions`); a name absent from it is this
+    run's version."""
     root = Path(export_root)
     learner_kwargs = export_live_models(learner_models, root / "learner")
     for name, weights_path in opp_cycle:
-        version = (featurizers or {}).get(name, FEATURIZER_VERSION)
+        version = (featurizer_versions or {}).get(name, FEATURIZER_VERSION)
         opp_kwargs = export_opponent(weights_path, arch_cfg, root / f"opp_{name}",
                                      featurizer_version=version)
         totals, call_bonus = greedy_pair_margins(
             learner_kwargs, opp_kwargs, positions,
-            skill_decile=skill_decile, workers=workers, opp_featurizer=version,
+            skill_decile=skill_decile, workers=workers, opp_featurizer_version=version,
         )
         # The promote decision stays on `totals`; the split rides along as diagnostics
         # so a card-play-for-call-bonus trade is visible per window instead of only at
