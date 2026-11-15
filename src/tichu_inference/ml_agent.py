@@ -583,10 +583,9 @@ def round_local_team_scores(public) -> tuple[int, int]:
     `scores` and `round_points_by_player` from zero (engine.py). So the per-team
     sum of `round_points_by_player` IS the round-local team score — whereas the
     `scores` field arriving over /act is the GAME-cumulative total (0..1000+),
-    which the nets never saw and react to spuriously. Team 0 = seats {0, 2},
-    team 1 = seats {1, 3} (`_team_of` = seat % 2)."""
-    rp = public.round_points_by_player
-    return (rp[0] + rp[2], rp[1] + rp[3])
+    which the nets never saw and react to spuriously. That per-team sum is
+    `PublicState.round_points_by_team`."""
+    return public.round_points_by_team
 
 
 def _with_round_local_scores(private_state: PrivateState) -> PrivateState:

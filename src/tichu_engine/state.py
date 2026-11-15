@@ -95,6 +95,12 @@ class SchupfenPending:
 PendingDecision = Union[DragonGivePending, MahjongWishPending, SchupfenPending]
 
 
+def _team_round_points(round_points_by_player: tuple[int, ...]) -> tuple[int, int]:
+    """Sum per-seat round points into `(team0, team1)`. Team = seat % 2."""
+    rp = round_points_by_player
+    return (rp[0] + rp[2], rp[1] + rp[3])
+
+
 @dataclass(frozen=True)
 class PublicState:
     current_player: int
@@ -137,6 +143,14 @@ class PublicState:
     rich_history: RichHistory = RichHistory()
 
     @property
+    def round_points_by_team(self) -> tuple[int, int]:
+        """This round's banked points per team `(team0, team1)`. Team = seat % 2.
+
+        Every round starts at zero round points, so this is also the round-local
+        team score the pre-v8 nets were trained on."""
+        return _team_round_points(self.round_points_by_player)
+
+    @property
     def scores_at_round_start(self) -> tuple[int, int]:
         """The game score `(team0, team1)` before this round's tricks.
 
@@ -144,9 +158,19 @@ class PublicState:
         `scores` and `round_points_by_player`, so `scores` drifts upward
         during a round; subtracting each team's banked round points recovers
         the round-start total. After `_finalise_round` the round points are
-        reset, so this is then the new game total. Team = seat % 2."""
-        rp = self.round_points_by_player
-        return (self.scores[0] - rp[0] - rp[2], self.scores[1] - rp[1] - rp[3])
+        reset, so this is then the new game total. Inverse of
+        `scores_from_round_start`."""
+        team = self.round_points_by_team
+        return (self.scores[0] - team[0], self.scores[1] - team[1])
+
+    @staticmethod
+    def scores_from_round_start(
+        round_start: tuple[int, int], round_points_by_player: tuple[int, ...],
+    ) -> tuple[int, int]:
+        """The engine's `scores` from a round-start game total: this round's
+        banked points are already credited. Inverse of `scores_at_round_start`."""
+        team = _team_round_points(round_points_by_player)
+        return (round_start[0] + team[0], round_start[1] + team[1])
 
     def __post_init__(self) -> None:
         if not 0 <= self.current_player < NUM_PLAYERS:
