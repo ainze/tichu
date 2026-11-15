@@ -81,3 +81,22 @@ def test_rollouts_exercise_bombs_and_dragon():
         for _, action in _rollout(seed):
             kinds.add(type(action).__name__)
     assert {"BombInterrupt", "DragonGive", "SchupfenPass", "MahjongWish"} <= kinds
+
+
+def test_rotate_private_keeps_the_self_only_schupfen_fields():
+    """`schupfen_received` and `schupfen_given` (#102) are by RELATIVE give
+    direction, so turning the table leaves them unchanged. Checked on states
+    after the exchange, where both are populated."""
+    checked = 0
+    for state, _ in _rollout(3):
+        if state.schupfen_received[0] is None:
+            continue
+        for seat in range(4):
+            pv = state.private_view(seat)
+            assert all(c is not None for c in pv.schupfen_given)
+            for k in (1, 2, 3):
+                rot = sr.rotate_private(pv, k)
+                assert rot.schupfen_received == pv.schupfen_received
+                assert rot.schupfen_given == pv.schupfen_given
+                checked += 1
+    assert checked > 0
