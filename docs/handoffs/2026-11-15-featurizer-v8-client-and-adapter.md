@@ -44,12 +44,13 @@ None of these needs a change if the client behaves as our August request tape sh
 
 | Field | What v8 needs | What we saw (tape of 2026-08-10) |
 |---|---|---|
-| `public.scores` | The **game** score toward 1,000 for teams (seats 0+2, seats 1+3), **as it stood at the start of the current round**. Not including points from the round in progress | Game totals such as [940, 460]. Please confirm they do not change during a round |
+| `public.scores` | The **game** score toward 1,000 for teams (seats 0+2, seats 1+3), **as it stood at the start of the current round**. Not including points from the round in progress. The server now adds this round's points (`round_points_by_player`) on decode, so a client that sends totals already including the round in progress would have those points **counted twice** | Game totals such as [940, 460]. Please confirm they do not change during a round |
 | `public.tichu_callers` on a **Schupfen** request | Any seat that has already called Tichu before the exchange must be listed | Non-empty in 3 of 36 Schupfen requests, so this appears to work |
 | `public.grand_tichu_callers` at the **Grand Tichu** decision | The seats that declared before this seat was asked | Present |
 | `public.trick.leader` | The seat **currently winning** the trick (it changes with each play), not the seat that started it | An earlier client build sent the starter. Please confirm this is fixed |
 | `public.rich_history` | Present on every request | Present on all 379 taped requests |
 | `public.current_player` | The true seat to act. In a Bomb Window poll it is **not** the polled seat | Honest polls, per the arena contract |
+| `public.current_player` at a **Dragon give** | The seat that must decide the give: the trick winner, unless the winner has already gone out, in which case the next active seat (this is how the engine sets it) | Not checked on the tape |
 
 ### 1.3 Telling v7 and v8 servers apart
 
