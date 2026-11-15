@@ -192,6 +192,7 @@ def _process_game(
     recency_cutoff_game_id: int,
     recency_weight: float,
     bundle_tasks: frozenset[str] = frozenset(),
+    skip_forced_play: bool = False,
     neutral_decile: int = _DEFAULT_SKILL_BUCKETS,
 ) -> _GameResult:
     """Replay every round of `game` and emit per-decision records for the
@@ -253,6 +254,7 @@ def _process_game(
                 sample_weight=sample_weight,
                 team_totals=team_totals,
                 neutral_decile=neutral_decile,
+                skip_forced_play=skip_forced_play,
             ))
         if want_calls:
             # call_emit sets game_id (str, the split key) + round_id + guards
@@ -312,6 +314,7 @@ def _parse_and_process(
     recency_cutoff_game_id: int,
     recency_weight: float,
     bundle_tasks: frozenset[str] = frozenset(),
+    skip_forced_play: bool = False,
 ) -> _GameResult:
     """Worker for `stream_raw_to_parquet`: parse `.tch` text + replay + emit
     in one process boundary crossing. Moves the parse cost off the dispatcher
@@ -334,6 +337,7 @@ def _parse_and_process(
         recency_cutoff_game_id=recency_cutoff_game_id,
         recency_weight=recency_weight,
         bundle_tasks=bundle_tasks,
+        skip_forced_play=skip_forced_play,
     )
 
 
@@ -393,6 +397,7 @@ def stream_to_parquet(
     rows_per_flush: int = _DEFAULT_ROWS_PER_FLUSH,
     workers: int = 1,
     bundle_dirs: Mapping[str, Path] | None = None,
+    skip_forced_play: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
 ) -> StreamStats:
     """Stream pre-parsed games to per-decision Parquet shards, filtering at
@@ -415,6 +420,7 @@ def stream_to_parquet(
         recency_cutoff_game_id=recency_cutoff_game_id,
         recency_weight=recency_weight,
         bundle_tasks=frozenset(bundle_dirs or ()),
+        skip_forced_play=skip_forced_play,
     )
     return _run_stream(
         games, output_dir, worker,
@@ -435,6 +441,7 @@ def stream_raw_to_parquet(
     rows_per_flush: int = _DEFAULT_ROWS_PER_FLUSH,
     workers: int = 1,
     bundle_dirs: Mapping[str, Path] | None = None,
+    skip_forced_play: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
 ) -> StreamStats:
     """Stream raw `(game_id, tch_text)` pairs to per-decision Parquet shards,
@@ -451,6 +458,7 @@ def stream_raw_to_parquet(
         recency_cutoff_game_id=recency_cutoff_game_id,
         recency_weight=recency_weight,
         bundle_tasks=frozenset(bundle_dirs or ()),
+        skip_forced_play=skip_forced_play,
     )
     return _run_stream(
         pairs, output_dir, worker,
@@ -666,6 +674,7 @@ def _emit_bc_examples_for_round(
     sample_weight: float,
     team_totals: tuple[int, int] | None,
     neutral_decile: int,
+    skip_forced_play: bool = False,
 ):
     """Yield one `BCExample` per BC-relevant decision in a validated round.
 
@@ -712,6 +721,8 @@ def _emit_bc_examples_for_round(
         mask = legal_mask(
             decision_type, pre_state, player, cached_actions=cached_actions,
         )
+        if skip_forced_play and decision_type == "play" and int(mask.sum()) == 1:
+            continue  # Forced Play Decision: zero gradient (ADR-0044 §4)
         if not mask[target]:
             continue
         handle = parsed_round.handles[player]

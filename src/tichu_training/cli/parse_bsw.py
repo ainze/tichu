@@ -78,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="Comma-separated tasks to materialise when --bundle-out-dir is set: any of "
                         f"{','.join(_IMPLEMENTED_BUNDLE_TASKS)}, or 'all' (= all implemented; belief "
                         "is gated and must be named explicitly once available). Default 'all'.")
+    p.add_argument("--skip-forced-play", action="store_true",
+                   help="Drop Forced Play Decisions (exactly one legal Intent) from the bc bundle "
+                        "(ADR-0044). Same rows as materialise_bc --skip-forced-play; without it the "
+                        "full-corpus bundle is ~64%% larger.")
     p.add_argument("--subset", type=int, default=None, metavar="N", help="Limit to first N games (sorted by game_id)")
     p.add_argument("--game-id", action="append", default=None, metavar="ID", dest="game_ids",
                    help="Process only this game_id (repeatable). Also dumps the raw .tch text to "
@@ -179,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             recency_weight=args.recency_weight,
             workers=effective_workers,
             bundle_dirs=bundle_dirs,
+            skip_forced_play=args.skip_forced_play,
             on_game_done=_on_game_done,
         )
     finally:
