@@ -15,7 +15,7 @@ def test_each_version_resolves_to_its_own_module_and_width():
     assert fv.featurizer_module("v5") is featurizer_v5_frozen
     assert fv.featurizer_module("v7") is featurizer_v7_frozen
     assert fv.featurizer_module("v8") is featurizer
-    assert (fv.output_dim("v5"), fv.output_dim("v7"), fv.output_dim("v8")) == (224, 824, 797)
+    assert (fv.output_dim("v5"), fv.output_dim("v7"), fv.output_dim("v8")) == (224, 824, 965)
 
 
 def test_a_version_with_no_module_fails_by_name():

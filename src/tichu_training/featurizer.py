@@ -17,7 +17,9 @@ leaves the Feature Vector unchanged. `current_player` becomes the relative
 **Seat To Act** (`seat_to_act`): "me" on an ordinary turn and at the Grand Tichu
 decision, another seat in a Bomb Window poll. `declined_top`, `lead_summary` and
 `pass_pressure` are dropped — each is a deterministic function of `declined_ctx`,
-`lead_profile` and `pressure_profile`. 824 → 797. No prefix of a v8 vector
+`lead_profile` and `pressure_profile`. 824 → 797. `schupfen_given[3][56]` (the
+three cards the acting seat passed, #102) follows `schupfen_received`: 797 → 965.
+No prefix of a v8 vector
 reproduces a v6 or v7 one; v7 Checkpoints play through `featurizer_v7_frozen`.
 
 v4 over v3: replaces the 1,809-dim one-hot over the v1 Action Space with
@@ -54,7 +56,9 @@ FEATURIZER_VERSION: str = "v8"
 
 # v8 (ADR-0046): Seat-Relative Encoding of the eight v4-era absolute-seat
 # sections, `current_player` -> relative `seat_to_act`, and the 27-dim bounded
-# cleanup (`declined_top`, `lead_summary`, `pass_pressure`). 824 -> 797.
+# cleanup (`declined_top`, `lead_summary`, `pass_pressure`). 824 -> 797. Plus
+# `schupfen_given[3][56]` (#102, ADR-0046 point 4) after `schupfen_received`:
+# 797 -> 965.
 #
 # v7 (ADR-0044): + the Rich History Block (233 dims), appended to v6.
 
@@ -97,6 +101,7 @@ SECTION_DIMS: dict[str, int] = {
     "trick_leader": 4,        # v6: who led the current trick, relative-seat
     "played_by": 4 * 56,      # v6: per-player provenance, relative-seat planes
     "schupfen_received": 3 * 56,  # v6: self-only, 3 give-directions × 56
+    "schupfen_given": 3 * 56,     # v8 (#102): self-only, [to_next, to_partner, to_previous] × 56
     # ---- The Rich History Block (v7, ADR-0044), 233 dims. --------------------
     # v8 (ADR-0046) ends the v7 append-only rule: the v6 B-core sections that
     # used to sit here (`declined_top`, `lead_summary`, `pass_pressure`) are
@@ -118,7 +123,7 @@ SECTION_DIMS: dict[str, int] = {
 }
 FEATURIZER_OUTPUT_DIM: int = sum(SECTION_DIMS.values())
 
-assert FEATURIZER_OUTPUT_DIM == 797
+assert FEATURIZER_OUTPUT_DIM == 965
 
 # The Rich History Block (ADR-0044): the per-opponent, round-long channels. All
 # zero at the Grand Tichu and Schupfen Decisions (nothing has been played yet).
@@ -375,7 +380,16 @@ def featurize(private_state: PrivateState) -> np.ndarray:
             out[cursor + direction * 56 + _card_slot(card)] = 1.0
     cursor += SECTION_DIMS["schupfen_received"]
 
-    # 16. The v7 Rich History Block (ADR-0044): a pure read-out of the engine's
+    # 16. schupfen_given (v8, ADR-0046 point 4, #102): self-only — the three
+    # cards the acting seat passed, by relative give-direction [to_next,
+    # to_partner, to_previous]. Raw: set for the whole round, not cleared when a
+    # given card is played (`played_by` says that). All-zero before the exchange.
+    for direction, card in enumerate(private_state.schupfen_given):
+        if card is not None:
+            out[cursor + direction * 56 + _card_slot(card)] = 1.0
+    cursor += SECTION_DIMS["schupfen_given"]
+
+    # 17. The v7 Rich History Block (ADR-0044): a pure read-out of the engine's
     # accumulator, relative-seat ordered (next / partner / previous) and
     # normalised, with the raw values kept in engine state per the v6 convention.
     # Self is excluded — this is a per-OPPONENT projection.

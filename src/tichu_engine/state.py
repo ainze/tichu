@@ -197,7 +197,7 @@ class PrivateState:
     ] = (None, None, None)
     # v8 (ADR-0046, #102): self-only — the three cards this player passed, by
     # relative give-direction (to_next, to_partner, to_previous). None before
-    # the exchange resolves. Wire/state plumbing only; not yet a feature section.
+    # the exchange resolves. Featurized as the v8 `schupfen_given` section.
     schupfen_given: tuple[
         CardOrSpecial | None, CardOrSpecial | None, CardOrSpecial | None,
     ] = (None, None, None)

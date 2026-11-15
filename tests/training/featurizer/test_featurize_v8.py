@@ -16,10 +16,12 @@ import numpy as np
 import pytest
 
 from tichu_engine import seat_rotation as sr
-from tichu_engine.cards import Card, MAHJONG, Suit
+from tichu_engine.cards import Card, DRAGON, MAHJONG, Suit
 from tichu_engine.combinations import Single
 from tichu_engine.engine import step
-from tichu_engine.legality import BombInterrupt, legal_actions, legal_bomb_interrupts
+from tichu_engine.legality import (
+    BombInterrupt, SchupfenPass, legal_actions, legal_bomb_interrupts,
+)
 from tichu_engine.state import (
     DragonGivePending,
     MahjongWishPending,
@@ -32,7 +34,9 @@ from tichu_engine.state import (
     grand_tichu_decision_state,
 )
 from tichu_training import featurizer_v7_frozen as fz7
+from tichu_training.card_slots import card_slot
 from tichu_training.featurizer import (
+    CONTINUOUS_FEATURE_COLUMNS,
     FEATURIZER_OUTPUT_DIM,
     FEATURIZER_VERSION,
     SECTION_DIMS,
@@ -55,7 +59,7 @@ V8_LAYOUT = [
     ("out_order", 16), ("tichu_callers", 4), ("grand_tichu_callers", 4),
     ("mahjong_wish", 15), ("seat_to_act", 4), ("phase", 5),
     ("trick_top_combo", 50), ("trick_passes", 4), ("trick_leader", 4),
-    ("played_by", 224), ("schupfen_received", 168),
+    ("played_by", 224), ("schupfen_received", 168), ("schupfen_given", 168),
     ("declined_ctx", 54), ("declined_count", 18), ("declined_len", 6),
     ("declined_bomb", 3), ("declined_stakes", 3), ("wish_void", 39),
     ("wish_soft", 39), ("lead_profile", 9), ("pressure_profile", 6),
@@ -65,15 +69,18 @@ V8_LAYOUT = [
 
 def test_version_and_dim():
     assert FEATURIZER_VERSION == "v8"
-    assert FEATURIZER_OUTPUT_DIM == 797
+    assert FEATURIZER_OUTPUT_DIM == 965
 
 
-def test_layout_is_v7_minus_the_three_dropped_sections_in_v7_order():
+def test_layout_is_v7_minus_the_three_dropped_sections_plus_schupfen_given():
     """ADR-0046 point 5: nothing is reordered or renamed beyond point 1's
-    `current_player` -> `seat_to_act`. No `schupfen_given` in this build."""
+    `current_player` -> `seat_to_act`; point 4 (#102) inserts `schupfen_given`
+    directly after `schupfen_received`."""
     assert list(SECTION_DIMS.items()) == V8_LAYOUT
+    assert (SECTION_OFFSETS["schupfen_given"]
+            == SECTION_OFFSETS["schupfen_received"] + 168)
     for gone in ("current_player", "declined_top", "lead_summary",
-                 "pass_pressure", "schupfen_given"):
+                 "pass_pressure"):
         assert gone not in SECTION_DIMS
 
 
@@ -254,7 +261,7 @@ def test_rollouts_cover_every_decision_kind():
 PER_SEAT_SECTIONS = [
     "hand_sizes", "team_scores", "round_points", "out_order", "tichu_callers",
     "grand_tichu_callers", "seat_to_act", "trick_passes", "trick_leader",
-    "played_by", "schupfen_received", "declined_ctx", "declined_count",
+    "played_by", "schupfen_received", "schupfen_given", "declined_ctx", "declined_count",
     "declined_len", "declined_bomb", "declined_stakes", "wish_void", "wish_soft",
     "lead_profile", "pressure_profile",
 ]
@@ -354,7 +361,93 @@ def test_surviving_sections_carry_over_from_v7_for_seat_zero():
             continue
         v8, v7 = featurize(pv), fz7.featurize(pv)
         for name in SECTION_DIMS:
-            if name == "team_scores":
+            if name in ("team_scores", "schupfen_given"):  # not in v7
                 continue
             v7_name = "current_player" if name == "seat_to_act" else name
             np.testing.assert_array_equal(_section(v8, name), _v7(v7, v7_name), err_msg=name)
+
+
+# ---------------------------------------------------------------------------
+# schupfen_given (ADR-0046 point 4, #102): the three cards the acting seat
+# passed, raw (set for the whole round), relative give-direction planes
+# [to_next, to_partner, to_previous].
+# ---------------------------------------------------------------------------
+
+
+def _given_planes(vec):
+    return _section(vec, "schupfen_given").reshape(3, 56)
+
+
+def test_card_given_to_partner_lands_in_the_middle_plane_at_its_slot():
+    pv = dataclasses.replace(_seat1_state(), schupfen_given=(None, DRAGON, None))
+    planes = _given_planes(featurize(pv))
+    assert planes[1, card_slot(DRAGON)] == 1.0
+    assert planes.sum() == 1.0
+
+
+def test_each_direction_has_its_own_plane():
+    a, b, c = Card(Suit.STAR, 2), Card(Suit.STAR, 3), Card(Suit.STAR, 4)
+    pv = dataclasses.replace(_seat1_state(), schupfen_given=(a, b, c))
+    planes = _given_planes(featurize(pv))
+    assert (planes[0, card_slot(a)], planes[1, card_slot(b)],
+            planes[2, card_slot(c)]) == (1.0, 1.0, 1.0)
+    assert planes.sum() == 3.0
+
+
+def _exchanged(seed):
+    """State right after the exchange resolves, and each seat's submission."""
+    state = deal_for_schupfen(seed)
+    sent = {}
+    while isinstance(state.public.pending_decision, SchupfenPending):
+        seat = state.public.current_player
+        hand = sorted(state.hands[seat], key=repr)
+        sent[seat] = (hand[0], hand[1], hand[2])
+        state, _, _, _ = step(state, SchupfenPass(
+            to_next=hand[0], to_partner=hand[1], to_previous=hand[2]))
+    return state, sent
+
+
+def test_schupfen_given_is_all_zero_before_the_exchange():
+    """Grand Tichu and Schupfen decisions featurize before the exchange."""
+    for seed in (0, 3):
+        for _, pv in _grand_views(seed):
+            assert not _section(featurize(pv), "schupfen_given").any()
+        state = deal_for_schupfen(seed)
+        for seat in range(4):
+            assert not _section(featurize(state.private_view(seat)),
+                                "schupfen_given").any()
+
+
+def test_exactly_three_bits_after_the_exchange_matching_the_submission():
+    state, sent = _exchanged(5)
+    for seat in range(4):
+        planes = _given_planes(featurize(state.private_view(seat)))
+        assert planes.sum() == 3.0
+        for direction, card in enumerate(sent[seat]):
+            assert planes[direction, card_slot(card)] == 1.0
+
+
+def test_schupfen_given_is_a_bit_packed_indicator_section():
+    """The bundle writers bit-pack every column outside CONTINUOUS_FEATURE_COLUMNS
+    and reject non-0/1 values there; schupfen_given is a 0/1 one-hot."""
+    start = SECTION_OFFSETS["schupfen_given"]
+    cols = set(range(start, start + 168))
+    assert not cols & set(CONTINUOUS_FEATURE_COLUMNS)
+
+
+def test_schupfen_given_stays_set_after_the_given_card_is_played():
+    """Raw version: the section is not cleared when a given card is played."""
+    state, sent = _exchanged(0)
+    expected = {s: _section(featurize(state.private_view(s)), "schupfen_given").copy()
+                for s in range(4)}
+    given_cards = {c for cards in sent.values() for c in cards}
+    played_a_given_card = False
+    done = False
+    while not done:
+        played_a_given_card |= bool(given_cards - set().union(*state.hands))
+        for s in range(4):
+            np.testing.assert_array_equal(
+                _section(featurize(state.private_view(s)), "schupfen_given"),
+                expected[s])
+        state, _, done, _ = step(state, sorted(legal_actions(state), key=repr)[-1])
+    assert played_a_given_card

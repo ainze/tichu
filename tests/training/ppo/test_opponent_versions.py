@@ -146,7 +146,7 @@ def test_a_v7_gate_opponent_and_a_v8_learner_play_a_paired_match(tmp_path, monke
     from tichu_training.ppo.greedy_gate import record_greedy_window
     from tichu_training.ppo.promotion_gate import PromotionGate
 
-    assert (fz_v7.FEATURIZER_OUTPUT_DIM, fz_v8.FEATURIZER_OUTPUT_DIM) == (824, 797)
+    assert (fz_v7.FEATURIZER_OUTPUT_DIM, fz_v8.FEATURIZER_OUTPUT_DIM) == (824, 965)
     seen = {"v7": set(), "v8": set()}
 
     def spy(module, tag):
@@ -179,7 +179,7 @@ def test_a_v7_gate_opponent_and_a_v8_learner_play_a_paired_match(tmp_path, monke
     )
 
     assert gate.n("served") == 2 * n_deals
-    assert seen == {"v7": {824}, "v8": {797}}
+    assert seen == {"v7": {824}, "v8": {965}}
     assert not [r for r in caplog.records if "fallback" in r.getMessage()]
 
 

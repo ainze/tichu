@@ -78,9 +78,10 @@ def test_dropped_sections_are_absent():
         )
 
 
-def test_v8_total_dim_is_797():
-    # v7's 824 minus declined_top (18), lead_summary (6), pass_pressure (3).
-    assert FEATURIZER_OUTPUT_DIM == 797
+def test_v8_total_dim_is_965():
+    # v7's 824 minus declined_top (18), lead_summary (6), pass_pressure (3),
+    # plus schupfen_given (168, #102).
+    assert FEATURIZER_OUTPUT_DIM == 965
 
 
 def test_trick_top_combo_section_is_50_dims():
