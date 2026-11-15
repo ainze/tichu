@@ -159,6 +159,12 @@ class PrivateState:
     schupfen_received: tuple[
         CardOrSpecial | None, CardOrSpecial | None, CardOrSpecial | None,
     ] = (None, None, None)
+    # v8 (ADR-0046, #102): self-only — the three cards this player passed, by
+    # relative give-direction (to_next, to_partner, to_previous). None before
+    # the exchange resolves. Wire/state plumbing only; not yet a feature section.
+    schupfen_given: tuple[
+        CardOrSpecial | None, CardOrSpecial | None, CardOrSpecial | None,
+    ] = (None, None, None)
 
     def __post_init__(self) -> None:
         if not 0 <= self.player < NUM_PLAYERS:
@@ -194,7 +200,19 @@ class GameState:
         return PrivateState(
             player=player, hand=self.hands[player], public=self.public,
             schupfen_received=received if received is not None else (None, None, None),
+            schupfen_given=self._schupfen_given(player),
         )
+
+    def _schupfen_given(self, player: int) -> tuple:
+        """v8 (#102): a seat's given cards are the other seats' received entries.
+        to_next lands as the next seat's from_previous (index 2), to_partner as
+        the partner's from_partner (1), to_previous as the previous seat's
+        from_next (0)."""
+        given = []
+        for offset, slot in ((1, 2), (2, 1), (3, 0)):
+            other = self.schupfen_received[(player + offset) % NUM_PLAYERS]
+            given.append(None if other is None else other[slot])
+        return tuple(given)
 
 
 def deal_initial_state(seed: int) -> GameState:
