@@ -1,6 +1,6 @@
 # Handoff: featurizer v8 — what changes for the tichu-nuxt client and for external adapters
 
-- **Status: provisional.** Part 1 (the wire) is final. Part 2 (the input-vector layout) has one item still open and will be reissued once when the layout is frozen. Do not build against the provisional dimensions in Part 2 before then.
+- **Status: final for the layout.** Part 1 (the wire) and Part 2 (the input-vector layout, 965 dims) are both frozen. The final ordered section list with offsets is in 2.6. (This replaces the provisional issue of the same date.)
 - **Date:** 2026-11-15
 - **Readers:** the tichu-nuxt client (Part 1 only), and Sean's adapter (Part 1, plus Part 2 if the adapter builds the network input itself).
 - **Source of truth in the tichu repo:** ADR-0046 (`docs/adr/0046-featurizer-v8-non-additive-seat-relative.md`) and the tracking issue ainze/tichu#115.
@@ -13,7 +13,7 @@ Three things change:
 
 1. **Seat-relative inputs.** Every per-seat input is ordered from the acting seat's point of view (me, next, partner, previous). The network is no longer told its absolute seat number. This is internal to the server; the wire stays in absolute seats.
 2. **The real game score is used.** The server currently throws the game score away and substitutes this round's points. v8 uses the score toward 1,000 as it stood at the start of the round.
-3. **The cards a seat gave in the Schupfen** become an input. This is the only new field on the wire. It is still subject to a pre-check on our side; send it regardless.
+3. **The cards a seat gave in the Schupfen** become an input. This is the only new field on the wire. Our pre-check has run and the section is in the v8 layout; please send it.
 
 What does **not** change: the endpoints, the request and response shapes, the action encoding, the Bomb Window polling contract, and every existing field.
 
@@ -36,7 +36,7 @@ Note the direction words differ between the two fields. `schupfen_received` is [
 
 **When to ship it:** now. The v7 server ignores fields it does not know, so sending `schupfen_given` to today's server is harmless. Shipping it early means v8 can be switched on without a coordinated client release.
 
-**Strict mode later:** once a v8 model that uses this field is served, the server gets a `require_v8` switch. With it on, a request made after the exchange that has no `schupfen_given` is rejected with HTTP 400 instead of being silently treated as "gave nothing". It will be off until the client has shipped the field.
+**Strict mode:** the server has a `require_v8` switch (`serve --require-v8`, or `require_v8: true` in its config). With it on, a request made after the exchange (`schupfen_received` filled) whose `schupfen_given` is missing or not fully filled is rejected with HTTP 400 instead of being silently treated as "gave nothing". Requests before the exchange (Grand Tichu, Schupfen) are never rejected. `GET /health` reports it as `requires_v8`. **It stays off until the client has shipped the field.**
 
 ### 1.2 Existing fields that v8 starts relying on
 
@@ -100,25 +100,55 @@ All three are exact functions of sections that stay, so no information is lost.
 | `lead_summary` | 6 | The same two values are the first two of `lead_profile` |
 | `pass_pressure` | 3 | The same value is the first of `pressure_profile` |
 
-### 2.4 Section added (pending our pre-check)
+### 2.4 Section added
 
 | Section | Dims | Content |
 |---|---|---|
-| `schupfen_given` | 168 | 3 directions [to_next, to_partner, to_previous] × 56 card slots, one-hot per given card. All zero before the exchange. Same card-slot mapping as `schupfen_received` |
+| `schupfen_given` | 168 | 3 directions [to_next, to_partner, to_previous] × 56 card slots, one-hot per given card. All zero before the exchange. Stays set for the whole round, also after a given card is played. Same card-slot mapping as `schupfen_received` |
+
+Placed directly after `schupfen_received`. Included after the pre-check of 2026-11-15 (ainze/tichu#102).
 
 ### 2.5 Sections unchanged
 
 `own_hand`, `mahjong_wish`, `phase`, `trick_top_combo`, `trick_leader`, `played_by`, `schupfen_received`, and the whole v7 history block (`declined_ctx`, `declined_count`, `declined_len`, `declined_bomb`, `declined_stakes`, `wish_void`, `wish_soft`, `lead_profile`, `pressure_profile`, `card_play_time`). These were already seat-relative or have no seat index.
 
-### 2.6 Size and order — provisional
+### 2.6 Size and order — final
 
 | | Dims |
 |---|---|
 | v7 | 824 |
-| v8 without `schupfen_given` | 797 |
-| v8 with `schupfen_given` | 965 |
+| v8 | **965** |
 
-The surviving sections keep their v7 order. The position of `schupfen_given` (proposed: directly after `schupfen_received`) and whether it exists at all are fixed at the freeze. **The reissued handoff will carry the final ordered section list with offsets.**
+The surviving sections keep their v7 order; `schupfen_given` sits directly after `schupfen_received`. Final layout, generated from `SECTION_DIMS` in `src/tichu_training/featurizer.py` (offsets are 0-based, last index inclusive):
+
+| # | Section | Dims | First index | Last index |
+|---|---|---|---|---|
+| 1 | `own_hand` | 56 | 0 | 55 |
+| 2 | `hand_sizes` | 4 | 56 | 59 |
+| 3 | `team_scores` | 2 | 60 | 61 |
+| 4 | `round_points` | 4 | 62 | 65 |
+| 5 | `out_order` | 16 | 66 | 81 |
+| 6 | `tichu_callers` | 4 | 82 | 85 |
+| 7 | `grand_tichu_callers` | 4 | 86 | 89 |
+| 8 | `mahjong_wish` | 15 | 90 | 104 |
+| 9 | `seat_to_act` | 4 | 105 | 108 |
+| 10 | `phase` | 5 | 109 | 113 |
+| 11 | `trick_top_combo` | 50 | 114 | 163 |
+| 12 | `trick_passes` | 4 | 164 | 167 |
+| 13 | `trick_leader` | 4 | 168 | 171 |
+| 14 | `played_by` | 224 | 172 | 395 |
+| 15 | `schupfen_received` | 168 | 396 | 563 |
+| 16 | `schupfen_given` | 168 | 564 | 731 |
+| 17 | `declined_ctx` | 54 | 732 | 785 |
+| 18 | `declined_count` | 18 | 786 | 803 |
+| 19 | `declined_len` | 6 | 804 | 809 |
+| 20 | `declined_bomb` | 3 | 810 | 812 |
+| 21 | `declined_stakes` | 3 | 813 | 815 |
+| 22 | `wish_void` | 39 | 816 | 854 |
+| 23 | `wish_soft` | 39 | 855 | 893 |
+| 24 | `lead_profile` | 9 | 894 | 902 |
+| 25 | `pressure_profile` | 6 | 903 | 908 |
+| 26 | `card_play_time` | 56 | 909 | 964 |
 
 The legal-action mask, which the policy network also takes as an input, is unchanged.
 
@@ -131,8 +161,8 @@ The legal-action mask, which the policy network also takes as an input, is uncha
 
 ## Still open on our side
 
-- The pre-check that decides whether `schupfen_given` is used (ainze/tichu#102).
-- The layout freeze, after which this document is reissued once.
+- Nothing on the layout: the `schupfen_given` pre-check (ainze/tichu#102) is done and the layout is frozen at 965.
+- When `require_v8` is switched on: only after the client ships `schupfen_given`.
 - One thing we could not determine: how Sean's adapter consumes the bot (sends state, or builds the vector). Part 2 is written for the second case and can be ignored in the first.
 
 ## Checklist
@@ -145,4 +175,4 @@ The legal-action mask, which the policy network also takes as an input, is uncha
 **Sean's adapter**
 
 - [ ] Supply `schupfen_given` and the round-start game score in the state you feed the bot.
-- [ ] If you build the vector yourself: plan the v8 mapping from Part 2, select it by the stamped `featurizer_version`, and wait for the reissued handoff before fixing offsets.
+- [ ] If you build the vector yourself: plan the v8 mapping from Part 2, select it by the stamped `featurizer_version`, and use the offsets in 2.6.

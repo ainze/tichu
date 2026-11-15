@@ -378,10 +378,19 @@ def private_state_to_json(ps: PrivateState) -> dict:
     }
 
 
-def private_state_from_json(blob: dict, *, require_v7: bool = False) -> PrivateState:
+def private_state_from_json(
+    blob: dict, *, require_v7: bool = False, require_v8: bool = False,
+) -> PrivateState:
     """`require_v7` is forwarded to `public_state_from_json` — see
     `_decode_rich_history`. Every serving decode goes through here, so this is
-    the parameter the HTTP layer threads its strict-mode flag into."""
+    the parameter the HTTP layer threads its strict-mode flags into.
+
+    `require_v8` (ADR-0046 point 4, #102): reject a post-exchange payload
+    (`schupfen_received` populated) whose `schupfen_given` is missing or not
+    fully populated. A missing field decodes to nulls, i.e. 168 zeroed feature
+    dims that training saw set. Never fires before the exchange (Grand Tichu,
+    Schupfen), where both fields are legitimately null.
+    """
     if "player" not in blob or "hand" not in blob or "public" not in blob:
         raise ValueError(
             "private_state_from_json requires keys {'player', 'hand', 'public'}; "
@@ -389,6 +398,16 @@ def private_state_from_json(blob: dict, *, require_v7: bool = False) -> PrivateS
         )
     received = blob.get("schupfen_received", (None, None, None))
     given = blob.get("schupfen_given", (None, None, None))
+    if require_v8 and any(i is not None for i in received) and any(
+        i is None for i in given
+    ):
+        raise ValueError(
+            "wire PrivateState has schupfen_received but no complete "
+            "'schupfen_given': the client predates featurizer v8 (ADR-0046, "
+            "#102). Serving it would feed the policy 168 zeroed dims that "
+            "training saw populated. Send private_state.schupfen_given "
+            "[to_next, to_partner, to_previous], or unset require_v8."
+        )
     return PrivateState(
         player=int(blob["player"]),
         hand=frozenset(id_to_card(i) for i in blob["hand"]),

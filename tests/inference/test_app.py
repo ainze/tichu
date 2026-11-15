@@ -677,3 +677,112 @@ def test_act_accepts_private_state_without_schupfen_given(tmp_path):
     del blob["schupfen_given"]
     r = client.post("/act", json={"difficulty": "master", "private_state": blob})
     assert r.status_code == 200, r.text
+
+
+# ---- v8 strict mode (ADR-0046 point 4, #102) ----
+#
+# `schupfen_given` is a v8 feature section. A post-exchange payload without it
+# decodes to 168 zeros that training saw populated. `require_v8` turns that into
+# a 400 — but only AFTER the exchange: before it (Grand Tichu, Schupfen) the
+# field is legitimately all-null.
+
+def _v8_config(tmp_path: Path, *, require: bool) -> dict:
+    cfg = _make_config_with_calls(tmp_path)
+    cfg["require_v8"] = require
+    return cfg
+
+
+def _after_exchange_view():
+    """The seat to act, first Play Decision after the Schupfen resolved."""
+    from tichu_engine.engine import step
+    from tichu_engine.legality import SchupfenPass
+    from tichu_engine.state import SchupfenPending, deal_for_schupfen
+
+    state = deal_for_schupfen(0)
+    while isinstance(state.public.pending_decision, SchupfenPending):
+        hand = sorted(state.hands[state.public.current_player], key=repr)
+        state, _, _, _ = step(state, SchupfenPass(
+            to_next=hand[0], to_partner=hand[1], to_previous=hand[2]))
+    ps = state.private_view(state.public.current_player)
+    assert all(c is not None for c in ps.schupfen_received)
+    return ps
+
+
+def _without_given(ps, how: str) -> dict:
+    blob = private_state_to_json(ps)
+    if how == "missing":
+        del blob["schupfen_given"]
+    else:
+        blob["schupfen_given"] = [None, None, None]
+    return blob
+
+
+@pytest.mark.parametrize("how", ["missing", "all_null"])
+def test_require_v8_rejects_a_post_exchange_act_without_schupfen_given(tmp_path, how):
+    client = TestClient(create_app(_v8_config(tmp_path, require=True)))
+    r = client.post("/act", json={
+        "difficulty": "master",
+        "private_state": _without_given(_after_exchange_view(), how),
+    })
+    assert r.status_code == 400
+    assert "schupfen_given" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("how", ["missing", "all_null"])
+def test_require_v8_rejects_a_post_exchange_call_without_schupfen_given(tmp_path, how):
+    client = TestClient(create_app(_v8_config(tmp_path, require=True)))
+    r = client.post("/call", json={
+        "difficulty": "hard", "kind": "tichu",
+        "private_state": _without_given(_after_exchange_view(), how),
+    })
+    assert r.status_code == 400
+    assert "schupfen_given" in r.json()["detail"]
+
+
+def test_require_v8_serves_a_complete_post_exchange_payload(tmp_path):
+    client = TestClient(create_app(_v8_config(tmp_path, require=True)))
+    assert _post_act(client, "master", _after_exchange_view()).status_code == 200
+
+
+def test_post_exchange_payload_without_schupfen_given_is_served_by_default(tmp_path):
+    """Off by default: the client does not send the field yet."""
+    client = TestClient(create_app(_make_config_with_calls(tmp_path)))
+    r = client.post("/act", json={
+        "difficulty": "master",
+        "private_state": _without_given(_after_exchange_view(), "missing"),
+    })
+    assert r.status_code == 200, r.text
+
+
+def test_require_v8_never_rejects_a_schupfen_phase_request(tmp_path):
+    from tichu_engine.state import deal_for_schupfen
+
+    client = TestClient(create_app(_v8_config(tmp_path, require=True)))
+    state = deal_for_schupfen(0)
+    ps = state.private_view(state.public.current_player)
+    for how in ("missing", "all_null"):
+        r = client.post("/act", json={
+            "difficulty": "hard", "private_state": _without_given(ps, how)})
+        assert r.status_code == 200, (how, r.text)
+
+
+def test_require_v8_never_rejects_a_grand_tichu_call(tmp_path):
+    from tichu_engine.state import deal_for_schupfen, grand_tichu_decision_state
+
+    client = TestClient(create_app(_v8_config(tmp_path, require=True)))
+    hands = deal_for_schupfen(0).hands
+    prefixes = tuple(frozenset(sorted(h, key=repr)[:8]) for h in hands)
+    ps = grand_tichu_decision_state(prefixes, 0).private_view(0)
+    for how in ("missing", "all_null"):
+        r = client.post("/call", json={
+            "difficulty": "hard", "kind": "grand",
+            "private_state": _without_given(ps, how)})
+        assert r.status_code == 200, (how, r.text)
+
+
+def test_health_advertises_whether_v8_is_required(tmp_path):
+    lenient = TestClient(create_app(_make_config(tmp_path)))
+    strict = TestClient(create_app(_v8_config(tmp_path, require=True)))
+
+    assert lenient.get("/health").json()["requires_v8"] is False
+    assert strict.get("/health").json()["requires_v8"] is True

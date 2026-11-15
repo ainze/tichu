@@ -68,6 +68,13 @@ def create_app(config: dict) -> FastAPI:
     if require_v7:
         log.info("v7 strict mode: /act and /call reject payloads without "
                  "public.rich_history")
+    # v8 strict mode (ADR-0046 point 4, #102), same reasoning: OFF until the
+    # client sends private_state.schupfen_given. When ON, a post-exchange
+    # payload without it is a 400; pre-exchange requests are never rejected.
+    require_v8 = bool(config.get("require_v8", False))
+    if require_v8:
+        log.info("v8 strict mode: /act and /call reject post-exchange payloads "
+                 "without private_state.schupfen_given")
 
     app = FastAPI()
     state = _AppState(agents=agents)
@@ -119,6 +126,7 @@ def create_app(config: dict) -> FastAPI:
             # So a client can negotiate here rather than discover the mismatch
             # as a 400 in the middle of a game.
             "requires_v7": require_v7,
+            "requires_v8": require_v8,
         }
 
     @app.post("/act")
@@ -134,7 +142,8 @@ def create_app(config: dict) -> FastAPI:
         if ps_blob is None:
             raise HTTPException(status_code=400, detail="private_state is required")
         try:
-            ps = private_state_from_json(ps_blob, require_v7=require_v7)
+            ps = private_state_from_json(
+                ps_blob, require_v7=require_v7, require_v8=require_v8)
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=f"malformed private_state: {exc}")
 
@@ -173,7 +182,8 @@ def create_app(config: dict) -> FastAPI:
         if ps_blob is None:
             raise HTTPException(status_code=400, detail="private_state is required")
         try:
-            ps = private_state_from_json(ps_blob, require_v7=require_v7)
+            ps = private_state_from_json(
+                ps_blob, require_v7=require_v7, require_v8=require_v8)
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=f"malformed private_state: {exc}")
 

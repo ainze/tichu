@@ -268,6 +268,23 @@ def test_blob_without_schupfen_given_decodes_to_three_nones():
     assert restored == ps
 
 
+def test_require_v8_rejects_a_partially_null_schupfen_given_after_the_exchange():
+    """After the exchange all three given cards are known; a half-filled field
+    is as degraded as a missing one."""
+    hand = frozenset({Card(Suit.SWORD, r) for r in range(2, 15)}) | {PHOENIX}
+    public = PublicState(current_player=0, hand_sizes=(14, 14, 14, 14),
+                         scores=(0, 0), trick=Trick.empty())
+    ps = PrivateState(
+        player=0, hand=frozenset(hand), public=public,
+        schupfen_received=(Card(Suit.STAR, 3), MAHJONG, Card(Suit.STAR, 5)),
+        schupfen_given=(DRAGON, Card(Suit.JADE, 9), None),
+    )
+    blob = private_state_to_json(ps)
+    assert private_state_from_json(blob) == ps  # lenient by default
+    with pytest.raises(ValueError, match="schupfen_given"):
+        private_state_from_json(blob, require_v8=True)
+
+
 # --- wire `scores` = round-start game total (#104) ---------------------------
 # The live client (August tape) sends `scores` constant for a whole round —
 # the game total BEFORE the round in progress — while `round_points_by_player`
