@@ -123,6 +123,7 @@ _GAME_WON_NONE_CODE: int = -1
 # per-trainer bundles, ADR-0020). Re-exported under their original private
 # names so this module's body — and the byte-identity invariant it backs —
 # are unchanged.
+from tichu_training.bc.durable_io import append_array, existing_rows  # noqa: E402
 from tichu_training.bc.packing import (  # noqa: E402
     binary_feature_columns as _binary_feature_columns,
     contiguous_runs as _contiguous_runs,
@@ -159,6 +160,7 @@ class BCBundleWriter:
 
     def __init__(
         self, out_dir: str | Path, *, chunk_size: int = _DEFAULT_CHUNK_SIZE,
+        resume: bool = False,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -188,19 +190,47 @@ class BCBundleWriter:
         self._mask_paths = {h: self.out_dir / f"{h}_legal_mask.dat" for h in TYPE_ORDER}
         self._meta_paths = {h: self.out_dir / f"{h}_meta.dat" for h in TYPE_ORDER}
         self._order_path = self.out_dir / "order.dat"
-        for p in (
-            list(self._bits_paths.values())
-            + list(self._cont_paths.values())
-            + list(self._mask_paths.values())
-            + list(self._meta_paths.values())
-            + [self._order_path]
-        ):
-            with p.open("wb"):
-                pass  # truncate
-
         self._n = 0
+        if resume:
+            self._adopt_existing_rows()
+        else:
+            for p in (
+                list(self._bits_paths.values())
+                + list(self._cont_paths.values())
+                + list(self._mask_paths.values())
+                + list(self._meta_paths.values())
+                + [self._order_path]
+            ):
+                with p.open("wb"):
+                    pass  # truncate
         self._n_since_last_flush = 0
         self._t0 = time.perf_counter()
+
+    def _adopt_existing_rows(self) -> None:
+        """Resume: continue an interrupted bundle. Row counts come from the
+        files already on disk; every file of a type must agree, and `order.dat`
+        must hold exactly one entry per row, or the bundle is not resumable."""
+        for h in TYPE_ORDER:
+            counts = {
+                existing_rows(self._bits_paths[h], self.feat_bits_bytes),
+                existing_rows(self._cont_paths[h], len(self.cont_cols) * 4),
+                existing_rows(self._mask_paths[h], _packed_mask_bytes(HEAD_LOGIT_DIMS[h])),
+                existing_rows(self._meta_paths[h], META_DTYPE.itemsize),
+            }
+            if len(counts) != 1:
+                raise ValueError(
+                    f"cannot resume {self.out_dir}: '{h}' files disagree on row "
+                    f"count {sorted(counts)}"
+                )
+            self._rows_written[h] = counts.pop()
+        self._n = sum(self._rows_written.values())
+        order_rows = existing_rows(self._order_path, 8)
+        if order_rows != self._n:
+            raise ValueError(
+                f"cannot resume {self.out_dir}: order.dat has {order_rows} entries "
+                f"for {self._n} rows"
+            )
+        log.info("resuming bundle at %s with %s", self.out_dir, self._rows_written)
 
     def _flush_type(self, type_name: str) -> None:
         """Stack + append the per-type buffer to disk, clear it."""
@@ -248,14 +278,10 @@ class BCBundleWriter:
                 _GAME_WON_NONE_CODE if e.game_won is None
                 else (1 if e.game_won else 0)
             )
-        with self._bits_paths[type_name].open("ab") as fh:
-            feat_bits.tofile(fh)
-        with self._cont_paths[type_name].open("ab") as fh:
-            feat_cont.tofile(fh)
-        with self._mask_paths[type_name].open("ab") as fh:
-            mask.tofile(fh)
-        with self._meta_paths[type_name].open("ab") as fh:
-            meta.tofile(fh)
+        append_array(self._bits_paths[type_name], feat_bits)
+        append_array(self._cont_paths[type_name], feat_cont)
+        append_array(self._mask_paths[type_name], mask)
+        append_array(self._meta_paths[type_name], meta)
         n_rows = len(examples)
         self._rows_written[type_name] += n_rows
         self._bytes_written[type_name] += (
@@ -274,8 +300,7 @@ class BCBundleWriter:
         if not self._order_buf:
             return
         arr = np.array(self._order_buf, dtype=np.uint32)
-        with self._order_path.open("ab") as fh:
-            arr.tofile(fh)
+        append_array(self._order_path, arr)
         self._order_buf.clear()
 
     def _flush_all(self) -> None:

@@ -83,6 +83,9 @@ META_DTYPE: np.dtype = np.dtype([
 _DEFAULT_CHUNK_SIZE: int = 25_000
 
 
+from tichu_training.bc.durable_io import append_array, existing_rows  # noqa: E402
+
+
 class SchupfenBundleWriter:
     """Push-style writer for the schupfen bundle. `add_many()` buffers
     SchupfenExamples and flushes on the chunk cadence; `close()` drains and
@@ -91,6 +94,7 @@ class SchupfenBundleWriter:
 
     def __init__(
         self, out_dir: str | Path, *, chunk_size: int = _DEFAULT_CHUNK_SIZE,
+        resume: bool = False,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -104,13 +108,28 @@ class SchupfenBundleWriter:
         self._cont_path = self.out_dir / "schupfen_feat_cont.dat"
         self._mask_path = self.out_dir / "schupfen_hand_mask.dat"
         self._meta_path = self.out_dir / "schupfen_meta.dat"
-        for p in (self._bits_path, self._cont_path, self._mask_path, self._meta_path):
-            with p.open("wb"):
-                pass  # truncate
-
         self._buf: list[SchupfenExample] = []
         self._rows_written = 0
         self._seen = 0
+        if resume:
+            counts = {
+                existing_rows(self._bits_path, self.feat_bits_bytes),
+                existing_rows(self._cont_path, len(self.cont_cols) * 4),
+                existing_rows(self._mask_path, self.hand_mask_bytes),
+                existing_rows(self._meta_path, META_DTYPE.itemsize),
+            }
+            if len(counts) != 1:
+                raise ValueError(
+                    f"cannot resume {self.out_dir}: files disagree on row count "
+                    f"{sorted(counts)}"
+                )
+            self._rows_written = self._seen = counts.pop()
+            log.info("resuming schupfen bundle at %s with %d rows",
+                     self.out_dir, self._rows_written)
+        else:
+            for p in (self._bits_path, self._cont_path, self._mask_path, self._meta_path):
+                with p.open("wb"):
+                    pass  # truncate
         self._t0 = time.perf_counter()
 
     def _flush(self) -> None:
@@ -128,14 +147,10 @@ class SchupfenBundleWriter:
             meta[i]["skill_decile"] = e.skill_decile
             meta[i]["game_id"] = e.game_id
             meta[i]["round_id"] = e.round_id
-        with self._bits_path.open("ab") as fh:
-            feat_bits.tofile(fh)
-        with self._cont_path.open("ab") as fh:
-            feat_cont.tofile(fh)
-        with self._mask_path.open("ab") as fh:
-            hand_mask.tofile(fh)
-        with self._meta_path.open("ab") as fh:
-            meta.tofile(fh)
+        append_array(self._bits_path, feat_bits)
+        append_array(self._cont_path, feat_cont)
+        append_array(self._mask_path, hand_mask)
+        append_array(self._meta_path, meta)
         self._rows_written += len(self._buf)
         self._buf.clear()
         del feat, feat_bits, feat_cont, hand_mask, meta

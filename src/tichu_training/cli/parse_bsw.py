@@ -82,6 +82,13 @@ def main(argv: list[str] | None = None) -> int:
                    help="Drop Forced Play Decisions (exactly one legal Intent) from the bc bundle "
                         "(ADR-0044). Same rows as materialise_bc --skip-forced-play; without it the "
                         "full-corpus bundle is ~64%% larger.")
+    p.add_argument("--bundle-resume", action="store_true",
+                   help="Continue interrupted bundles in --bundle-out-dir instead of truncating "
+                        "them: new rows are appended after the rows already on disk. Feed only "
+                        "the games that are not in the bundle yet (--game-ids-file).")
+    p.add_argument("--game-ids-file", default=None, metavar="FILE",
+                   help="Process only the game ids listed in FILE (one per line), with the "
+                        "normal parallel pipeline. Unlike --game-id this is not a debug mode.")
     p.add_argument("--subset", type=int, default=None, metavar="N", help="Limit to first N games (sorted by game_id)")
     p.add_argument("--game-id", action="append", default=None, metavar="ID", dest="game_ids",
                    help="Process only this game_id (repeatable). Also dumps the raw .tch text to "
@@ -106,6 +113,20 @@ def main(argv: list[str] | None = None) -> int:
 
     output_dir = Path(args.output)
     targeted_ids: set[str] | None = set(args.game_ids) if args.game_ids else None
+    # `selected_ids` filters the source; only `targeted_ids` (--game-id) turns
+    # on the single-process debug mode.
+    selected_ids: set[str] | None = targeted_ids
+    if args.game_ids_file:
+        if targeted_ids is not None:
+            log.error("--game-ids-file and --game-id are mutually exclusive")
+            return 2
+        selected_ids = {
+            line.strip()
+            for line in Path(args.game_ids_file).read_text().splitlines()
+            if line.strip()
+        }
+        log.info("restricting to %d game ids from %s",
+                 len(selected_ids), args.game_ids_file)
 
     try:
         bundle_dirs = _resolve_bundle_dirs(args.bundle_out_dir, args.bundle_tasks)
@@ -118,15 +139,15 @@ def main(argv: list[str] | None = None) -> int:
         if not input_dir.is_dir():
             log.error("input directory %s does not exist", input_dir)
             return 2
-        source_pairs = _iter_dir(input_dir, subset=args.subset, game_ids=targeted_ids)
-        total = _count_dir(input_dir, subset=args.subset, game_ids=targeted_ids)
+        source_pairs = _iter_dir(input_dir, subset=args.subset, game_ids=selected_ids)
+        total = _count_dir(input_dir, subset=args.subset, game_ids=selected_ids)
     else:
         archive_path = Path(args.archive)
         if not archive_path.is_file():
             log.error("archive %s does not exist", archive_path)
             return 2
-        source_pairs = _iter_archive_pairs(archive_path, subset=args.subset, game_ids=targeted_ids)
-        total = _count_archive(archive_path, subset=args.subset, game_ids=targeted_ids)
+        source_pairs = _iter_archive_pairs(archive_path, subset=args.subset, game_ids=selected_ids)
+        total = _count_archive(archive_path, subset=args.subset, game_ids=selected_ids)
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -184,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             workers=effective_workers,
             bundle_dirs=bundle_dirs,
             skip_forced_play=args.skip_forced_play,
+            bundle_resume=args.bundle_resume,
             on_game_done=_on_game_done,
         )
     finally:

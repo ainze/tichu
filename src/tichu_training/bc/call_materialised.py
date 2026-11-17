@@ -73,6 +73,8 @@ META_DTYPE: np.dtype = np.dtype([
 ])
 
 
+from tichu_training.bc.durable_io import append_array, existing_rows  # noqa: E402
+
 _DEFAULT_CHUNK_SIZE: int = 25_000
 
 
@@ -94,6 +96,7 @@ class CallBundleWriter:
 
     def __init__(
         self, out_dir: str | Path, *, chunk_size: int = _DEFAULT_CHUNK_SIZE,
+        resume: bool = False,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +108,30 @@ class CallBundleWriter:
         self._seen: dict[str, int] = {t: 0 for t in CALL_TYPE_ORDER}
         self._opened: set[str] = set()
         self._t0 = time.perf_counter()
+        if resume:
+            self._adopt_existing_rows()
+
+    def _adopt_existing_rows(self) -> None:
+        """Resume: continue an interrupted bundle from the rows on disk. A
+        call type with no files yet is simply not opened."""
+        for t in CALL_TYPE_ORDER:
+            bits_path, cont_path, meta_path = self._paths(t)
+            if not meta_path.exists():
+                continue
+            counts = {
+                existing_rows(bits_path, self._codec.feat_bits_bytes),
+                existing_rows(cont_path, len(self.cont_cols) * 4),
+                existing_rows(meta_path, META_DTYPE.itemsize),
+            }
+            if len(counts) != 1:
+                raise ValueError(
+                    f"cannot resume {self.out_dir}: '{t}' files disagree on row "
+                    f"count {sorted(counts)}"
+                )
+            self._rows_written[t] = counts.pop()
+            self._seen[t] = self._rows_written[t]
+            self._opened.add(t)
+        log.info("resuming calls bundle at %s with %s", self.out_dir, self._rows_written)
 
     def _paths(self, call_type: str) -> tuple[Path, Path, Path]:
         return (
@@ -127,12 +154,9 @@ class CallBundleWriter:
             meta[i]["skill_decile"] = e.skill_decile
             meta[i]["game_id"] = _gid_to_u4(e.game_id)
             meta[i]["round_id"] = e.round_id
-        with bits_path.open("ab") as fh:
-            feat_bits.tofile(fh)
-        with cont_path.open("ab") as fh:
-            feat_cont.tofile(fh)
-        with meta_path.open("ab") as fh:
-            meta.tofile(fh)
+        append_array(bits_path, feat_bits)
+        append_array(cont_path, feat_cont)
+        append_array(meta_path, meta)
         self._rows_written[call_type] += len(buf)
         buf.clear()
         del feat, feat_bits, feat_cont, meta

@@ -398,6 +398,7 @@ def stream_to_parquet(
     workers: int = 1,
     bundle_dirs: Mapping[str, Path] | None = None,
     skip_forced_play: bool = False,
+    bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
 ) -> StreamStats:
     """Stream pre-parsed games to per-decision Parquet shards, filtering at
@@ -427,6 +428,7 @@ def stream_to_parquet(
         rows_per_flush=rows_per_flush,
         workers=workers,
         bundle_dirs=bundle_dirs,
+        bundle_resume=bundle_resume,
         on_game_done=on_game_done,
     )
 
@@ -442,6 +444,7 @@ def stream_raw_to_parquet(
     workers: int = 1,
     bundle_dirs: Mapping[str, Path] | None = None,
     skip_forced_play: bool = False,
+    bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
 ) -> StreamStats:
     """Stream raw `(game_id, tch_text)` pairs to per-decision Parquet shards,
@@ -465,6 +468,7 @@ def stream_raw_to_parquet(
         rows_per_flush=rows_per_flush,
         workers=workers,
         bundle_dirs=bundle_dirs,
+        bundle_resume=bundle_resume,
         on_game_done=on_game_done,
     )
 
@@ -477,6 +481,7 @@ def _run_stream(
     rows_per_flush: int,
     workers: int,
     bundle_dirs: Mapping[str, Path] | None = None,
+    bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None,
 ) -> StreamStats:
     """Shared dispatch loop. `worker` consumes one source item and returns a
@@ -579,11 +584,11 @@ def _run_stream(
         from tichu_training.bc.schupfen_materialised import SchupfenBundleWriter
         from tichu_training.belief.belief_materialised import BeliefBundleWriter
         if "bc" in bundle_dirs:
-            bundle_writers["bc"] = BCBundleWriter(bundle_dirs["bc"])
+            bundle_writers["bc"] = BCBundleWriter(bundle_dirs["bc"], resume=bundle_resume)
         if "calls" in bundle_dirs:
-            bundle_writers["calls"] = CallBundleWriter(bundle_dirs["calls"])
+            bundle_writers["calls"] = CallBundleWriter(bundle_dirs["calls"], resume=bundle_resume)
         if "schupfen" in bundle_dirs:
-            bundle_writers["schupfen"] = SchupfenBundleWriter(bundle_dirs["schupfen"])
+            bundle_writers["schupfen"] = SchupfenBundleWriter(bundle_dirs["schupfen"], resume=bundle_resume)
         if "belief" in bundle_dirs:
             bundle_writers["belief"] = BeliefBundleWriter(bundle_dirs["belief"])
 
