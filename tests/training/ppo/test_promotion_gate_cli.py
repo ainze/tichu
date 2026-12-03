@@ -440,3 +440,57 @@ def test_vine_reference_requires_the_promotion_gate(tmp_path):
 
     with pytest.raises(ValueError, match="vine.reference"):
         run_cotrain_training(config, progress=False)
+
+
+def _warm_state(config, net, cls, **kw):
+    m = cls(_D, **kw)
+    load_checkpoint(config["warm_start"][net], m)
+    return {k: v.detach().clone() for k, v in m.state_dict().items()}
+
+
+def test_reanchor_nets_moves_and_persists_the_listed_small_net_anchors(tmp_path):
+    # `reanchor_nets` names every net whose KL anchor follows a promotion. The
+    # small nets' moved anchors ride the bundle, or a resume would snap them back
+    # to the warm start.
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)  # force a promotion
+    config["promotion_gate"]["reanchor_on_promote"] = True
+    config["promotion_gate"]["reanchor_nets"] = ["play", "schupfen", "tichu", "grand"]
+    orig = _warm_state(config, "schupfen", SchupfenNetwork, skill_dim=8, hidden=16)
+
+    result = run_cotrain_training(config, progress=False)
+
+    bundle = torch.load(result["bundle_path"], map_location="cpu", weights_only=False)
+    assert bundle["play_anchor"] is not None
+    assert set(bundle["anchors"]) == {"schupfen", "tichu", "grand"}
+    moved = bundle["anchors"]["schupfen"]
+    assert any(not torch.equal(orig[k], moved[k]) for k in orig), \
+        "schupfen anchor should have moved off the original BC after a promotion"
+
+
+def test_reanchor_on_promote_alone_still_moves_only_the_play_anchor(tmp_path):
+    # Default: every existing config keeps its behaviour (play anchor only).
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)
+    config["promotion_gate"]["reanchor_on_promote"] = True
+
+    result = run_cotrain_training(config, progress=False)
+
+    bundle = torch.load(result["bundle_path"], map_location="cpu", weights_only=False)
+    assert bundle["play_anchor"] is not None
+    assert not bundle.get("anchors")
+
+
+def test_reanchor_nets_rejects_an_unknown_net_and_a_missing_switch(tmp_path):
+    import pytest
+
+    config = _config(tmp_path, threshold=-1e9)
+    config["promotion_gate"]["reanchor_on_promote"] = True
+    config["promotion_gate"]["reanchor_nets"] = ["play", "wish"]  # wish is a play-net head
+    with pytest.raises(ValueError, match="reanchor_nets"):
+        run_cotrain_training(config, progress=False)
+
+    config = _config(tmp_path, threshold=-1e9)
+    config["promotion_gate"]["reanchor_nets"] = ["play", "schupfen"]  # switch is off
+    with pytest.raises(ValueError, match="reanchor_on_promote"):
+        run_cotrain_training(config, progress=False)

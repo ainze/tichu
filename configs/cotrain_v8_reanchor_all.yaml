@@ -1,0 +1,125 @@
+# v8 CO-TRAIN, SECOND ARM: every KL anchor follows a promotion.
+#
+# Identical to configs/cotrain_v8.yaml (run dir cotrain_v8) except:
+#
+#   promotion_gate.reanchor_nets: [play, schupfen, tichu, grand]
+#
+# In cotrain_v8 only the PLAY anchor moves on a promotion (and the wish head with
+# it, since it sits on the play net). Schupfen, Tichu call and Grand Tichu call
+# stay anchored to their BC for the whole run, and by iteration 6500 all three sat
+# AT their KL targets (schupfen 0.032 vs 0.025, tichu 0.021 vs 0.02, grand 0.009
+# vs 0.008). This arm lets those anchors travel by gate-proven steps too.
+#
+# STARTS FROM THE BC, like cotrain_v8: same warm starts, same pool seed, so the
+# two runs see the same deals and differ only from the first promotion on.
+# cotrain_v8 was stopped at iteration 6519; the comparison is the first 6500
+# iterations of each (promotion_gate.csv, opponents bc / iter15360 / iter34304).
+#
+# The risk this arm takes: a small harmful drift in a call or schupfen net can
+# ride along with a play gain through the gate and is then locked in as the new
+# anchor.
+#
+# Never run alongside another heavy job (ADR-0034): one co-train uses about 6 of
+# the 12 GiB of GPU memory.
+
+resume: auto
+
+warm_start:
+  # All four from the v8 corpus (D:\tichu\data\materialised_full_v8).
+  play:     C:\workbench\tichu\data\runs\bc_full_corpus_v8_memmap\checkpoints\step_000001.bin
+  schupfen: C:\workbench\tichu\data\runs\schupfen_full_corpus_v8_resid\checkpoints\schupfen_final.bin
+  tichu:    C:\workbench\tichu\data\runs\calls_full_corpus_v8_tichu_resid\checkpoints\tichu_final.bin
+  grand:    C:\workbench\tichu\data\runs\calls_full_corpus_v8_grand\checkpoints\grand_final.bin
+
+run_dir: C:\workbench\tichu\data\runs\cotrain_v8_reanchor_all
+
+promotion_gate:
+  enabled:             true
+  greedy:              true      # margin source = greedy mini-tournament (deployed MLAgent)
+  greedy_n_deals:      4096      # deals/opponent/window => 8192 seat-swapped obs/opp
+  greedy_every:        128
+  greedy_workers:      10
+  threshold:           0.0
+  bootstrap_iters:     1000
+  reanchor_on_promote: true
+  reanchor_nets:       [play, schupfen, tichu, grand]   # THE delta of this arm
+  also_beat_bc:        true      # "bc" = the v8 BC stack this run starts from
+  paired:              true      # seat-swap cluster bootstrap
+  pooled:              true
+  pool_windows:        10
+  extra_opponents:
+    # The SERVED export (v7 gated, iter 15360). The ship bar.
+    - name: iter15360
+      path: C:\workbench\tichu\data\runs\cotrain_v7_gated\iter15360_opponent.pt
+      featurizer: v7
+      require: false
+      rollout: false
+    # The strongest v7 net: the v7 gated champion (iter 34304). The Interrupt
+    # Cotrain run started from it and never promoted past it.
+    - name: iter34304
+      path: C:\workbench\tichu\data\interrupt_v7\warm\source_opponent.pt
+      featurizer: v7
+      require: false
+      rollout: false
+
+model:         { skill_dim: 64, trunk_hidden: 1024, trunk_depth: 4, trunk_out_dim: 512, head_hidden: 256, use_legal_mask: true }
+schupfen_model: { skill_dim: 64, hidden: 512, depth: 4, residual: true }
+call_model:     { skill_dim: 64, hidden: 512, depth: 4, residual: true }   # tichu
+grand_model:    { skill_dim: 64, hidden: 256 }                              # grand
+
+# Perfect-Info Critic, fresh. Warm-up iters cover it.
+critic: { hidden: 1024, depth: 3, warmup_iters: 20, warmup_epochs: 3 }
+perfect_info: true
+
+update_device: cuda
+rollout_workers: 10
+
+league:
+  enabled:        false
+  snapshot_every: 50
+  max_snapshots:  3
+
+cotrain_wish: true
+
+kl:
+  play:     { coef: 1.0, target: 0.12,  factor: 2.0 }
+  # From-BC schedule of cotrain_v7_gated: tight at first, loosened over 2000 iters.
+  schupfen: { coef: 1.0, target: 0.008, factor: 2.0, target_final: 0.025, anneal_start: 750, anneal_iters: 2000 }
+  tichu:    { coef: 1.0, target: 0.02,  factor: 2.0 }
+  grand:    { coef: 1.0, target: 0.008, factor: 1.5 }
+  wish:     { coef: 1.0, target: 0.008, factor: 2.0 }
+
+entropy: { play: 0.01, schupfen: 0.01, tichu: 0.01, grand: 0.01, wish: 0.01 }
+
+snapshot_every: 25
+
+eval:
+  starting_position_pool: C:\workbench\tichu\data\full_position_pool_s0_n20000.parquet
+  n_deals:        4000
+  bootstrap_iters: 1000
+  seed:           0
+  workers:        8       # do NOT run while training is using the CPU (OOM, ADR-0034)
+  master:                 # out-of-loop check_cotrain target = the SERVED export (v7)
+    featurizer:      v7
+    checkpoint_path: C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\policy.pt
+    schupfen_path:   C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\schupfen.pt
+    tichu_call_path: C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\tichu_call.pt
+    grand_call_path: C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\grand_tichu_call.pt
+
+ppo:
+  iterations:         100000   # ceiling; resume continues
+  positions_per_iter: 512
+  pool_seed:          0
+  gamma:              1.0
+  lam:                1.0    # at lam=1 the advantage is R - V(s): Bomb Window steps cost no
+                             # credit dilution (ADR-0045 Consequences).
+  clip_eps:           0.1
+  vf_coef:            0.5
+  ppo_epochs:         3
+  policy_lr:          1.0e-4
+  critic_lr:          1.0e-3
+  skill_decile:       9
+  learner_team:       0
+  pbrs:
+    enabled:   true
+    potential: banked_points

@@ -483,6 +483,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     gate_log_path = run_dir / "promotion_gate.csv"
     _save_champion = None
     reanchor_on_promote = False
+    reanchor_nets: tuple = ()  # nets whose KL anchor follows a promotion
     gate_cfg = config.get("promotion_gate", {})
     if bool(gate_cfg.get("enabled", False)):
         if rollout_workers <= 1:
@@ -497,6 +498,20 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             # the anchor advances only on a CI-confirmed win (vs the ungated
             # reanchor_play_every trail, which moved blindly and regressed).
             reanchor_on_promote = bool(gate_cfg.get("reanchor_on_promote", False))
+            # reanchor_nets: WHICH anchors follow a promotion. Default ("play",) is
+            # the historical behaviour: schupfen / tichu / grand stay anchored to
+            # their BC for the whole run. Listing them lets each one travel by
+            # gate-proven steps too. The wish head sits on the play net, so its
+            # anchor already moves with "play" and it is not a name here.
+            if "reanchor_nets" in gate_cfg and not reanchor_on_promote:
+                raise ValueError("promotion_gate.reanchor_nets needs reanchor_on_promote: true")
+            if reanchor_on_promote:
+                reanchor_nets = tuple(gate_cfg.get("reanchor_nets", ("play",)))
+                unknown = [n for n in reanchor_nets if n not in _NET_TYPES]
+                if unknown or not reanchor_nets:
+                    raise ValueError(
+                        f"promotion_gate.reanchor_nets must be a non-empty subset of "
+                        f"{list(_NET_TYPES)}, got {list(reanchor_nets)}")
             # also_beat_bc: add the FROZEN BC as a second opponent the candidate must
             # also beat to promote (anti-cycling). The rollout alternates champion/BC
             # per iter; a promotion needs a CI-validated win over BOTH over their
@@ -596,7 +611,8 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                 if held_out:
                     src += f", REQUIRED but held out of the rollout: {held_out}"
                 print(f"  promotion_gate ON: opponents={opponents}, window {gate.window_games} games/opp, "
-                      f"threshold {gate.threshold:+g}, reanchor_on_promote={reanchor_on_promote}, "
+                      f"threshold {gate.threshold:+g}, reanchor_on_promote={reanchor_on_promote}"
+                      f"{' ' + str(list(reanchor_nets)) if reanchor_nets else ''}, "
                       f"margin source = {src}"
                       + (" (league opponent ignored)" if league is not None else ""), flush=True)
 
@@ -689,10 +705,10 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             for dt in _NET_TYPES:
                 save_checkpoint(models[dt], optimizer, step=boundary,
                                 path=str(snapshots_dir / f"iter_{boundary:05d}_{dt}.bin"))
-            if reanchor_on_promote:
-                # Validated escape: the KL anchor follows the new champion, so the
-                # learner can move further from the original BC next window.
-                bc_models["play"].load_state_dict(models["play"].state_dict())
+            # Validated escape: each listed KL anchor follows the new champion, so
+            # that net can move further from the original BC next window.
+            for dt in reanchor_nets:
+                bc_models[dt].load_state_dict(models[dt].state_dict())
         if progress:
             # n= is the games the CI was actually drawn on. Under `pooled` that grows
             # across held windows, so it is the number that explains a shrinking CI.
@@ -760,6 +776,8 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             league=(league.state() if league is not None else None),
             play_anchor=(bc_models["play"].state_dict()
                          if (reanchor_play_every or reanchor_on_promote) else None),
+            anchors=({dt: bc_models[dt].state_dict() for dt in reanchor_nets if dt != "play"}
+                     or None),
             # The accumulated gate pool, so a pooled ratchet survives a restart.
             # NB this bundle is deliberately written BEFORE this iteration's gate
             # window runs (see the resume catch-up above), so the persisted pool is
