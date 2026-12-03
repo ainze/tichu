@@ -73,6 +73,7 @@ META_DTYPE: np.dtype = np.dtype([
 ])
 
 
+from tichu_training.bc.block_shuffle import iter_block_shuffled
 from tichu_training.bc.durable_io import append_array, existing_rows  # noqa: E402
 
 _DEFAULT_CHUNK_SIZE: int = 25_000
@@ -331,37 +332,47 @@ class MemmapCallDataset(Iterable[CallExample]):
     def iter_batches(
         self, batch_size: int, *, drop_last: bool = False,
         shuffle: bool = False, seed: int = 0,
+        block_size: int = 65_536, shuffle_buffer: int = 1_048_576,
     ) -> Iterator[dict[str, np.ndarray]]:
         """Yield pre-stacked batches: `features` (B,D) f32, `target` (B,) i64,
         `skill_decile` (B,) i64, `sample_weight` (B,) f32, `game_id` (B,) u4.
 
-        `shuffle=True` walks a full random permutation of the rows (seeded by
-        `seed`). The calls slice is single-digit GB, so a global permutation is
-        cheap (the index array is ~8 B/row) and random memmap access stays in
-        the OS page cache — no block-shuffle machinery needed (unlike the
-        280 GB BC bundle). `game_id` is included so the trainer can carve a
-        game-level val holdout from the stream without materialising."""
+        `shuffle=True` visits every row once in a seeded two-level order:
+        contiguous `block_size`-row blocks in random order, mixed within a
+        `shuffle_buffer`-row pool (`block_shuffle.iter_block_shuffled`). A
+        full row permutation is a random disk read per row, which the v8
+        slice (~63 GiB, larger than RAM) cannot afford. `game_id` is included
+        so the trainer can carve a game-level val holdout from the stream."""
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
-        order = (
-            np.random.default_rng(seed).permutation(self.count)
-            if shuffle else None
-        )
+        if shuffle:
+            for bits, cont, meta in iter_block_shuffled(
+                self.count, self._read_rows, batch_size, seed=seed,
+                block_size=block_size, buffer_rows=shuffle_buffer,
+                drop_last=drop_last,
+            ):
+                yield self._assemble(bits, cont, meta)
+            return
         start = 0
         while start < self.count:
             stop = min(start + batch_size, self.count)
             if stop - start < batch_size and drop_last:
                 break
-            idx = order[start:stop] if order is not None else np.arange(start, stop)
-            feat = self._codec.unpack(
-                np.asarray(self._feat_bits[idx]), np.asarray(self._feat_cont[idx]),
-            )
-            meta = np.asarray(self._meta[idx])
-            yield {
-                "features": feat,
-                "target": meta["target"].astype(np.int64),
-                "skill_decile": meta["skill_decile"].astype(np.int64),
-                "sample_weight": meta["sample_weight"].astype(np.float32),
-                "game_id": meta["game_id"].astype(np.uint32),
-            }
+            yield self._assemble(*self._read_rows(start, stop))
             start = stop
+
+    def _read_rows(self, start: int, stop: int):
+        return (
+            np.array(self._feat_bits[start:stop]),
+            np.array(self._feat_cont[start:stop]),
+            np.array(self._meta[start:stop]),
+        )
+
+    def _assemble(self, bits, cont, meta) -> dict[str, np.ndarray]:
+        return {
+            "features": self._codec.unpack(bits, cont),
+            "target": meta["target"].astype(np.int64),
+            "skill_decile": meta["skill_decile"].astype(np.int64),
+            "sample_weight": meta["sample_weight"].astype(np.float32),
+            "game_id": meta["game_id"].astype(np.uint32),
+        }
