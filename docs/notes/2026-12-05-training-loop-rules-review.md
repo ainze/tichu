@@ -15,23 +15,30 @@ Evidence labels: **[script]** reproduced by a script; **[read]** read in code by
   play, random out-of-turn bombs) kept card conservation, terminated, and summed to
   100 card points (200 on a double victory) ± call bonuses.
 - The recurring problem is **not the rules engine but the glue**: three train/serve skews
-  and one BC leak. Their strength impact is **unmeasured** (sizing steps below).
+  and one BC leak. Step 0 sized them (section 4): all three are small for the current
+  champion. The one sizable data problem is E1, below.
   1. **A Tichu call wipes every seat's schupfen features for the rest of the round** in
      co-train, the gate and `play_full` A/Bs. Serving always sends them. Since 2026-06-16 (v6).
+     *Fixed (82793b8).*
   2. **Bomb Window trunk mask differs by the Pass bit**: the rollout includes Pass, while BC,
-     the gate (MLAgent) and serving exclude it.
+     the gate (MLAgent) and serving exclude it. *Fixed (2026-12-05, step 1.2).*
   3. **BC replay shows every Tichu call of the round from the round start**, before it is made.
+     *Fixed in the replay (2026-12-05, step 1.3); the corpus needs re-materialising.*
 - The **website** has its own deviations: bots get bomb polls only when a human is next,
   framed as their own turn; and it does not give away a Dragon-won last trick (the rulebook
   FAQ says it must, as Python does).
+- **Bombs after the final pass (E1) are real and mis-replayed.** 42% of BSW out-of-turn bombs
+  (133/319) land on an empty trick; every one inspected is a bomb right after the third pass,
+  the moment the engine does not model. BC records them with the wrong trick winner, and
+  training can never make this move.
 
 ## 1. Train ↔ gate/serve skews (highest priority)
 
 | # | Finding | Evidence | Where | Effect |
 |---|---|---|---|---|
-| S1 | A Tichu call rebuilds the state as `GameState(hands, public)`, dropping `schupfen_received`. `schupfen_given` is derived from it, so both go to `None` for **all four seats** for the rest of the round. | [script] | `ppo/rollout.py:555`, `tichu_eval/play_full.py:348` (`_with_callers`; also used by `drift_human`, `pmcpa`, `blunder_miner`, `full_state_value`) | Every co-train and gate decision after any Tichu call has 336 dims zeroed. Serving populates them. Every v6–v8 lineage, every promotion gate and every ship A/B (incl. iter-12160's +3.2) was measured in the wiped condition. Grand injection is safe (it runs before the exchange). |
-| S2 | At a Bomb Window, the trunk legal mask is {bombs + Pass} in the rollout but {bombs} in `action_space.legal_mask`. | [script] | rollout `ppo/policy.py:73-80`; serve/gate `ml_agent.py:98-119` → `action_space.py:539-548`; BC `bc/dataset.py:371` | The learner's window steps (and their KL anchor) use an input BC, the gate and serving never present. Sampling is over the same legal set; only the trunk input differs. ADR-0045 §1 says "{Pass + bombs}", so the ADR and the serving code disagree. |
-| S3 | BC replay starts each round with the round's final `tichu_callers` / `grand_tichu_callers`; calls are pass-through, not stepped. | [read] | `bsw/replay.py:320-336`; `bc/call_emit.py:145` documents it | BC play rows see a seat flagged as a Tichu caller before it has called; the call head masks only its own bit. This shapes every lineage's KL anchor. The window is small (a call happens at the caller's first play), but it covers exactly the early-round rows. |
+| S1 | A Tichu call rebuilds the state as `GameState(hands, public)`, dropping `schupfen_received`. `schupfen_given` is derived from it, so both go to `None` for **all four seats** for the rest of the round. | [script] | `ppo/rollout.py:555`, `tichu_eval/play_full.py:348` (`_with_callers`; also used by `drift_human`, `pmcpa`, `blunder_miner`, `full_state_value`) | Every co-train and gate decision after any Tichu call has 336 dims zeroed. Serving populates them. Every v6–v8 lineage, every promotion gate and every ship A/B (incl. iter-12160's +3.2) was measured in the wiped condition. Grand injection is safe (it runs before the exchange). **Fixed in 82793b8.** Sized: −0.20/round, CI [−2.60, +2.13] (step 0.1). |
+| S2 | At a Bomb Window, the trunk legal mask is {bombs + Pass} in the rollout but {bombs} in `action_space.legal_mask`. | [script] | rollout `ppo/policy.py:73-80`; serve/gate `ml_agent.py:98-119` → `action_space.py:539-548`; BC `bc/dataset.py:371` | The learner's window steps (and their KL anchor) use an input BC, the gate and serving never present. Sampling is over the same legal set; only the trunk input differs. ADR-0045 §1 says "{Pass + bombs}", so the ADR and the serving code disagree. Sized: 0.72% of window decisions flip (step 0.2). **Fixed (step 1.2).** |
+| S3 | BC replay starts each round with the round's final `tichu_callers` / `grand_tichu_callers`; calls are pass-through, not stepped. | [read] | `bsw/replay.py:320-336`; `bc/call_emit.py:145` documents it | BC play rows see a seat flagged as a Tichu caller before it has called; the call head masks only its own bit. This shapes every lineage's KL anchor. The window is small (a call happens at the caller's first play), but it covers exactly the early-round rows. Sized: 3.6% of BC play rows see a future call, 0.5% their own (step 0.3). **Fixed in the replay (step 1.3).** |
 | S4 | Co-train always starts at 0-0. The v8 `team_scores` feature is the game score; serving sends real scores. | [read] | `full_position_pool.py:68`, `rollout.py:486` | RL never conditions on the score (known, open). |
 | S5 | The serving codec silently defaults missing `round_points_by_player`, `played_cards_by_player`, `lead_summary`, `pass_stats` to zero, and `require_v8` is off in the served config. | [agent] | `codec.py:296,313-328`; `configs/serve_cotrain_v8_iter12160.yaml` | A client omission is invisible. v8 still reads lead/pass stats. |
 | S6 | Serving does not force `current_player = player` for v8 at Schupfen, Wish, Dragon give or Grand; training always has seat-to-act = me there. | [agent] | `ml_agent.py:316` | Safe only if the client sends it right; this is the same shape as the old Schupfen skew. |
@@ -42,9 +49,9 @@ Evidence labels: **[script]** reproduced by a script; **[read]** read in code by
 
 | # | Rule (rulebook FAQ) | Engine | Training contract (ADR-0045) |
 |---|---|---|---|
-| E1 | "When 3 players pass in turn order, any player may bomb before the trick is considered over." | **Not modelled**: the trick resolves inside `step()` on the final pass (`engine.py:755-759`). | Not offered. |
+| E1 | "When 3 players pass in turn order, any player may bomb before the trick is considered over." | **Not modelled**: the trick resolves inside `step()` on the final pass (`engine.py:755-759`). BSW players use it: 42% of BSW out-of-turn bombs (step 0.4). | Not offered. |
 | E2 | "You may bomb your own trick." | Allowed (`legal_bomb_interrupts` excludes only the current player; [script]). | Not offered: `bomb_window_queue` excludes the actor. |
-| E3 | Bombs only "on a card combination on the table" (not on an empty trick or the Dog). | **Allows empty-trick pre-empt bombs** (`legality.py:201-202`, "BSW parity"). | Never offered (`legality.py:217`). Serving accepts them. **Issue #110 is wrong to call these legal.** |
+| E3 | Bombs only "on a card combination on the table" (not on an empty trick or the Dog). | **Allows empty-trick pre-empt bombs** (`legality.py:201-202`, "BSW parity"). | Never offered (`legality.py:217`). Serving accepts them. **Issue #110 is wrong to call these legal.** In BSW these are E1 bombs, not pre-empts (step 0.4). |
 | E4 | Before his turn, the player to act may bomb out of turn *without* fulfilling the wish. | Engine allows a BombInterrupt only for non-current seats. | The seat to act is excluded from windows, so under an active wish it can never use this escape. |
 | E5 | Tichu any time before the first card (incl. before schupfen). | n/a (calls are injected) | Asked only at the first non-Pass play (ADR-0018, deliberate). The partner-signal value of an early call is never learned. |
 | E6 | Engine latent: `step()` does not check `pending_decision` for a `BombInterrupt`, so a bomb during a pending Dragon give or wish would overwrite it. No driver reaches this. | [read] `engine.py:56-59` | — |
@@ -85,12 +92,37 @@ The deployed branch is unconfirmed: `arena/*` branches carry a different Bomb Wi
 3. **S3 size.** Using the call positions in the replay stream, count the BC play rows that see a call before it was made.
 4. **E3 in BC.** Count the BSW bomb interrupts on an empty trick and inspect a few. If they are replay mis-syncs, they are rule-violating BC labels.
 
+### Step 0 results (2026-12-05)
+1. **S1 — null for the champion.** iter-12160 against itself, serving view vs. pre-fix wiped
+   view, 20,000 held-out deals seat-swapped (n=40,000): **−0.20/round, 95% CI [−2.60, +2.13]**;
+   play part −0.04 [−1.12, +1.07], call bonus CI [−1.90, +1.55]. The champion was trained
+   wiped, so it barely uses the post-call schupfen features: the +3.2 ship number holds under
+   serving conditions. What a model trained *with* the features would gain is not measured;
+   it needs a retrain. `scripts/run_schupfen_wipe_ab.py`, result in
+   `data/runs/ab_schupfen_wipe_iter12160/result.json`.
+2. **S2 — small.** iter-12160 self-play, 600 deals, 1,940 Bomb Window decisions: bomb rate
+   2.53% with the served mask vs. 2.11% with the Pass bit; the bomb-or-Pass choice flips on
+   **0.72%** of windows; mean |ΔP(Pass)| 0.0071. Recommendation: change the **rollout** to the
+   bombs-only mask (matching BC, the gate and serving, which make up the anchor and the shipped
+   model) and correct ADR-0045 §1. `scripts/probe_window_pass_bit.py`.
+3. **S3 — small.** 1,500 BSW games (15,130 rounds, 844,440 play rows, 8,458 rounds with a
+   Tichu call): **3.6%** of play rows see a call that has not happened yet, **0.5%** see their
+   own. 18 rounds replay illegal. `scripts/probe_bsw_call_leak.py`.
+4. **E3 → E1 — the largest finding.** 133 of 319 BSW bomb interrupts (42%) are on an empty
+   trick. A 500-game classification put **all 37** found there immediately after the final pass
+   of a trick (33 normal tricks, 4 Dragon tricks): the rulebook's "before the trick is
+   considered over" moment (E1), not a rule violation. The replay keeps them but credits the
+   trick to the pre-bomb winner, and for a Dragon trick synthesises a give to the left
+   opponent, so those rounds' BC labels and scores are wrong. Training can never make the
+   move. #110's "no gap from extra bomb moments" could not test this moment, so it does not
+   cover E1.
+
 ### Step 1 — point fixes (each test-first, one PR each)
-1. **S1 — FIXED (2026-12-05, uncommitted):** `_maybe_solicit_tichu`, `_inject_callers` and `_with_callers` now use `dataclasses.replace(state, public=...)`; regression tests `test_tichu_call_keeps_every_seats_schupfen_provenance` in `tests/training/ppo/test_rollout.py` and `tests/eval/test_play_full.py`. This changes the game for the paused v8 run: re-baseline the champion afterwards.
-2. **S2:** a single mask function shared by the rollout, BC and MLAgent, following the result of 0.2.
-3. **S3:** step calls in the replay at their logged position (or strip `tichu_callers` until the call), then re-materialise at the next featurizer bump.
+1. **S1 — FIXED (2026-12-05, commit 82793b8):** `_maybe_solicit_tichu`, `_inject_callers` and `_with_callers` now use `dataclasses.replace(state, public=...)`; regression tests `test_tichu_call_keeps_every_seats_schupfen_provenance` in `tests/training/ppo/test_rollout.py` and `tests/eval/test_play_full.py`. This changes the game for the paused v8 run: re-baseline the champion afterwards.
+2. **S2 — FIXED (2026-12-05):** the rollout still samples over Pass + bombs at a Bomb Window, but the play trunk now gets the bombs-only served mask, in the rollout forward, the PPO re-forward and the KL anchor (`ppo.policy.trunk_play_masks`, carried as `NetBatch.trunk_masks` / `PPOBatch.trunk_masks`). ADR-0045 §1 and §4 corrected. Tests: `test_rollout_trunk_mask_matches_serving_at_every_play_decision` (rollout trunk == `MLAgent` trunk at every play decision, windows included), `test_build_batch_feeds_the_trunk_the_served_mask_at_bomb_windows`, `test_cotrain_reforward_reproduces_rollout_logprobs_at_bomb_windows`. Every other trunk-mask site (MLAgent, `check_cotrain`, `search_distill`, vine) already used the served mask. Like S1, this changes the input of the paused v8 learner (iter 17280, trained with the Pass bit at windows): re-baseline after resuming.
+3. **S3 — FIXED in the replay (2026-12-05):** `bsw/replay.py` starts a round with only the Grand callers and the certain pre-exchange Tichu callers (`pre_schupfen_tichu_callers`), and adds each Tichu call at its place in the action stream. Test: `tests/training/bsw/test_replay_call_timing.py` (no state shows a call before it is made; replayed round scores still match the BSW log). Corpus check, 1,500 BSW games (`scripts/probe_bsw_call_leak.py`, pre-fix 82793b8 vs fixed): play rows whose state shows a call not yet made 30,226 → **0**; replayed-score matches, illegal rounds (18) and bomb counts identical; one call in the sample is logged after the caller's first card (same in both). **The materialised BC corpus is unchanged until it is re-materialised** (at the next featurizer bump or BC retrain).
 4. **S5/S6:** turn on strict codec validation (no silent zeros, `require_v8` on), and have the server force `current_player = player` for Schupfen, Wish, Dragon and Grand.
-5. **E6:** reject a `BombInterrupt` while a decision is pending. **E3:** disallow empty-trick bombs outside BSW replay (behind a replay-only flag).
+5. **E1 (raised by 0.4):** add the final-pass bomb moment to the engine (the trick stays open until every seat has declined a bomb), credit the trick to the bomber in BSW replay, offer the moment in `bomb_window_queue`, and re-materialise. Needs an ADR, since it changes ADR-0045's contract. **E6:** reject a `BombInterrupt` while a decision is pending. **E3:** then disallow empty-trick bombs entirely.
 6. **W3** (tichu-nuxt): give the Dragon on the last trick. **W4:** decide the wish rule and align both engines. **W1/W2:** ship the honest Bomb Window poll that ADR-0045 §8 already requires before serving a window-trained model.
 7. **S8:** rewrite `INFERENCE_API.md` from the codec (v8 fields, leader = current winner, round-start scores).
 
@@ -105,10 +137,11 @@ A **parity harness** in CI:
 - **Score-aware starts.** Seed `start_scores` from a realistic game-score distribution, and optionally a game-level reward (win probability to 1000). The feature already exists; co-train never exercises it.
 - **Greedy vs. sampling opponents.** The learner best-responds to sampling opponents but is scored greedy. Try greedy or low-temperature opponents and partner in the rollout.
 - **Co-train the Dragon head before the next export (S7),** and make the dead `ppo.pbrs` config key fail loudly instead of being ignored.
-- **Bomb timing (E1/E2/E4)** only if BSW shows humans use those moments. #110's probe of the extra after-Pass and empty-trick windows already found no gap, and E1 (after the final pass) needs an engine change before it can be probed at all.
+- **Bomb timing:** E1 is in Step 1 (BSW players use it, step 0.4). E2/E4 only if BSW shows humans use those moments; #110's probe of the extra after-Pass and empty-trick windows found no gap, but it could not see E1.
 - **Not re-proposed** (closed with evidence): call heads, PBRS, pMCPA, piKL, vine, from-random, belief EV, trunk capacity.
 
 ## Artifacts
 - **Combination oracle (enumeration only):** `oracle_combos.py`, in the session scratchpad.
 - **Round fuzzer:** `fuzz_rounds.py`.
 - **S1 reproduction:** `check_schupfen_drop.py`.
+- **Step 0 sizing (in repo):** `scripts/run_schupfen_wipe_ab.py` (S1), `scripts/probe_window_pass_bit.py` (S2), `scripts/probe_bsw_call_leak.py` (S3, E3). Outputs in `data/runs/ab_schupfen_wipe_iter12160/`.

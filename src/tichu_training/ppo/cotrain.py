@@ -18,7 +18,7 @@ from tichu_training.card_slots import CARD_SLOTS, card_slot, slot_to_card
 from tichu_training.featurizer import featurize
 from tichu_training.perfect_info import featurize_perfect_info
 from tichu_training.bc.heads import forward_play_model
-from tichu_training.ppo.policy import BatchedPolicy
+from tichu_training.ppo.policy import BatchedPolicy, trunk_play_masks
 from tichu_training.ppo.rollout import CallChoice, DragonChoice, SchupfenChoice, WishChoice
 from tichu_training.ppo.update import (
     _masked_logp_at,
@@ -92,7 +92,9 @@ class NetBatch:
 
     `features` (observable) are re-forwarded through that net; `actions` is `(n,)`
     int for play / calls or `(n, 3)` card slots for schupfen; `masks` is the
-    legal-Intent mask (play) / hand mask (schupfen) / `None` (binary calls)."""
+    legal-Intent mask (play) / hand mask (schupfen) / `None` (binary calls).
+    `trunk_masks` (play only) is the play-trunk input: `masks` minus Pass at Bomb
+    Windows, the served mask (`policy.trunk_play_masks`); None => `masks`."""
 
     features: torch.Tensor
     skill: torch.Tensor
@@ -100,6 +102,11 @@ class NetBatch:
     masks: torch.Tensor | None
     old_logp: torch.Tensor
     advantages: torch.Tensor
+    trunk_masks: torch.Tensor | None = None
+
+    @property
+    def trunk_input(self) -> torch.Tensor | None:
+        return self.trunk_masks if self.trunk_masks is not None else self.masks
 
 
 @dataclass
@@ -140,8 +147,10 @@ def build_cotrain_batch(trajectories, *, skill_decile: int, gamma: float, lam: f
             returns.append(ret[i])
             g = groups.setdefault(
                 s.decision_type,
-                {"features": [], "actions": [], "masks": [], "old_logp": [], "adv": []},
+                {"features": [], "actions": [], "masks": [], "old_logp": [], "adv": [],
+                 "window": []},
             )
+            g["window"].append(bool(s.bomb_window))
             g["features"].append(torch.as_tensor(s.features, dtype=torch.float32))
             g["actions"].append(torch.as_tensor(s.intent_index, dtype=torch.long))
             g["masks"].append(
@@ -155,6 +164,10 @@ def build_cotrain_batch(trajectories, *, skill_decile: int, gamma: float, lam: f
     for dt, g in groups.items():
         features = torch.stack(g["features"])
         masks = None if g["masks"][0] is None else torch.stack(g["masks"])
+        trunk = (
+            trunk_play_masks(masks, torch.tensor(g["window"], dtype=torch.bool))
+            if dt == "play" and masks is not None else None
+        )
         nets[dt] = NetBatch(
             features=features,
             skill=torch.full((features.shape[0],), int(skill_decile), dtype=torch.long),
@@ -162,6 +175,7 @@ def build_cotrain_batch(trajectories, *, skill_decile: int, gamma: float, lam: f
             masks=masks,
             old_logp=torch.tensor(g["old_logp"], dtype=torch.float32),
             advantages=torch.stack(g["adv"]),
+            trunk_masks=trunk,
         )
     return CoTrainBatch(
         nets=nets,
@@ -297,6 +311,7 @@ def _batch_to(batch: CoTrainBatch, dev) -> CoTrainBatch:
                 actions=nb.actions.to(dev),
                 masks=None if nb.masks is None else nb.masks.to(dev),
                 old_logp=nb.old_logp.to(dev), advantages=nb.advantages.to(dev),
+                trunk_masks=None if nb.trunk_masks is None else nb.trunk_masks.to(dev),
             )
             for dt, nb in batch.nets.items()
         },
@@ -312,7 +327,7 @@ def _cotrain_update_body(
     with torch.no_grad():
         bc_logits = {
             dt: _net_logits(_net_for(bc_models, dt), nb.features, nb.skill, dt,
-                            nb.masks)
+                            nb.trunk_input)
             for dt, nb in batch.nets.items()
         }
     advs: dict[str, torch.Tensor] = {}
@@ -328,12 +343,12 @@ def _cotrain_update_body(
         vloss = value_loss(values, batch.returns)
         total = vf_coef * vloss
         for dt, nb in batch.nets.items():
-            # `nb.masks` MUST reach the play trunk: the rollout sampled with
-            # the real legal mask, so re-forwarding here without it evaluates a
-            # different input condition and the PPO ratio exp(new_logp-old_logp)
-            # compares two distributions the net never held at once.
+            # The play trunk MUST get the input the rollout gave it (`trunk_input`:
+            # the served mask, Pass dropped at Bomb Windows); otherwise the PPO
+            # ratio exp(new_logp-old_logp) compares two distributions the net
+            # never held at once.
             logits = _net_logits(_net_for(models, dt), nb.features, nb.skill, dt,
-                                 nb.masks)
+                                 nb.trunk_input)
             new_logp, kl, ent = _policy_kl_entropy(dt, logits, bc_logits[dt], nb)
             ploss = clipped_policy_loss(new_logp, nb.old_logp, advs[dt], clip_eps=clip_eps)
             total = total + ploss - ent_coefs.get(dt, 0.0) * ent + kl_coefs.get(dt, 0.0) * kl

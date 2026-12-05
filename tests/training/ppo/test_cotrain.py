@@ -866,3 +866,33 @@ def test_train_cotrain_with_dragon_enabled_trains_the_dragon_head():
         not torch.equal(head_before[k], v)
         for k, v in models["play"].heads["dragon_assignment"].state_dict().items()
     ), "dragon head did not train end-to-end"
+
+
+def test_cotrain_reforward_reproduces_rollout_logprobs_at_bomb_windows():
+    """Review 2026-12-05 S2: the rollout feeds the trunk the served (bombs-only)
+    mask at a Bomb Window while sampling over Pass + bombs. The update must
+    re-forward with that same trunk input, or the PPO ratio is off from epoch 1."""
+    from tichu_engine.legality import PASS
+    from tichu_training.action_space import play_intent_index
+    from tichu_training.ppo.cotrain import _masked_logp_at, _net_logits
+
+    torch.manual_seed(0)
+    policy = _tiny_cotrain_policy(perfect_info=True, seed=3)
+    policy.play_model = BCModel(
+        FEATURIZER_OUTPUT_DIM, skill_dim=8, trunk_hidden=32, trunk_depth=1,
+        trunk_out_dim=16, head_hidden=16, use_legal_mask=True).eval()
+    policy._play._model = policy.play_model
+    trajs = []
+    for pos in generate_full_position_pool(seed=0, n=40):
+        trajs += collect_rollout([pos], policy, opponent_policy=policy, learner_team=0)
+    nb = build_cotrain_batch(trajs, skill_decile=9, gamma=1.0, lam=1.0).nets["play"]
+    window = torch.tensor([s.bomb_window for t in trajs for s in t.steps
+                           if s.decision_type == "play"])
+    assert window.any()
+    pass_idx = play_intent_index(PASS)
+    assert not nb.trunk_masks[window, pass_idx].any()
+    assert nb.masks[window, pass_idx].all()
+    with torch.no_grad():
+        logits = _net_logits(policy.play_model, nb.features, nb.skill, "play", nb.trunk_masks)
+        logp = _masked_logp_at(logits, nb.masks, nb.actions)
+    torch.testing.assert_close(logp, nb.old_logp, atol=1e-5, rtol=1e-5)

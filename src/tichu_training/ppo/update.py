@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 from tichu_training.bc.heads import forward_play_model
+from tichu_training.ppo.policy import trunk_play_masks
 
 
 class PPOBatch(NamedTuple):
@@ -29,6 +30,8 @@ class PPOBatch(NamedTuple):
     returns: torch.Tensor     # (N,)
     critic_features: torch.Tensor | None = None  # (N, F') perfect-info for the
     #   asymmetric critic; falls back to `features` per row when symmetric (ADR-0033)
+    trunk_masks: torch.Tensor | None = None  # (N, action_dim) bool play-trunk input;
+    #   `legal_masks` minus Pass at Bomb Windows (`policy.trunk_play_masks`). None => legal_masks
 
 
 def build_batch(
@@ -46,7 +49,7 @@ def build_batch(
     outcome never leaks into another's advantages. `skill_decile` fills the
     (constant) skill column — self-play conditions on decile-9 (ADR-0029).
     """
-    feats, crit_feats, masks, actions, old_logp = [], [], [], [], []
+    feats, crit_feats, masks, actions, old_logp, windows = [], [], [], [], [], []
     advantages, returns = [], []
     for traj in trajectories:
         horizon = len(traj.steps)
@@ -65,6 +68,7 @@ def build_batch(
             cf = s.critic_features if s.critic_features is not None else s.features
             crit_feats.append(torch.as_tensor(cf, dtype=torch.float32))
             masks.append(torch.as_tensor(s.legal_mask, dtype=torch.bool))
+            windows.append(bool(s.bomb_window))
             actions.append(s.intent_index)
             old_logp.append(s.logprob)
 
@@ -73,6 +77,7 @@ def build_batch(
         features=features,
         skill=torch.full((features.shape[0],), int(skill_decile), dtype=torch.long),
         legal_masks=torch.stack(masks),
+        trunk_masks=trunk_play_masks(torch.stack(masks), torch.tensor(windows, dtype=torch.bool)),
         actions=torch.tensor(actions, dtype=torch.long),
         old_logp=torch.tensor(old_logp, dtype=torch.float32),
         advantages=torch.cat(advantages),
@@ -189,9 +194,10 @@ def ppo_update(
     frozen `bc_model` is read-only (the anchor reference). Returns last-epoch
     loss components for logging.
     """
+    trunk = batch.trunk_masks if batch.trunk_masks is not None else batch.legal_masks
     with torch.no_grad():
         bc_logits = forward_play_model(
-            bc_model, batch.features, batch.skill, batch.legal_masks)["play"]
+            bc_model, batch.features, batch.skill, trunk)["play"]
 
     advantages = batch.advantages
     if normalize_advantages:
@@ -207,7 +213,7 @@ def ppo_update(
     stats: dict[str, float] = {}
     for _ in range(epochs):
         play_logits = forward_play_model(
-            model, batch.features, batch.skill, batch.legal_masks)["play"]
+            model, batch.features, batch.skill, trunk)["play"]
         new_logp = _masked_logp_at(play_logits, batch.legal_masks, batch.actions)
         values = critic(critic_features)
 

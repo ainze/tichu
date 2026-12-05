@@ -10,7 +10,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from tichu_engine.legality import legal_actions_for
+from tichu_engine.legality import PASS, legal_actions_for
 from tichu_training.action_space import play_intent_index
 from tichu_training.concrete_resolver import resolution_cost_fn
 from tichu_training.bc.heads import HEAD_LOGIT_DIMS
@@ -20,6 +20,23 @@ from tichu_training.ppo.rollout import PlayChoice
 from tichu_training.bc.heads import forward_play_model
 
 _PLAY_DIM = HEAD_LOGIT_DIMS["play"]
+_PASS_IDX = play_intent_index(PASS)
+
+
+def trunk_play_masks(legal_masks: torch.Tensor, bomb_window: torch.Tensor) -> torch.Tensor:
+    """The play-trunk input mask for rows whose SAMPLING mask is `legal_masks`.
+
+    At a Bomb Window (`bomb_window` True) the seat samples over Pass + its bombs,
+    but BC, the promotion gate (MLAgent) and serving all feed the trunk the
+    bombs-only `action_space.legal_mask`. Dropping the Pass bit here keeps the
+    rollout, the PPO re-forward and the KL anchor on the served input (review
+    note 2026-12-05, S2). On-turn rows are unchanged.
+    """
+    if not bool(bomb_window.any()):
+        return legal_masks
+    trunk = legal_masks.clone()
+    trunk[bomb_window, _PASS_IDX] = False
+    return trunk
 
 
 class SampledBatch(NamedTuple):
@@ -62,6 +79,10 @@ class BatchedPolicy:
         Returns one `PlayChoice` per decision, in order.
         """
         masks = torch.zeros(len(decisions), _PLAY_DIM, dtype=torch.bool)
+        in_window = torch.tensor(
+            [seat != ps.public.current_player for seat, ps, _gs in decisions],
+            dtype=torch.bool,
+        )
         feats: list[np.ndarray] = []
         pi_feats: list[np.ndarray] = []  # perfect-info; populated only when asymmetric
         resolvers: list[dict[int, object]] = []
@@ -105,6 +126,7 @@ class BatchedPolicy:
         out = self.sample(
             features, skill, masks,
             critic_features=critic_features, generator=self._generator,
+            trunk_masks=trunk_play_masks(masks, in_window),
         )
 
         choices: list[PlayChoice] = []
@@ -133,10 +155,15 @@ class BatchedPolicy:
         *,
         critic_features: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        trunk_masks: torch.Tensor | None = None,
     ) -> SampledBatch:
+        # `trunk_masks` is the trunk input (served mask); `legal_masks` the set
+        # sampled from. They differ only at a Bomb Window (see `trunk_play_masks`).
+        if trunk_masks is None:
+            trunk_masks = legal_masks
         with torch.no_grad():
             play_logits = forward_play_model(
-                self._model, features, skill, legal_masks)["play"]
+                self._model, features, skill, trunk_masks)["play"]
             indices, logprobs = sample_masked(play_logits, legal_masks, generator=generator)
             # Asymmetric critic values the perfect-info features when given; else
             # the symmetric path values the same observable features (ADR-0033).

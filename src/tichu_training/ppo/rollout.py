@@ -153,7 +153,8 @@ class TrajectoryStep(NamedTuple):
     legal_mask: object | None = None
     critic_features: object | None = None
     decision_type: str = "play"
-    # True for a Bomb Window decision (ADR-0045): logging only, never in the loss.
+    # True for a Bomb Window decision (ADR-0045). The update uses it to give the
+    # play trunk the bombs-only (served) mask (`policy.trunk_play_masks`).
     bomb_window: bool = False
 
 
