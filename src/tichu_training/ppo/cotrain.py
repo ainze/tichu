@@ -13,13 +13,13 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from tichu_engine.legality import MahjongWish, SchupfenPass
+from tichu_engine.legality import DragonGive, MahjongWish, SchupfenPass
 from tichu_training.card_slots import CARD_SLOTS, card_slot, slot_to_card
 from tichu_training.featurizer import featurize
 from tichu_training.perfect_info import featurize_perfect_info
 from tichu_training.bc.heads import forward_play_model
 from tichu_training.ppo.policy import BatchedPolicy
-from tichu_training.ppo.rollout import CallChoice, SchupfenChoice, WishChoice
+from tichu_training.ppo.rollout import CallChoice, DragonChoice, SchupfenChoice, WishChoice
 from tichu_training.ppo.update import (
     _masked_logp_at,
     clipped_policy_loss,
@@ -34,8 +34,9 @@ _NUM_DIRECTIONS = 3  # to_next, to_partner, to_previous
 # Decision types whose policy head lives on ANOTHER net's trunk, mapped to that net
 # (option (a), ADR-0034 addendum): the wish is a 14-way head on the play BCModel, not
 # a standalone net. `models`/`bc_models` are keyed by NET type (play/schupfen/tichu/
-# grand); this resolves a decision type to the net carrying its head.
-_HEAD_ON_NET = {"wish": "play"}
+# grand); this resolves a decision type to the net carrying its head. The Dragon
+# give is the same shape: the 2-way `dragon_assignment` head on the play net.
+_HEAD_ON_NET = {"wish": "play", "dragon": "play"}
 
 
 def _net_for(models: dict, decision_type: str):
@@ -47,6 +48,12 @@ def _net_for(models: dict, decision_type: str):
 def _wish_rank_for_index(idx: int) -> int | None:
     """Inverse of `action_space.wish_intent_index`: 0 -> decline, k -> rank k+1."""
     return None if idx == 0 else idx + 1
+
+
+def _dragon_give_for_index(idx: int, winner: int) -> DragonGive:
+    """Inverse of `action_space.dragon_intent_index`: 0 -> the winner's left
+    opponent (winner+3), 1 -> the right one (winner+1)."""
+    return DragonGive(target=(winner + (3 if idx == 0 else 1)) % 4)
 
 
 def sample_schupfen(
@@ -196,6 +203,8 @@ def _net_logits(model, features: torch.Tensor, skill: torch.Tensor,
         return forward_play_model(model, features, skill, legal_masks)["play"]
     if decision_type == "wish":
         return forward_play_model(model, features, skill)["wish"]  # zeros mask
+    if decision_type == "dragon":
+        return forward_play_model(model, features, skill)["dragon_assignment"]  # zeros mask
     if decision_type == "schupfen":
         return torch.stack(model(features, skill), dim=1)
     return model(features, skill)  # tichu / grand Call Network
@@ -353,6 +362,7 @@ class BatchedCoTrainPolicy:
         self, play_model, schupfen_model, tichu_model, grand_model, critic,
         *, skill_decile: int = 9, perfect_info: bool = True, generator=None,
         train_wish: bool = False,
+        train_dragon: bool = False,
     ) -> None:
         self._play = BatchedPolicy(
             play_model, critic, skill_decile=skill_decile,
@@ -371,6 +381,10 @@ class BatchedCoTrainPolicy:
         # behavior. The 14-way `wish` head still rides the play trunk regardless.
         if not train_wish:
             self.act_wish_batch = None
+        # Dragon-give co-training is opt-in the same way: off leaves the give on the
+        # frozen inline seat agent (RuleAgent), byte-identical to before.
+        if not train_dragon:
+            self.act_dragon_batch = None
 
     def act_play_batch(self, decisions):
         return self._play.act_play_batch(decisions)
@@ -443,6 +457,34 @@ class BatchedCoTrainPolicy:
             ))
         return choices
 
+    def act_dragon_batch(self, decisions):
+        """Decide a batch of Dragon-give Decisions from the play net's 2-way
+        `dragon_assignment` head (0 = the winner's left opponent, 1 = right). Both
+        slots are always legal, so we sample the unmasked categorical. The asked
+        seat is the Dragon's winner, even when it already went out."""
+        features, crit_in, skill = self._stack_features(decisions)
+        with torch.no_grad():
+            logits = forward_play_model(self.play_model, features, skill)["dragon_assignment"]
+            logp_all = torch.log_softmax(logits, dim=-1)
+            actions = torch.multinomial(
+                logp_all.exp(), num_samples=1, generator=self._gen
+            ).squeeze(-1)
+            chosen_logp = logp_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+            values = self.critic(crit_in)
+        choices = []
+        for row, (_seat, private, _gs) in enumerate(decisions):
+            idx = int(actions[row].item())
+            winner = private.public.pending_decision.winner
+            choices.append(DragonChoice(
+                concrete_action=_dragon_give_for_index(idx, winner),
+                intent_index=idx,
+                logprob=float(chosen_logp[row]),
+                value=float(values[row]),
+                features=features[row],
+                critic_features=(crit_in[row] if self._perfect_info else None),
+            ))
+        return choices
+
     def act_call_batch(self, kind, decisions):
         model = self.call_models[kind]
         features, crit_in, skill = self._stack_features(decisions)
@@ -492,6 +534,7 @@ def train_cotrain(
     train_wish: bool = False,
     vine_collect=None,
     reanchor_play_every: int = 0,
+    train_dragon: bool = False,
     skip_forced_play: bool = True,
 ) -> list[dict]:
     """Run `iterations` of full-stack co-training self-play (ADR-0034).
@@ -527,7 +570,7 @@ def train_cotrain(
             policy = BatchedCoTrainPolicy(
                 models["play"], models["schupfen"], models["tichu"], models["grand"],
                 critic, skill_decile=skill_decile, perfect_info=perfect_info,
-                generator=generator, train_wish=train_wish,
+                generator=generator, train_wish=train_wish, train_dragon=train_dragon,
             )
             opponent = opponent_policy_provider(it) if opponent_policy_provider is not None else policy
             trajs = collect_rollout(

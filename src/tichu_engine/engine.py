@@ -75,8 +75,12 @@ def step(
         new_round_points = _add_to_player(
             state.public.round_points_by_player, action.target, pending.points
         )
+        # The winner held the decision (see the DragonGivePending branch below);
+        # the lead now goes to them, or — if they went out with the Dragon — to
+        # the next clockwise seat that still has cards.
         next_public = replace(
             state.public,
+            current_player=_next_active_from(pending.winner, state.public.hand_sizes),
             scores=new_scores,
             round_points_by_player=new_round_points,
             pending_decision=None,
@@ -259,6 +263,10 @@ def step(
         top = next_trick.top_combination
         if isinstance(top, Single) and top.card is DRAGON:
             new_pending = DragonGivePending(winner=winner, points=points)
+            # The Dragon's winner decides who gets it, even after going out with
+            # it. Every driver asks `current_player`, so hand it the decision;
+            # the DragonGive step moves the lead on.
+            next_player = winner
         else:
             new_scores = _add_to_team(new_scores, _team_of(winner), points)
             new_round_points = _add_to_player(new_round_points, winner, points)

@@ -5,10 +5,12 @@ and emits one `Trajectory` per learner-team seat, each carrying the terminal
 `round_outcome` reward (team-relative, call-bonus-inclusive — the bonus is
 folded into `scores` by `_finalise_round` when callers are set on the state).
 
-Only the *Play* Decision is routed to the learning policy; the rare non-Play
-Decisions (Schupfen / Wish / Dragon) are handled inline by a frozen baseline
-agent, and Calls are out of PPO scope. The driver records steps only for the
-two learner-team seats (parameter-shared partner: both are on-policy for the
+Every Decision a policy implements is routed to it: Play (and Bomb Windows)
+always; Schupfen, Calls, the Mahjong Wish and the Dragon give when the policy
+exposes `act_schupfen_batch` / `act_call_batch` / `act_wish_batch` /
+`act_dragon_batch`. Anything a policy lacks falls back to the frozen per-seat
+agent (RuleAgent by default). The driver records steps only for the two
+learner-team seats (parameter-shared partner: both are on-policy for the
 shared policy; opponents are environment dynamics).
 
 This module is single-game for now; vectorized many-game stepping is a later
@@ -21,7 +23,8 @@ from typing import NamedTuple, Protocol, Sequence
 from tichu_engine.engine import step
 from tichu_engine.legality import ConcreteAction, Pass, bomb_window_queue, legal_actions
 from tichu_engine.state import (
-    GameState, MahjongWishPending, SchupfenPending, grand_tichu_decision_state,
+    DragonGivePending, GameState, MahjongWishPending, SchupfenPending,
+    grand_tichu_decision_state,
 )
 from tichu_ml.agent import Agent
 from tichu_ml.rule_agent import RuleAgent
@@ -76,6 +79,22 @@ class WishChoice(NamedTuple):
     There is no legal mask — every wish slot is legal during `MahjongWishPending`.
     A non-learning policy leaves the bookkeeping `None`. The wish head lives on the
     play net's trunk (option (a)); the collector treats it as its own decision type."""
+
+    concrete_action: ConcreteAction
+    intent_index: int | None = None
+    logprob: float | None = None
+    value: float | None = None
+    features: object | None = None
+    critic_features: object | None = None
+
+
+class DragonChoice(NamedTuple):
+    """A policy's decision at one Dragon-give Decision.
+
+    `concrete_action` is the `DragonGive` the engine steps; `intent_index` is the
+    2-way `dragon_assignment` head index (0 == the winner's left opponent, 1 ==
+    right). No legal mask: both slots are always legal. The head lives on the
+    play net's trunk; the collector treats it as its own decision type."""
 
     concrete_action: ConcreteAction
     intent_index: int | None = None
@@ -188,10 +207,10 @@ def collect_rollout(
     current Decision. Play Decisions are split by team and batched into one
     `act_play_batch` call per serving model — the learner-team seats go to
     `policy`, the opposing seats to `opponent_policy` (the league / frozen-BC
-    opponent; defaults to `policy` for pure self-play). The rare non-Play
-    Decisions (Schupfen / Wish / Dragon) plus Calls are served inline by the
-    four frozen per-seat `seat_agents` (default: four RuleAgents, which decline
-    every call).
+    opponent; defaults to `policy` for pure self-play). Schupfen / Wish / Dragon
+    give / Calls go to the serving model when it implements that decision, else
+    inline to the four frozen per-seat `seat_agents` (default: four RuleAgents,
+    which decline every call).
 
     `skip_forced_play` (DEFAULT ON) resolves Play Decisions with exactly one
     legal action (~38% of them, almost all Passes) straight through the engine:
@@ -279,6 +298,11 @@ def _drive(
         wish_groups: dict[RolloutPolicy, _PlayGroup] = {
             policy: _PlayGroup(), opponent_policy: _PlayGroup(),
         }
+        # Dragon-give Decisions likewise. A model without `act_dragon_batch` leaves
+        # the give on the frozen inline seat agent.
+        dragon_groups: dict[RolloutPolicy, _PlayGroup] = {
+            policy: _PlayGroup(), opponent_policy: _PlayGroup(),
+        }
         for run in runs:
             if run.done:
                 continue
@@ -319,7 +343,13 @@ def _drive(
                 group = wish_groups[model]
                 group.meta.append((run, current))
                 group.batch.append((current, private, run.state))
-            else:  # Dragon, or Wish/Schupfen for a model without that head — inline
+            elif isinstance(pending, DragonGivePending) and _supports_dragon(model):
+                # The engine hands the give to the Dragon's winner, even after it
+                # went out; the asked seat is `current`.
+                group = dragon_groups[model]
+                group.meta.append((run, current))
+                group.batch.append((current, private, run.state))
+            else:  # a non-Play Decision the model has no head for — inline
                 _advance(run, run.seat_agents[current].act(private), current)
         for model, group in groups.items():
             if not group.batch:
@@ -370,6 +400,20 @@ def _drive(
                         )
                     )
                 _advance(run, choice.concrete_action, seat)
+        for model, group in dragon_groups.items():
+            if not group.batch:
+                continue
+            choices = model.act_dragon_batch(group.batch)
+            for (run, seat), choice in zip(group.meta, choices):
+                if seat in run.trajs:
+                    run.trajs[seat].steps.append(
+                        TrajectoryStep(
+                            choice.intent_index, choice.logprob, choice.value,
+                            choice.features, None, choice.critic_features,
+                            decision_type="dragon",
+                        )
+                    )
+                _advance(run, choice.concrete_action, seat)
     else:
         raise RuntimeError(
             f"rollout exceeded {_MAX_STEPS} ticks without resolving — "
@@ -403,6 +447,10 @@ def _supports_schupfen(model: RolloutPolicy) -> bool:
 
 def _supports_wish(model: RolloutPolicy) -> bool:
     return callable(getattr(model, "act_wish_batch", None))
+
+
+def _supports_dragon(model: RolloutPolicy) -> bool:
+    return callable(getattr(model, "act_dragon_batch", None))
 
 
 def _supports_calls(model: RolloutPolicy) -> bool:

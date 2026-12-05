@@ -4,6 +4,8 @@ Out-of-turn bomb interrupts, Dog-to-partner, Dragon-give, Mahjong-wish
 declaration, and point scoring are covered in their own sub-slices.
 """
 
+from dataclasses import replace
+
 import pytest
 
 from tichu_engine.cards import Card, DOG, DRAGON, MAHJONG, PHOENIX, Suit
@@ -824,3 +826,56 @@ def test_step_returns_four_tuple():
     assert isinstance(reward, float)
     assert isinstance(done, bool)
     assert isinstance(info, dict)
+
+
+# ---- Dragon-give decider when the winner went out with the Dragon ----
+
+def _winner_out_with_dragon() -> GameState:
+    # Seat 0 leads the Dragon as its last card; seats 1-3 still hold cards.
+    hands = (
+        frozenset({DRAGON}),
+        frozenset({_c(Suit.JADE, 3), _c(Suit.JADE, 4)}),
+        frozenset({_c(Suit.STAR, 5), _c(Suit.STAR, 6)}),
+        frozenset({_c(Suit.SWORD, 7), _c(Suit.SWORD, 8)}),
+    )
+    state = GameState(
+        hands=hands,
+        public=PublicState(
+            current_player=0, hand_sizes=(1, 2, 2, 2), scores=(0, 0), trick=Trick.empty()
+        ),
+    )
+    state, _, _, _ = step(state, Single(DRAGON))
+    for _ in range(3):
+        state, _, _, _ = step(state, PASS)
+    return state
+
+
+def test_dragon_winner_who_went_out_is_the_seat_asked_to_give():
+    # In Tichu the Dragon's winner gives it away even after going out. Every
+    # driver asks `current_player`, so it must be the winner — not the next
+    # seat with cards (here seat 1, an opponent).
+    state = _winner_out_with_dragon()
+    assert state.public.pending_decision == DragonGivePending(winner=0, points=25)
+    assert state.public.current_player == 0
+
+
+def test_after_a_winner_out_dragon_give_the_lead_passes_to_next_seat_with_cards():
+    state = _winner_out_with_dragon()
+    after, _, done, _ = step(state, DragonGive(target=3))
+    assert done is False
+    assert after.public.pending_decision is None
+    assert after.public.current_player == 1
+    assert after.public.scores == (0, 25)
+
+
+def test_after_a_dragon_give_the_winner_with_cards_keeps_the_lead():
+    state = _resolved_state_after_trick(0, Single(DRAGON))
+    hands = (frozenset({_c(Suit.STAR, 9)}),) + state.hands[1:]
+    state = GameState(
+        hands=hands,
+        public=replace(state.public, hand_sizes=(1, 1, 1, 1)),
+    )
+    pending, _, _, _ = step(state, PASS)
+    assert pending.public.current_player == 0
+    after, _, _, _ = step(pending, DragonGive(target=1))
+    assert after.public.current_player == 0

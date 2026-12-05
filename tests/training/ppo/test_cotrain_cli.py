@@ -136,3 +136,28 @@ def test_skip_forced_play_config_reaches_the_rollout(tmp_path):
     on = run_cotrain_training(on_cfg, progress=False)
 
     assert on["history"][0]["play_rows"] < off["history"][0]["play_rows"]
+
+
+def test_resuming_with_cotrain_dragon_switched_on_keeps_the_log_aligned(tmp_path):
+    # A paused run resumed with `cotrain_dragon: true` gains the dragon columns. The
+    # CSV header must be rewritten so the old rows and the new rows stay aligned.
+    torch.manual_seed(0)
+    config = _config(tmp_path)
+    run_cotrain_training(config, progress=False)  # iters 0,1 without the dragon
+
+    config["cotrain_dragon"] = True
+    config["ppo"]["iterations"] = 4
+    result = run_cotrain_training(config, progress=False)
+
+    assert result["start_iter"] == 2 and result["final_iter"] == 4
+    log = Path(config["run_dir"]) / "ppo_log.csv"
+    with open(log, newline="", encoding="utf-8") as fh:
+        reader = csv.reader(fh)
+        header = next(reader)
+        body = list(reader)
+    assert {"dragon_kl", "dragon_kl_coef", "dragon_policy_loss"} <= set(header)
+    assert all(len(r) == len(header) for r in body)
+    rows = list(csv.DictReader(open(log, encoding="utf-8")))
+    assert [int(r["iter"]) for r in rows] == [0, 1, 2, 3]
+    assert rows[0]["dragon_kl_coef"] == ""            # pre-flag row padded blank
+    assert rows[2]["dragon_kl_coef"] != ""            # the controller exists from the resume on
