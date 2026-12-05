@@ -89,6 +89,9 @@ league:
   max_snapshots:  3
 
 cotrain_wish: true
+# Dragon give from the net's dragon_assignment head (ADR-0034 addendum, 2026-12-05).
+# Switched on at the resume from iter 17280; tight anchor, as for the wish.
+cotrain_dragon: true
 
 kl:
   play:     { coef: 1.0, target: 0.12,  factor: 2.0 }
@@ -97,8 +100,9 @@ kl:
   tichu:    { coef: 1.0, target: 0.02,  factor: 2.0 }
   grand:    { coef: 1.0, target: 0.008, factor: 1.5 }
   wish:     { coef: 1.0, target: 0.008, factor: 2.0 }
+  dragon:   { coef: 1.0, target: 0.008, factor: 2.0 }
 
-entropy: { play: 0.01, schupfen: 0.01, tichu: 0.01, grand: 0.01, wish: 0.01 }
+entropy: { play: 0.01, schupfen: 0.01, tichu: 0.01, grand: 0.01, wish: 0.01, dragon: 0.01 }
 
 snapshot_every: 25
 
