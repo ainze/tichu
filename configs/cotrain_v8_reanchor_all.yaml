@@ -39,6 +39,7 @@ promotion_gate:
   greedy_n_deals:      4096      # deals/opponent/window => 8192 seat-swapped obs/opp
   greedy_every:        128
   greedy_workers:      10
+  greedy_lockstep:     true      # batch the gate's forwards (tichu_eval.lockstep); margins identical to serial
   threshold:           0.0
   bootstrap_iters:     1000
   reanchor_on_promote: true
