@@ -119,6 +119,22 @@ def _trunk_legal_mask(private_state: PrivateState, *, is_play_decision: bool):
     return _torch.from_numpy(mask).unsqueeze(0).float()
 
 
+def _deciding_seat_to_act(private_state: PrivateState) -> PrivateState:
+    """`private_state` with `current_player` = the deciding seat.
+
+    Every training path featurizes Schupfen, Mahjong-Wish and Dragon-give rows
+    (and, from v8, Grand Tichu rows) with the deciding seat to act: the engine
+    puts the turn there and the BC emitters copy it. Serving sets it here rather
+    than trusting the client's value (review note 2026-12-05, S6; the old
+    Schupfen skew, a3438f9, had this shape)."""
+    if private_state.public.current_player == private_state.player:
+        return private_state
+    return dataclasses.replace(
+        private_state,
+        public=dataclasses.replace(private_state.public, current_player=private_state.player),
+    )
+
+
 @register_agent("ml")
 class MLAgent(Agent):
     def __init__(
@@ -270,6 +286,8 @@ class MLAgent(Agent):
     def act(self, private_state: PrivateState) -> ConcreteAction:
         self.last_fallback_used = False
         pending = private_state.public.pending_decision
+        if isinstance(pending, (SchupfenPending, MahjongWishPending, DragonGivePending)):
+            private_state = _deciding_seat_to_act(private_state)
 
         if isinstance(pending, SchupfenPending):
             return self._dispatch_pending(
@@ -319,6 +337,8 @@ class MLAgent(Agent):
                 private_state,
                 public=dataclasses.replace(private_state.public, current_player=0),
             )
+        elif kind == "grand":
+            private_state = _deciding_seat_to_act(private_state)
         try:
             logits = self._run(module, private_state)
             if not _is_finite(logits):
@@ -438,6 +458,7 @@ class MLAgent(Agent):
 
     def wish_action_scores(self, private_state: PrivateState) -> list[tuple[ConcreteAction, float]]:
         """Legal Mahjong-Wish ranks with policy probability, sorted descending."""
+        private_state = _deciding_seat_to_act(private_state)
         out = self._policy_forward(private_state, is_play_decision=False)
         wish_logits = out["wish"][0].detach().cpu().numpy()
         legal = [a for a in legal_actions_for(private_state) if isinstance(a, MahjongWish)]
@@ -445,6 +466,7 @@ class MLAgent(Agent):
 
     def dragon_action_scores(self, private_state: PrivateState) -> list[tuple[ConcreteAction, float]]:
         """The two DragonGive targets with policy probability, sorted descending."""
+        private_state = _deciding_seat_to_act(private_state)
         pending = private_state.public.pending_decision
         winner = getattr(pending, "winner", None)
         out = self._policy_forward(private_state, is_play_decision=False)
@@ -457,6 +479,7 @@ class MLAgent(Agent):
         Schupfen Network's three 56-way heads — {next/partner/previous: [(card, p)]}."""
         if self._schupfen is None:
             return {}
+        private_state = _deciding_seat_to_act(private_state)
         heads = self._schupfen_forward(private_state)
         hand = list(private_state.hand)
         out: dict[str, list[tuple]] = {}
