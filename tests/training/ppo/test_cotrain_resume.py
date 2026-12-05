@@ -156,3 +156,37 @@ def test_save_is_atomic_and_keeps_the_previous_bundle(tmp_path):
     # Latest is live; the one-before is retained for corruption recovery (keep-2).
     assert cur["iteration"] == 2
     assert old["iteration"] == 1
+
+
+def test_small_net_anchors_ride_the_bundle(tmp_path):
+    # `promotion_gate.reanchor_nets`: a re-anchored small net's anchor must survive
+    # a stop/resume, and an anchor the bundle does not carry stays where it was.
+    import copy
+
+    torch.manual_seed(0)
+    models, critic = _nets()
+    optimizer = _optimizer(models, critic)
+    _take_a_step(models, critic, optimizer)
+    moved = copy.deepcopy(models["schupfen"].state_dict())
+
+    path = str(tmp_path / "train_state.bin")
+    save_resume_bundle(
+        path, models=models, critic=critic, optimizer=optimizer,
+        kl_coefs={"play": 0.3}, iteration=3, rng_state=capture_rng(),
+        anchors={"schupfen": moved},
+    )
+
+    torch.manual_seed(999)
+    models2, critic2 = _nets()
+    bc_models2 = {dt: copy.deepcopy(m) for dt, m in models2.items()}
+    tichu_before = copy.deepcopy(bc_models2["tichu"].state_dict())
+    play_before = copy.deepcopy(bc_models2["play"].state_dict())
+    load_resume_bundle(path, models=models2, critic=critic2,
+                       optimizer=_optimizer(models2, critic2), bc_models=bc_models2)
+
+    for k, v in moved.items():
+        assert torch.equal(v, bc_models2["schupfen"].state_dict()[k]), f"schupfen anchor {k}"
+    for k, v in tichu_before.items():
+        assert torch.equal(v, bc_models2["tichu"].state_dict()[k])
+    for k, v in play_before.items():
+        assert torch.equal(v, bc_models2["play"].state_dict()[k])

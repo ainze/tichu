@@ -19,7 +19,7 @@ Phoenix substitution rank is inferred when ambiguous:
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable
+from typing import Callable, Container, Iterable, Iterator
 
 from tichu_engine.cards import MAHJONG, PHOENIX
 from tichu_engine.combinations import CardOrSpecial
@@ -45,7 +45,9 @@ from tichu_engine.state import (
     SchupfenPending,
     Trick,
 )
-from tichu_training.bsw.records import ParsedAction, ParsedRound
+from tichu_training.bsw.records import (
+    ParsedAction, ParsedGame, ParsedRound, rounds_with_start_scores,
+)
 
 
 @dataclass
@@ -76,12 +78,46 @@ class ReplayResult:
     # engine state at the stop point (non-None so consumers don't read it as
     # a replay failure) — it is NOT the round-end state.
     stopped_early: bool = False
+    # The game score the round was seeded with (`replay_round(start_scores=)`).
+    # `public.scores` is game-cumulative, so the round's own result is
+    # `final - start` — see `round_scores`.
+    start_scores: tuple[int, int] = (0, 0)
+
+    @property
+    def round_scores(self) -> tuple[int, int] | None:
+        """This round's own `(team0, team1)` result — directly comparable to
+        BSW's `Ergebnis` whatever the seeded game score. None on failure."""
+        if self.final_state is None:
+            return None
+        final = self.final_state.public.scores
+        return (final[0] - self.start_scores[0], final[1] - self.start_scores[1])
+
+
+def replay_game(
+    game: ParsedGame,
+    *,
+    only_rounds: Container[int] | None = None,
+    early_stop: Callable[["ReplayResult"], bool] | None = None,
+) -> Iterator[tuple[ParsedRound, tuple[int, int], ReplayResult]]:
+    """Replay each round of `game` from its round-start game score (#104).
+
+    Yields `(parsed_round, start_scores, replay)`. `only_rounds` (round indices)
+    skips the others before replaying them; `early_stop` is `replay_round`'s.
+    The shared loop for every consumer that replays a whole game, so a round is
+    never replayed from 0-0 by accident."""
+    for parsed_round, start in rounds_with_start_scores(game):
+        if only_rounds is not None and parsed_round.round_index not in only_rounds:
+            continue
+        yield parsed_round, start, replay_round(
+            parsed_round, early_stop=early_stop, start_scores=start,
+        )
 
 
 def replay_round(
     parsed: ParsedRound,
     *,
     early_stop: Callable[["ReplayResult"], bool] | None = None,
+    start_scores: tuple[int, int] = (0, 0),
 ) -> ReplayResult:
     """Step a `ParsedRound` through the engine. Stop at the first illegal action.
 
@@ -92,9 +128,13 @@ def replay_round(
     the Tichu Call adapter, which needs each seat's first non-Pass Play) use
     this to skip the bulk of the per-round legal-action enumeration — the
     dominant replay cost per ADR-0009.
+
+    `start_scores` is the game score at the start of this round (see
+    `bsw.records.round_start_scores`); the round is replayed from it so every
+    decision state carries the real game score (#104). Default 0-0.
     """
-    state = _build_initial_state(parsed)
-    result = ReplayResult(final_state=None, steps_taken=0)
+    state = _build_initial_state(parsed, start_scores=start_scores)
+    result = ReplayResult(final_state=None, steps_taken=0, start_scores=start_scores)
 
     # Round-scoped cache for legal_actions. Within one parsed action we hit
     # legal_actions(state) at 2-4 sites (validation, sync_for, match_play);
@@ -277,15 +317,17 @@ class _CallPassthrough:
     kind: str
 
 
-def _build_initial_state(parsed: ParsedRound) -> GameState:
+def _build_initial_state(
+    parsed: ParsedRound, *, start_scores: tuple[int, int] = (0, 0),
+) -> GameState:
     """Build a GameState whose hands are the round's start hands and whose
     pending decision is SchupfenPending — seat 0 acts first. Tichu / Grand-
     Tichu calls are pre-populated from the parsed round so end-of-round scoring
-    can apply their effects."""
+    can apply their effects. `scores` starts at the game's running total."""
     public = PublicState(
         current_player=0,
         hand_sizes=tuple(len(h) for h in parsed.start_hands),  # type: ignore[arg-type]
-        scores=(0, 0),
+        scores=start_scores,
         trick=Trick.empty(),
         pending_decision=SchupfenPending(submitted=(None, None, None, None)),
         tichu_callers=parsed.tichu_callers,

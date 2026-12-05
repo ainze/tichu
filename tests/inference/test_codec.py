@@ -23,6 +23,7 @@ from tichu_engine.state import (
 
 from tichu_inference.codec import (
     action_to_json,
+    card_to_id,
     private_state_from_json,
     private_state_to_json,
     public_state_from_json,
@@ -233,3 +234,93 @@ def test_strict_mode_rejects_a_payload_without_the_v7_block():
 
     with pytest.raises(ValueError, match="rich_history"):
         public_state_from_json(blob, require_v7=True)
+
+
+def test_v8_schupfen_given_round_trips_next_to_schupfen_received():
+    """v8 (ADR-0046, #102): self-only schupfen_given [to_next, to_partner,
+    to_previous] survives the wire round-trip with the same card encoding as
+    schupfen_received, including a per-slot null."""
+    hand = frozenset({Card(Suit.SWORD, r) for r in range(2, 15)}) | {PHOENIX}
+    public = PublicState(
+        current_player=0, hand_sizes=(14, 14, 14, 14), scores=(0, 0),
+        trick=Trick.empty(),
+    )
+    ps = PrivateState(
+        player=0, hand=frozenset(hand), public=public,
+        schupfen_received=(Card(Suit.STAR, 3), MAHJONG, Card(Suit.STAR, 5)),
+        schupfen_given=(DRAGON, Card(Suit.JADE, 9), None),
+    )
+    blob = private_state_to_json(ps)
+    # Same card-id encoding as the hand / schupfen_received (DRAGON is in the
+    # received slot of no seat here, so compare against the hand encoder).
+    assert blob["schupfen_given"] == [card_to_id(DRAGON), card_to_id(Card(Suit.JADE, 9)), None]
+    restored = private_state_from_json(blob)
+    assert restored == ps
+    assert restored.schupfen_given == (DRAGON, Card(Suit.JADE, 9), None)
+
+
+def test_blob_without_schupfen_given_decodes_to_three_nones():
+    ps = deal_initial_state(seed=0).private_view(0)
+    blob = private_state_to_json(ps)
+    del blob["schupfen_given"]
+    restored = private_state_from_json(blob)
+    assert restored.schupfen_given == (None, None, None)
+    assert restored == ps
+
+
+def test_require_v8_rejects_a_partially_null_schupfen_given_after_the_exchange():
+    """After the exchange all three given cards are known; a half-filled field
+    is as degraded as a missing one."""
+    hand = frozenset({Card(Suit.SWORD, r) for r in range(2, 15)}) | {PHOENIX}
+    public = PublicState(current_player=0, hand_sizes=(14, 14, 14, 14),
+                         scores=(0, 0), trick=Trick.empty())
+    ps = PrivateState(
+        player=0, hand=frozenset(hand), public=public,
+        schupfen_received=(Card(Suit.STAR, 3), MAHJONG, Card(Suit.STAR, 5)),
+        schupfen_given=(DRAGON, Card(Suit.JADE, 9), None),
+    )
+    blob = private_state_to_json(ps)
+    assert private_state_from_json(blob) == ps  # lenient by default
+    with pytest.raises(ValueError, match="schupfen_given"):
+        private_state_from_json(blob, require_v8=True)
+
+
+# --- wire `scores` = round-start game total (#104) ---------------------------
+# The live client (August tape) sends `scores` constant for a whole round —
+# the game total BEFORE the round in progress — while `round_points_by_player`
+# grows. The engine instead credits banked tricks to `scores` mid-round. The
+# codec is the adapter between the two conventions.
+
+def _mid_round_public(scores, round_points):
+    return PublicState(
+        current_player=1, hand_sizes=(13, 14, 14, 14), scores=scores,
+        trick=Trick.empty(), round_points_by_player=round_points,
+    )
+
+
+def test_wire_scores_decode_to_the_engine_convention():
+    """Wire 940/460 at round start, this round banked (10, 20, 30, 40):
+    the engine holds 940+10+30 = 980 for team 0 and 460+20+40 = 520 for team 1."""
+    blob = public_state_to_json(_mid_round_public((0, 0), (10, 20, 30, 40)))
+    blob["scores"] = [940, 460]
+    pub = public_state_from_json(blob)
+    assert pub.scores == (980, 520)
+    assert pub.scores_at_round_start == (940, 460)
+
+
+def test_engine_scores_encode_to_the_round_start_total():
+    blob = public_state_to_json(_mid_round_public((980, 520), (10, 20, 30, 40)))
+    assert blob["scores"] == [940, 460]
+
+
+def test_v8_featurizer_sees_the_wire_game_score_untouched():
+    from tichu_training.featurizer import SECTION_OFFSETS, featurize
+    ps = PrivateState(
+        player=1, hand=frozenset({Card(Suit.SWORD, r) for r in range(2, 15)}) | {PHOENIX},
+        public=_mid_round_public((0, 0), (10, 20, 30, 40)),
+    )
+    blob = private_state_to_json(ps)
+    blob["public"]["scores"] = [940, 460]
+    vec = featurize(private_state_from_json(blob))
+    off = SECTION_OFFSETS["team_scores"]
+    assert vec[off:off + 2].tolist() == pytest.approx([0.460, 0.940])  # (mine, theirs)

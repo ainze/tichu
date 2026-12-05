@@ -112,3 +112,42 @@ def test_require_v7_can_be_set_in_the_config_file(tmp_path):
     client = TestClient(build_app_for_config(
         yaml.safe_load(cfg_path.read_text(encoding="utf-8"))))
     assert client.get("/health").json()["requires_v7"] is True
+
+
+# --- v8 strict mode (ADR-0046 point 4, #102) -----------------------------------
+
+def _health_after_main(monkeypatch, argv):
+    """Run `main(argv)` and return /health of the app it actually built."""
+    import tichu_inference.cli.serve as serve
+
+    built = {}
+    real = serve.build_app_for_config
+
+    def capture(config):
+        built["app"] = real(config)
+        return built["app"]
+
+    monkeypatch.setattr(serve, "build_app_for_config", capture)
+    assert serve.main(argv) == 0
+    return TestClient(built["app"]).get("/health").json()
+
+
+def test_require_v8_defaults_off(tmp_path, monkeypatch):
+    health = _health_after_main(
+        monkeypatch, ["--config", str(_write_config(tmp_path)), "--no-serve"])
+    assert health["requires_v8"] is False
+
+
+def test_require_v8_flag_turns_strict_mode_on(tmp_path, monkeypatch):
+    health = _health_after_main(monkeypatch, [
+        "--config", str(_write_config(tmp_path)), "--require-v8", "--no-serve"])
+    assert health["requires_v8"] is True
+
+
+def test_require_v8_can_be_set_in_the_config_file(tmp_path, monkeypatch):
+    cfg_path = _write_config(tmp_path)
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["require_v8"] = True
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    health = _health_after_main(monkeypatch, ["--config", str(cfg_path), "--no-serve"])
+    assert health["requires_v8"] is True

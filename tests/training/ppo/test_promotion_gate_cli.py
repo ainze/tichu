@@ -225,16 +225,60 @@ def test_greedy_gate_fills_both_opponents_in_a_single_eval(tmp_path):
 
 # --- extra_opponents: FIXED external models the candidate must ALSO beat -------------
 
-def _write_rollout_opponent(path):
+def _write_rollout_opponent(path, *, stamp=True, feature_dim=_D):
     """A fixed external opponent in rollout-weights format ({"models": {net: sd}}),
-    test arch — what `extra_opponents[*].path` points at (e.g. a shipped champion)."""
+    test arch — what `extra_opponents[*].path` points at (e.g. a shipped champion).
+    Stamped with this run's featurizer version unless `stamp=False` (a legacy,
+    pre-v8 file)."""
+    from tichu_training.featurizer import FEATURIZER_VERSION
+
+    d = feature_dim
     models = {
-        "play": BCModel(_D, skill_buckets=10, **_MODEL),
-        "schupfen": SchupfenNetwork(_D, skill_dim=8, hidden=16),
-        "tichu": TichuCallNetwork(_D, skill_dim=8, hidden=16),
-        "grand": GrandTichuCallNetwork(_D, skill_dim=8, hidden=16),
+        "play": BCModel(d, skill_buckets=10, **_MODEL),
+        "schupfen": SchupfenNetwork(d, skill_dim=8, hidden=16),
+        "tichu": TichuCallNetwork(d, skill_dim=8, hidden=16),
+        "grand": GrandTichuCallNetwork(d, skill_dim=8, hidden=16),
     }
-    torch.save({"models": {k: m.state_dict() for k, m in models.items()}}, str(path))
+    state = {"models": {k: m.state_dict() for k, m in models.items()}}
+    if stamp:
+        state["featurizer_version"] = FEATURIZER_VERSION
+    torch.save(state, str(path))
+
+
+def test_an_unstamped_extra_opponent_fails_at_setup(tmp_path):
+    # ADR-0046 point 9: an unstamped file is pre-v8 and is never loaded as current;
+    # the check runs at setup, before any training, and names both versions.
+    import pytest
+    from tichu_training.featurizer import FEATURIZER_VERSION
+    from tichu_training.ppo.opponent_files import OpponentVersionError
+
+    config = _greedy_config(tmp_path, threshold=-1e9)
+    opp_path = tmp_path / "legacy_opponent.pt"
+    _write_rollout_opponent(opp_path, stamp=False)
+    config["promotion_gate"]["extra_opponents"] = [{"name": "legacy", "path": str(opp_path)}]
+
+    with pytest.raises(OpponentVersionError, match=FEATURIZER_VERSION):
+        run_cotrain_training(config, progress=False)
+    assert not (Path(config["run_dir"]) / "ppo_log.csv").exists()
+
+
+def test_a_declared_v7_extra_opponent_is_scored_by_the_greedy_gate(tmp_path):
+    # The same legacy file, declared `featurizer: v7` and kept out of the rollout,
+    # is a gate-only opponent: rebuilt at the v7 width and scored every window.
+    from tichu_training import featurizer_v7_frozen
+
+    torch.manual_seed(0)
+    config = _greedy_config(tmp_path, threshold=-1e9)
+    opp_path = tmp_path / "served_v7.pt"
+    _write_rollout_opponent(opp_path, stamp=False,
+                            feature_dim=featurizer_v7_frozen.FEATURIZER_OUTPUT_DIM)
+    config["promotion_gate"]["extra_opponents"] = [
+        {"name": "served", "path": str(opp_path), "featurizer": "v7", "rollout": False}]
+
+    run_cotrain_training(config, progress=False)
+
+    rows = _gate_rows(Path(config["run_dir"]))
+    assert rows and {r["opponent"] for r in rows} == {"champion", "served"}
 
 
 def test_extra_opponents_adds_a_third_fixed_opponent_to_the_beat_all_gate(tmp_path):
@@ -395,4 +439,58 @@ def test_vine_reference_requires_the_promotion_gate(tmp_path):
     config["vine"] = {"enabled": True, "reference": "champion"}
 
     with pytest.raises(ValueError, match="vine.reference"):
+        run_cotrain_training(config, progress=False)
+
+
+def _warm_state(config, net, cls, **kw):
+    m = cls(_D, **kw)
+    load_checkpoint(config["warm_start"][net], m)
+    return {k: v.detach().clone() for k, v in m.state_dict().items()}
+
+
+def test_reanchor_nets_moves_and_persists_the_listed_small_net_anchors(tmp_path):
+    # `reanchor_nets` names every net whose KL anchor follows a promotion. The
+    # small nets' moved anchors ride the bundle, or a resume would snap them back
+    # to the warm start.
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)  # force a promotion
+    config["promotion_gate"]["reanchor_on_promote"] = True
+    config["promotion_gate"]["reanchor_nets"] = ["play", "schupfen", "tichu", "grand"]
+    orig = _warm_state(config, "schupfen", SchupfenNetwork, skill_dim=8, hidden=16)
+
+    result = run_cotrain_training(config, progress=False)
+
+    bundle = torch.load(result["bundle_path"], map_location="cpu", weights_only=False)
+    assert bundle["play_anchor"] is not None
+    assert set(bundle["anchors"]) == {"schupfen", "tichu", "grand"}
+    moved = bundle["anchors"]["schupfen"]
+    assert any(not torch.equal(orig[k], moved[k]) for k in orig), \
+        "schupfen anchor should have moved off the original BC after a promotion"
+
+
+def test_reanchor_on_promote_alone_still_moves_only_the_play_anchor(tmp_path):
+    # Default: every existing config keeps its behaviour (play anchor only).
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)
+    config["promotion_gate"]["reanchor_on_promote"] = True
+
+    result = run_cotrain_training(config, progress=False)
+
+    bundle = torch.load(result["bundle_path"], map_location="cpu", weights_only=False)
+    assert bundle["play_anchor"] is not None
+    assert not bundle.get("anchors")
+
+
+def test_reanchor_nets_rejects_an_unknown_net_and_a_missing_switch(tmp_path):
+    import pytest
+
+    config = _config(tmp_path, threshold=-1e9)
+    config["promotion_gate"]["reanchor_on_promote"] = True
+    config["promotion_gate"]["reanchor_nets"] = ["play", "wish"]  # wish is a play-net head
+    with pytest.raises(ValueError, match="reanchor_nets"):
+        run_cotrain_training(config, progress=False)
+
+    config = _config(tmp_path, threshold=-1e9)
+    config["promotion_gate"]["reanchor_nets"] = ["play", "schupfen"]  # switch is off
+    with pytest.raises(ValueError, match="reanchor_on_promote"):
         run_cotrain_training(config, progress=False)

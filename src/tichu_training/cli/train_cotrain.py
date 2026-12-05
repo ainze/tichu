@@ -31,7 +31,8 @@ from tichu_training.bc.call_model import GrandTichuCallNetwork, TichuCallNetwork
 from tichu_training.bc.heads import BCModel
 from tichu_training.bc.schupfen_model import SchupfenNetwork
 from tichu_training.bc.training import load_checkpoint, save_checkpoint
-from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM
+from tichu_training import featurizer_versions
+from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM, FEATURIZER_VERSION
 from tichu_training.perfect_info import PERFECT_INFO_DIM
 from tichu_training.ppo.cotrain import (
     BatchedCoTrainPolicy,
@@ -67,7 +68,10 @@ def _arch_cfg(config) -> dict:
     return {k: config.get(k, {}) for k in _ARCH_CFG_KEYS}
 
 
-def _build_models(config) -> dict:
+def _build_models(config, *, featurizer_version: str = FEATURIZER_VERSION) -> dict:
+    # Built for this run's featurizer by default; an older gate opponent
+    # (ADR-0046 point 9) is rebuilt at its own generation's input width.
+    feature_dim = featurizer_versions.output_dim(featurizer_version)
     m = config.get("model", {})
     sm = config.get("schupfen_model", {})
     cm = config.get("call_model", {})
@@ -82,7 +86,7 @@ def _build_models(config) -> dict:
     gm = config.get("grand_model") or cm
     return {
         "play": BCModel(
-            feature_dim=FEATURIZER_OUTPUT_DIM, skill_buckets=10,
+            feature_dim=feature_dim, skill_buckets=10,
             skill_dim=int(m.get("skill_dim", 64)),
             trunk_hidden=int(m.get("trunk_hidden", 1024)),
             trunk_depth=int(m.get("trunk_depth", 4)),
@@ -91,19 +95,19 @@ def _build_models(config) -> dict:
             use_legal_mask=bool(m.get("use_legal_mask", False)),
         ),
         "schupfen": SchupfenNetwork(
-            FEATURIZER_OUTPUT_DIM, skill_dim=int(sm.get("skill_dim", 64)),
+            feature_dim, skill_dim=int(sm.get("skill_dim", 64)),
             hidden=int(sm.get("hidden", 256)),
             depth=int(sm.get("depth", 4)),
             residual=bool(sm.get("residual", False)),
         ),
         "tichu": TichuCallNetwork(
-            FEATURIZER_OUTPUT_DIM, skill_dim=int(cm.get("skill_dim", 64)),
+            feature_dim, skill_dim=int(cm.get("skill_dim", 64)),
             hidden=int(cm.get("hidden", 256)),
             depth=int(cm.get("depth", 4)),
             residual=bool(cm.get("residual", False)),
         ),
         "grand": GrandTichuCallNetwork(
-            FEATURIZER_OUTPUT_DIM, skill_dim=int(gm.get("skill_dim", 64)),
+            feature_dim, skill_dim=int(gm.get("skill_dim", 64)),
             hidden=int(gm.get("hidden", 256)),
             depth=int(gm.get("depth", 4)),
             residual=bool(gm.get("residual", False)),
@@ -153,6 +157,7 @@ class GateOpponents(NamedTuple):
     opp_cycle: list[tuple[str, str]]        # what the ROLLOUT alternates over
     eval_cycle: list[tuple[str, str]]       # what the greedy eval SCORES
     observe_only: tuple[str, ...]           # scored, but never gates a promotion
+    featurizer_versions: dict[str, str]     # name -> featurizer version it plays through
 
 
 def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
@@ -181,9 +186,18 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
     Any stream outside the rollout cycle needs the greedy gate: the sampled gate
     reads margins off the rollout, so such a stream would never fill its window —
     silently forever under observe-only, and as a hard deadlock under require.
+
+    `featurizer` (default: this run's version) declares a PRE-v8 gate opponent
+    (`featurizer: v7`, ADR-0046 point 9). It plays through its frozen featurizer
+    in the greedy gate only; the batched rollout policies call the live
+    featurizer, so such an entry must say `rollout: false`.
     """
+    from tichu_training.featurizer_versions import is_live
+    from tichu_training.ppo.opponent_files import declared_featurizer
+
     opp_cycle = list(base_cycle)
     opponents = [name for name, _ in opp_cycle]
+    versions = {name: FEATURIZER_VERSION for name in opponents}
     eval_extras: list[tuple[str, str]] = []
     observe_only: list[str] = []
     off_cycle: list[str] = []
@@ -192,11 +206,19 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
         if name in opponents:
             raise ValueError(f"duplicate gate opponent name {name!r}")
         require = bool(spec.get("require", True))
+        version = declared_featurizer(spec)
+        rollout = bool(spec.get("rollout", require))
+        if rollout and not is_live(version):
+            raise ValueError(
+                f"extra_opponent {name!r} is a {version} net and cannot "
+                f"enter the rollout league (the rollout featurizes with "
+                f"{FEATURIZER_VERSION}); set `rollout: false` to keep it gate-only")
         opponents.append(name)
+        versions[name] = version
         eval_extras.append((name, path))
         if not require:
             observe_only.append(name)
-        if bool(spec.get("rollout", require)):
+        if rollout:
             opp_cycle.append((name, path))
         else:
             off_cycle.append(name)
@@ -212,6 +234,7 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
         opp_cycle=opp_cycle,
         eval_cycle=opp_cycle + [e for e in eval_extras if e[0] in off],
         observe_only=tuple(observe_only),
+        featurizer_versions=versions,
     )
 
 
@@ -456,9 +479,11 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     champion_path = None
     gate_opp_cycle = None   # [(opponent_name, weights_path)] the rollout alternates over
     gate_eval_cycle = None  # gate_opp_cycle + observe-only extras — what the greedy eval scores
+    gate_featurizer_versions: dict = {}  # opponent name -> featurizer version (ADR-0046 point 9)
     gate_log_path = run_dir / "promotion_gate.csv"
     _save_champion = None
     reanchor_on_promote = False
+    reanchor_nets: tuple = ()  # nets whose KL anchor follows a promotion
     gate_cfg = config.get("promotion_gate", {})
     if bool(gate_cfg.get("enabled", False)):
         if rollout_workers <= 1:
@@ -473,6 +498,20 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             # the anchor advances only on a CI-confirmed win (vs the ungated
             # reanchor_play_every trail, which moved blindly and regressed).
             reanchor_on_promote = bool(gate_cfg.get("reanchor_on_promote", False))
+            # reanchor_nets: WHICH anchors follow a promotion. Default ("play",) is
+            # the historical behaviour: schupfen / tichu / grand stay anchored to
+            # their BC for the whole run. Listing them lets each one travel by
+            # gate-proven steps too. The wish head sits on the play net, so its
+            # anchor already moves with "play" and it is not a name here.
+            if "reanchor_nets" in gate_cfg and not reanchor_on_promote:
+                raise ValueError("promotion_gate.reanchor_nets needs reanchor_on_promote: true")
+            if reanchor_on_promote:
+                reanchor_nets = tuple(gate_cfg.get("reanchor_nets", ("play",)))
+                unknown = [n for n in reanchor_nets if n not in _NET_TYPES]
+                if unknown or not reanchor_nets:
+                    raise ValueError(
+                        f"promotion_gate.reanchor_nets must be a non-empty subset of "
+                        f"{list(_NET_TYPES)}, got {list(reanchor_nets)}")
             # also_beat_bc: add the FROZEN BC as a second opponent the candidate must
             # also beat to promote (anti-cycling). The rollout alternates champion/BC
             # per iter; a promotion needs a CI-validated win over BOTH over their
@@ -514,18 +553,25 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             # rollout semantics. Filesystem validation stays HERE (at setup, before
             # the worker pool spins up) so a typo'd path fails immediately rather
             # than mid-run; the resolver itself is pure policy over names and flags.
+            # The featurizer-version stamp is checked here too (ADR-0046 point 9).
+            from tichu_training.ppo.opponent_files import (
+                declared_featurizer, load_opponent_weights,
+            )
             gate_extras = gate_cfg.get("extra_opponents", []) or []
+            resolved = resolve_gate_opponents(
+                gate_extras, base_cycle=gate_opp_cycle, greedy=gate_greedy)
             for spec in gate_extras:
                 if not Path(str(spec["path"])).exists():
                     raise FileNotFoundError(
                         f"extra_opponent {str(spec['name'])!r} weights not found: "
                         f"{spec['path']}")
-            resolved = resolve_gate_opponents(
-                gate_extras, base_cycle=gate_opp_cycle, greedy=gate_greedy)
+                load_opponent_weights(str(spec["path"]), declared=declared_featurizer(spec),
+                                      name=str(spec["name"]))
             opponents = list(resolved.opponents)
             gate_opp_cycle = resolved.opp_cycle
             gate_eval_cycle = resolved.eval_cycle
             gate_observe_only = list(resolved.observe_only)
+            gate_featurizer_versions = dict(resolved.featurizer_versions)
             # A greedy window is ONE mini-tournament => 2*n_deals seat-swapped obs per
             # opponent, filled in a single eval (so gate.ready() trips immediately after
             # it); the sampled window instead accumulates positions_per_iter per iter.
@@ -568,7 +614,8 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                 if held_out:
                     src += f", REQUIRED but held out of the rollout: {held_out}"
                 print(f"  promotion_gate ON: opponents={opponents}, window {gate.window_games} games/opp, "
-                      f"threshold {gate.threshold:+g}, reanchor_on_promote={reanchor_on_promote}, "
+                      f"threshold {gate.threshold:+g}, reanchor_on_promote={reanchor_on_promote}"
+                      f"{' ' + str(list(reanchor_nets)) if reanchor_nets else ''}, "
                       f"margin source = {src}"
                       + (" (league opponent ignored)" if league is not None else ""), flush=True)
 
@@ -627,6 +674,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             gate, models, gate_eval_cycle, arch_cfg=gate_arch_cfg,
             positions=eval_positions, skill_decile=skill_decile,
             workers=greedy_workers, export_root=run_dir / "_gate_export",
+            featurizer_versions=gate_featurizer_versions,
             lockstep=greedy_lockstep,
         )
         if progress:
@@ -661,10 +709,10 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             for dt in _NET_TYPES:
                 save_checkpoint(models[dt], optimizer, step=boundary,
                                 path=str(snapshots_dir / f"iter_{boundary:05d}_{dt}.bin"))
-            if reanchor_on_promote:
-                # Validated escape: the KL anchor follows the new champion, so the
-                # learner can move further from the original BC next window.
-                bc_models["play"].load_state_dict(models["play"].state_dict())
+            # Validated escape: each listed KL anchor follows the new champion, so
+            # that net can move further from the original BC next window.
+            for dt in reanchor_nets:
+                bc_models[dt].load_state_dict(models[dt].state_dict())
         if progress:
             # n= is the games the CI was actually drawn on. Under `pooled` that grows
             # across held windows, so it is the number that explains a shrinking CI.
@@ -732,6 +780,8 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             league=(league.state() if league is not None else None),
             play_anchor=(bc_models["play"].state_dict()
                          if (reanchor_play_every or reanchor_on_promote) else None),
+            anchors=({dt: bc_models[dt].state_dict() for dt in reanchor_nets if dt != "play"}
+                     or None),
             # The accumulated gate pool, so a pooled ratchet survives a restart.
             # NB this bundle is deliberately written BEFORE this iteration's gate
             # window runs (see the resume catch-up above), so the persisted pool is

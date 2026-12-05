@@ -15,9 +15,9 @@ Two dataset sources:
   seat — featurised at a synthetic pre-schupfen `GameState` built from
   `parsed_round.start_hands`. `grand_tichu_callers` is populated from
   the parsed round (the calls are public by the time schupfen happens);
-  `tichu_callers` is left empty (Tichu featurises at first-non-pass-play
-  per ADR-0018, so at schupfen time no Tichu calls have been recorded
-  in the pipeline's timeline). Targets are the seat's three schupfen
+  `tichu_callers` holds only non-starter header (pre-schupfen) calls,
+  see `pre_schupfen_tichu_callers` (#105); all other Tichu calls featurise
+  at first-non-pass-play per ADR-0018. Targets are the seat's three schupfen
   cards mapped through `card_slots.card_slot`.
 """
 
@@ -235,7 +235,8 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                 continue
             sw = _sample_weight_for(stem, self.recency_cutoff_game_id, self.recency_weight)
             valid_rounds = self._manifest[stem]
-            for parsed_round in game.rounds:
+            from tichu_training.bsw.records import rounds_with_start_scores
+            for parsed_round, start in rounds_with_start_scores(game):
                 if parsed_round.round_index not in valid_rounds:
                     continue
                 yield from _schupfen_examples_for_round(
@@ -243,6 +244,7 @@ class ParquetSchupfenDataset(Iterable[SchupfenExample]):
                     skill_lookup=self._skill_lookup,
                     neutral_decile=self._neutral_decile,
                     sample_weight=sw,
+                    start_scores=start,
                 )
 
 
@@ -252,38 +254,44 @@ def _schupfen_examples_for_round(
     skill_lookup: dict[str, int],
     neutral_decile: int,
     sample_weight: float,
+    start_scores: tuple[int, int] = (0, 0),
 ) -> list[SchupfenExample]:
     """Build one SchupfenExample per seat for a single validated round.
+
+    `start_scores` is the game score at the start of the round (#104).
 
     Featurise moment: synthetic pre-schupfen `GameState` from
     `parsed_round.start_hands`. `grand_tichu_callers` is populated
     (calls are public by schupfen time — round order is Grand-Tichu →
-    Schupfen → Tichu → Tricks). `tichu_callers` is left empty (the
-    pipeline times Tichu calls at first-non-pass-play per ADR-0018,
-    so no Tichu calls are recorded in this featurise moment).
+    Schupfen → Tichu → Tricks). `tichu_callers` holds only the
+    `pre_schupfen_tichu_callers` (#105): non-starter header calls. Every
+    other Tichu call is post-schupfen (the pipeline times those at
+    first-non-pass-play per ADR-0018).
     """
     import dataclasses
 
     from tichu_engine.state import schupfen_start_state
+    from tichu_training.bsw.records import pre_schupfen_tichu_callers
     from tichu_training.card_slots import card_slot
     from tichu_training.featurizer import featurize
 
     out: list[SchupfenExample] = []
+    early_callers = pre_schupfen_tichu_callers(parsed_round)
     schupfen_by_seat = {a.player: a for a in parsed_round.schupfen}
     for seat in range(4):
         action = schupfen_by_seat.get(seat)
         if action is None:
             continue   # malformed round; skip
-        # current_player MUST equal the acting seat to match inference. The
-        # featurizer one-hots current_player AND grand_tichu_callers at ABSOLUTE
-        # slots, so the head can only localise the caller relative to itself via
-        # (grand_caller - current_player) % 4 — e.g. to learn "the caller is my
-        # partner". The engine advances current_player through the seats during
-        # schupfen (engine._apply_schupfen), so the served state at seat S's turn
-        # has current_player == S. Pinning it to 0 here made that relationship
-        # unlearnable for seats 1..3 (3/4 of examples): the head could not tell
-        # "partner called" from "opponent called" and collapsed to "any grand
-        # call -> give Dog to partner". See tests/.../test_schupfen_training.py.
+        # current_player MUST equal the acting seat to match inference: the
+        # engine advances current_player through the seats during schupfen
+        # (engine._apply_schupfen), so the served state at seat S's turn has
+        # current_player == S. At v8 the featurizer encodes it, and the Grand
+        # Tichu callers, relative to the acting seat (ADR-0046), so any other
+        # value would read "someone else to act". History: when these slots
+        # were absolute (pre-v8), pinning it to 0 made "partner called" vs
+        # "opponent called" unlearnable for seats 1..3 and the head collapsed to
+        # "any grand call -> give Dog to partner" (a3438f9). See
+        # tests/.../test_schupfen_training.py.
         # v7 (ADR-0044): built by the ENGINE's own round-start constructor, not
         # a hand-maintained literal, so a new PublicState field cannot silently
         # default differently here than at inference.
@@ -291,7 +299,15 @@ def _schupfen_examples_for_round(
             parsed_round.start_hands,
             grand_tichu_callers=parsed_round.grand_tichu_callers,
             acting_seat=seat,
+            start_scores=start_scores,
         )
+        if early_callers:
+            seat_state = dataclasses.replace(
+                seat_state,
+                public=dataclasses.replace(
+                    seat_state.public, tichu_callers=early_callers,
+                ),
+            )
         private = seat_state.private_view(seat)
         features = featurize(private)
         hand_mask = np.zeros(CARD_SLOTS, dtype=np.float32)

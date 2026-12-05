@@ -127,7 +127,11 @@ def test_decision_targets_score_the_chosen_move_with_the_round_it_led_to():
     from tichu_training.ppo.pmcpa import build_export_agent
     from tichu_training.search.search_distill import emit_decision_targets
 
-    agent = build_export_agent(export_dir=export)
+    # The champion is a v7 export: it plays in the v8 process through the frozen
+    # v7 featurizer (ADR-0046 point 9).
+    from tichu_training import featurizer_v7_frozen
+
+    agent = build_export_agent(export_dir=export, featurizer=featurizer_v7_frozen)
     position = generate_full_position_pool(seed=4, n=1)[0]
     result, _seen = _record([agent] * 4, position)
     items = emit_decision_targets(agent, position, random.Random(0), decisions=3, top_k=3)

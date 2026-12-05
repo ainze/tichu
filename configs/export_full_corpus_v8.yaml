@@ -1,0 +1,34 @@
+# Export arch config for `export_model` — FULL corpus, featurizer v8 (965 dims).
+#
+# Architecture only. Must match the `model:` block each network was trained with:
+#   policy           -> configs/bc_full_corpus_v8_memmap.yaml
+#   tichu_call       -> configs/calls_full_corpus_v8_tichu_resid.yaml
+#   grand_tichu_call -> configs/calls_full_corpus_v8.yaml
+#   schupfen         -> configs/schupfen_full_corpus_v8_resid.yaml
+policy:
+  feature_dim: 965
+  trunk_hidden: 1024
+  trunk_depth: 4
+  trunk_out_dim: 512
+  skill_dim: 64
+  head_hidden: 256
+  use_legal_mask: true
+
+tichu_call:
+  feature_dim: 965
+  skill_dim: 64
+  hidden: 512
+  depth: 4
+  residual: true
+
+grand_tichu_call:
+  feature_dim: 965
+  skill_dim: 64
+  hidden: 256
+
+schupfen:
+  feature_dim: 965
+  skill_dim: 64
+  hidden: 512
+  depth: 4
+  residual: true

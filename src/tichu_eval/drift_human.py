@@ -29,27 +29,33 @@ from collections import Counter
 import pandas as pd
 
 from tichu_engine.legality import BombInterrupt, Pass
-from tichu_engine.state import GameState, PublicState, Trick
+from tichu_engine.state import GameState, grand_tichu_decision_state
 from tichu_eval.drift_arms import DriftLog
 from tichu_eval.drift_recorder import RoundLog, RoundTracker, decision_row, round_row
 from tichu_eval.play_full import _call_bonus, _decision_kind
+from tichu_training.bsw.records import rounds_with_start_scores
 from tichu_training.bsw.replay import replay_round
 
 _TARGET = 1000
 
 
-def record_human_round(parsed, *, deal: int, game, subject_teams) -> list[RoundLog] | None:
+def record_human_round(parsed, *, deal: int, game, subject_teams,
+                       start_scores: tuple[int, int] = (0, 0)) -> list[RoundLog] | None:
     """Replay one parsed human Round and log it once per team in `subject_teams`
-    (half = team). None when the Round does not replay cleanly."""
-    result = replay_round(parsed)
+    (half = team). None when the Round does not replay cleanly. `start_scores` is
+    the game score at the start of the Round (#104): the Round replays from it,
+    as the BC rows do."""
+    result = replay_round(parsed, start_scores=start_scores)
     if result.illegal_action is not None:
         return None
     grand = frozenset(parsed.grand_tichu_callers)
     tracker = RoundTracker()
     rows: list[tuple] = []   # (seat, kind, state, action)
 
-    grand_state = _grand_state(parsed.pre_deal_hands)
     for seat in range(4):
+        # The same state shape `play_full_round` asks the agents on.
+        grand_state = grand_tichu_decision_state(
+            parsed.pre_deal_hands, seat, start_scores=start_scores)
         rows.append((seat, "grand", grand_state, seat in grand))
 
     called: set[int] = set()
@@ -109,11 +115,12 @@ def human_log(games, *, name: str, n_rounds: int, decile_of: dict | None = None,
     deal = 0
     for game in games:
         length = _game_length(game)
-        for parsed in game.rounds:
+        for parsed, start in rounds_with_start_scores(game):
             teams = _teams(parsed, decile_of, min_decile)
             if not teams:
                 continue
-            logs = record_human_round(parsed, deal=deal, game=game.game_id, subject_teams=teams)
+            logs = record_human_round(parsed, deal=deal, game=game.game_id,
+                                      subject_teams=teams, start_scores=start)
             if logs is None:
                 continue
             extra = {"arm": name, "game": game.game_id, "round_index": parsed.round_index}
@@ -137,15 +144,6 @@ def _teams(parsed, decile_of, min_decile) -> tuple[int, ...]:
         handle = parsed.handles[seat]
         return bool(handle) and (decile_of or {}).get(handle, -1) >= min_decile
     return tuple(t for t in (0, 1) if strong(t) and strong(t + 2))
-
-
-def _grand_state(pre_deal_hands) -> GameState:
-    """The `(8,8,8,8)` state the Grand-Tichu Call is decided on — the same shape
-    `play_full_round` asks the agents on."""
-    hands = tuple(frozenset(h) for h in pre_deal_hands)
-    public = PublicState(current_player=0, hand_sizes=tuple(len(h) for h in hands),
-                         scores=(0, 0), trick=Trick.empty())
-    return GameState(hands=hands, public=public)
 
 
 def _with_callers(state: GameState, *, grand, tichu) -> GameState:

@@ -34,7 +34,8 @@ log = logging.getLogger("export_model")
 
 
 
-def export_policy_module(model, output_path) -> None:
+def export_policy_module(model, output_path, *,
+                         featurizer_version: str = FEATURIZER_VERSION) -> None:
     """Trace + save a BCModel policy, with the right arity for its mask flag.
 
     v7 (ADR-0044): a mask-consuming policy has a THREE-argument forward that
@@ -51,7 +52,7 @@ def export_policy_module(model, output_path) -> None:
         inputs.append(torch.zeros(1, HEAD_LOGIT_DIMS["play"]))
     export_torchscript(
         model, example_inputs=tuple(inputs),
-        featurizer_version=FEATURIZER_VERSION,
+        featurizer_version=featurizer_version,
         action_space_version=ACTION_SPACE_VERSION,
         output_path=output_path,
         use_legal_mask=use_mask,

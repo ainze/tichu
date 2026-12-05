@@ -69,22 +69,18 @@ def test_emitted_belief_features_have_the_pinned_width():
     assert seen > 0, "no belief examples produced from sample data — fixture broken"
 
 
-def test_bcore_history_channels_come_from_the_featurizer_not_a_suffix():
-    """The ADR-0028 B-core channels live INSIDE the emitted vector, as featurizer
-    sections, not appended after it. Guards against the duplication the
-    History-block emit reintroduced at v6.
+def test_history_channels_come_from_the_featurizer_not_a_suffix():
+    """The cross-Trick history channels live INSIDE the emitted vector, as
+    featurizer sections, not appended after it. Guards against the duplication
+    the History-block emit reintroduced at v6.
 
-    Containment is the invariant, not position. Through v6 B-core happened to
-    close the vector, and this test asserted that — an incidental layout fact. v7
-    (ADR-0044) appends the Rich History Block after it, so the positional form
-    would fail while the behaviour it guards is untouched.
+    Containment is the invariant, not position. At v8 (ADR-0046) the ADR-0028
+    B-core sections are gone; their information is carried exactly by
+    `declined_ctx`, `lead_profile` and `pressure_profile`.
     """
-    bcore_start = SECTION_OFFSETS["declined_top"]
-    bcore_end = (
-        SECTION_OFFSETS["pass_pressure"] + SECTION_DIMS["pass_pressure"]
-    )
-    assert bcore_end - bcore_start == 18 + 6 + 3   # H1 + H2 + H3, contiguous
-    assert bcore_end <= FEATURIZER_OUTPUT_DIM      # inside the vector, not a suffix
+    for name in ("declined_ctx", "lead_profile", "pressure_profile"):
+        end = SECTION_OFFSETS[name] + SECTION_DIMS[name]
+        assert end <= FEATURIZER_OUTPUT_DIM, name   # inside the vector
 
 
 def test_bundle_manifest_records_the_pinned_dim(tmp_path):

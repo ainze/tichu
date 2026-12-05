@@ -95,6 +95,12 @@ class SchupfenPending:
 PendingDecision = Union[DragonGivePending, MahjongWishPending, SchupfenPending]
 
 
+def _team_round_points(round_points_by_player: tuple[int, ...]) -> tuple[int, int]:
+    """Sum per-seat round points into `(team0, team1)`. Team = seat % 2."""
+    rp = round_points_by_player
+    return (rp[0] + rp[2], rp[1] + rp[3])
+
+
 @dataclass(frozen=True)
 class PublicState:
     current_player: int
@@ -136,6 +142,36 @@ class PublicState:
     # accumulators.
     rich_history: RichHistory = RichHistory()
 
+    @property
+    def round_points_by_team(self) -> tuple[int, int]:
+        """This round's banked points per team `(team0, team1)`. Team = seat % 2.
+
+        Every round starts at zero round points, so this is also the round-local
+        team score the pre-v8 nets were trained on."""
+        return _team_round_points(self.round_points_by_player)
+
+    @property
+    def scores_at_round_start(self) -> tuple[int, int]:
+        """The game score `(team0, team1)` before this round's tricks.
+
+        The engine credits every banked trick (and Dragon gift) to BOTH
+        `scores` and `round_points_by_player`, so `scores` drifts upward
+        during a round; subtracting each team's banked round points recovers
+        the round-start total. After `_finalise_round` the round points are
+        reset, so this is then the new game total. Inverse of
+        `scores_from_round_start`."""
+        team = self.round_points_by_team
+        return (self.scores[0] - team[0], self.scores[1] - team[1])
+
+    @staticmethod
+    def scores_from_round_start(
+        round_start: tuple[int, int], round_points_by_player: tuple[int, ...],
+    ) -> tuple[int, int]:
+        """The engine's `scores` from a round-start game total: this round's
+        banked points are already credited. Inverse of `scores_at_round_start`."""
+        team = _team_round_points(round_points_by_player)
+        return (round_start[0] + team[0], round_start[1] + team[1])
+
     def __post_init__(self) -> None:
         if not 0 <= self.current_player < NUM_PLAYERS:
             raise ValueError(f"current_player must be in [0, {NUM_PLAYERS}), got {self.current_player}")
@@ -157,6 +193,12 @@ class PrivateState:
     # from_previous). Private to the player (never opponents' exchanges). None
     # before the exchange resolves.
     schupfen_received: tuple[
+        CardOrSpecial | None, CardOrSpecial | None, CardOrSpecial | None,
+    ] = (None, None, None)
+    # v8 (ADR-0046, #102): self-only — the three cards this player passed, by
+    # relative give-direction (to_next, to_partner, to_previous). None before
+    # the exchange resolves. Featurized as the v8 `schupfen_given` section.
+    schupfen_given: tuple[
         CardOrSpecial | None, CardOrSpecial | None, CardOrSpecial | None,
     ] = (None, None, None)
 
@@ -194,7 +236,19 @@ class GameState:
         return PrivateState(
             player=player, hand=self.hands[player], public=self.public,
             schupfen_received=received if received is not None else (None, None, None),
+            schupfen_given=self._schupfen_given(player),
         )
+
+    def _schupfen_given(self, player: int) -> tuple:
+        """v8 (#102): a seat's given cards are the other seats' received entries.
+        to_next lands as the next seat's from_previous (index 2), to_partner as
+        the partner's from_partner (1), to_previous as the previous seat's
+        from_next (0)."""
+        given = []
+        for offset, slot in ((1, 2), (2, 1), (3, 0)):
+            other = self.schupfen_received[(player + offset) % NUM_PLAYERS]
+            given.append(None if other is None else other[slot])
+        return tuple(given)
 
 
 def deal_initial_state(seed: int) -> GameState:
@@ -242,6 +296,7 @@ def schupfen_start_state(
     *,
     grand_tichu_callers: frozenset[int] = frozenset(),
     acting_seat: int = 0,
+    start_scores: tuple[int, int] = (0, 0),
 ) -> GameState:
     """The canonical round-start state at the Schupfen Decision.
 
@@ -255,15 +310,46 @@ def schupfen_start_state(
     Block) take their defaults, which is correct: nothing has been played.
 
     `acting_seat` sets `current_player`, which the engine advances through the
-    seats during Schupfen — the featurizer one-hots it at an ABSOLUTE slot, so a
-    training emitter MUST pin it to the seat it is featurising.
+    seats during Schupfen. At v8 the featurizer encodes it as the Seat To Act
+    relative to the acting seat (ADR-0046), so a training emitter MUST set it to
+    the seat it is featurising, or every row would read "someone else to act".
+
+    `start_scores` is the game score at the start of this round (#104); default 0-0.
     """
     public = PublicState(
         current_player=acting_seat,
         hand_sizes=tuple(len(h) for h in hands),  # type: ignore[arg-type]
-        scores=(0, 0),
+        scores=start_scores,
         trick=Trick.empty(),
         pending_decision=SchupfenPending(submitted=(None, None, None, None)),
         grand_tichu_callers=grand_tichu_callers,
     )
     return GameState(hands=tuple(hands), public=public)
+
+
+def grand_tichu_decision_state(
+    hands: tuple[frozenset[CardOrSpecial], ...],
+    seat: int,
+    *,
+    grand_tichu_callers: frozenset[int] = frozenset(),
+    start_scores: tuple[int, int] = (0, 0),
+) -> GameState:
+    """The synthetic deal-time state `seat` decides its Grand Tichu Call on.
+
+    ONE definition shared by BC row emission (`bc.call_emit`), the co-train
+    rollout, `play_full_round` and the human drift reference, so training and the
+    runners cannot drift apart. `hands` are the four 8-card pre-deal hands.
+    `current_player` is `seat`: at v8 the Seat To Act at this decision is "me"
+    (ADR-0046 point 2). `grand_tichu_callers` are the callers `seat` sees before
+    deciding; `start_scores` is the game score at the start of the round (#104).
+    No pending decision: the engine has no Grand Tichu phase.
+    """
+    hands = tuple(frozenset(h) for h in hands)
+    public = PublicState(
+        current_player=seat,
+        hand_sizes=tuple(len(h) for h in hands),  # type: ignore[arg-type]
+        scores=start_scores,
+        trick=Trick.empty(),
+        grand_tichu_callers=frozenset(grand_tichu_callers),
+    )
+    return GameState(hands=hands, public=public)

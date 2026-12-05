@@ -232,7 +232,10 @@ def public_state_to_json(public: PublicState) -> dict:
     return {
         "current_player": public.current_player,
         "hand_sizes": list(public.hand_sizes),
-        "scores": list(public.scores),
+        # Wire convention (#104): the game total at ROUND START — the round in
+        # progress excluded — which is what the live client sends. The engine
+        # adds banked trick points to `scores` mid-round; strip them here.
+        "scores": list(public.scores_at_round_start),
         "trick": trick_to_json(public.trick),
         "mahjong_wish": public.mahjong_wish,
         "pending_decision": _pending_to_json(public.pending_decision),
@@ -290,14 +293,18 @@ def _rich_history_from_json(blob: dict) -> RichHistory:
 
 
 def public_state_from_json(blob: dict, *, require_v7: bool = False) -> PublicState:
+    round_points = tuple(int(x) for x in blob.get("round_points_by_player", (0, 0, 0, 0)))
     return PublicState(
         current_player=int(blob["current_player"]),
         hand_sizes=tuple(int(x) for x in blob["hand_sizes"]),  # type: ignore[arg-type]
-        scores=tuple(int(x) for x in blob["scores"]),  # type: ignore[arg-type]
+        # Wire `scores` is the round-start game total (#104); the engine's
+        # `scores` already carry this round's banked points.
+        scores=PublicState.scores_from_round_start(
+            tuple(int(x) for x in blob["scores"]), round_points),
         trick=trick_from_json(blob["trick"]),
         mahjong_wish=blob.get("mahjong_wish"),
         pending_decision=_pending_from_json(blob.get("pending_decision")),
-        round_points_by_player=tuple(int(x) for x in blob.get("round_points_by_player", (0, 0, 0, 0))),  # type: ignore[arg-type]
+        round_points_by_player=round_points,  # type: ignore[arg-type]
         out_order=tuple(int(x) for x in blob.get("out_order", ())),
         tichu_callers=frozenset(int(x) for x in blob.get("tichu_callers", ())),
         grand_tichu_callers=frozenset(int(x) for x in blob.get("grand_tichu_callers", ())),
@@ -362,24 +369,53 @@ def private_state_to_json(ps: PrivateState) -> dict:
         "schupfen_received": [
             None if c is None else card_to_id(c) for c in ps.schupfen_received
         ],
+        # v8 (ADR-0046, #102): self-only cards this seat passed [to_next,
+        # to_partner, to_previous]; per-slot null before the exchange resolves.
+        # Optional on decode — clients that omit it get three nulls.
+        "schupfen_given": [
+            None if c is None else card_to_id(c) for c in ps.schupfen_given
+        ],
     }
 
 
-def private_state_from_json(blob: dict, *, require_v7: bool = False) -> PrivateState:
+def private_state_from_json(
+    blob: dict, *, require_v7: bool = False, require_v8: bool = False,
+) -> PrivateState:
     """`require_v7` is forwarded to `public_state_from_json` — see
     `_decode_rich_history`. Every serving decode goes through here, so this is
-    the parameter the HTTP layer threads its strict-mode flag into."""
+    the parameter the HTTP layer threads its strict-mode flags into.
+
+    `require_v8` (ADR-0046 point 4, #102): reject a post-exchange payload
+    (`schupfen_received` populated) whose `schupfen_given` is missing or not
+    fully populated. A missing field decodes to nulls, i.e. 168 zeroed feature
+    dims that training saw set. Never fires before the exchange (Grand Tichu,
+    Schupfen), where both fields are legitimately null.
+    """
     if "player" not in blob or "hand" not in blob or "public" not in blob:
         raise ValueError(
             "private_state_from_json requires keys {'player', 'hand', 'public'}; "
             f"got {sorted(blob.keys())}"
         )
     received = blob.get("schupfen_received", (None, None, None))
+    given = blob.get("schupfen_given", (None, None, None))
+    if require_v8 and any(i is not None for i in received) and any(
+        i is None for i in given
+    ):
+        raise ValueError(
+            "wire PrivateState has schupfen_received but no complete "
+            "'schupfen_given': the client predates featurizer v8 (ADR-0046, "
+            "#102). Serving it would feed the policy 168 zeroed dims that "
+            "training saw populated. Send private_state.schupfen_given "
+            "[to_next, to_partner, to_previous], or unset require_v8."
+        )
     return PrivateState(
         player=int(blob["player"]),
         hand=frozenset(id_to_card(i) for i in blob["hand"]),
         public=public_state_from_json(blob["public"], require_v7=require_v7),
         schupfen_received=tuple(
             None if i is None else id_to_card(i) for i in received
+        ),  # type: ignore[arg-type]
+        schupfen_given=tuple(
+            None if i is None else id_to_card(i) for i in given
         ),  # type: ignore[arg-type]
     )

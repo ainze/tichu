@@ -1,6 +1,9 @@
 """Net Widening (v7, ADR-0044): load a v6 Checkpoint into a v7-shaped net,
 exactly function-preserving.
 
+Valid only into an additive layout. v8 (ADR-0046) is non-additive, so widening
+stops at v7: `widen_into_additive_featurizer` refuses any other target.
+
 A `FEATURIZER_VERSION` bump invalidates every Checkpoint, because all four nets
 take `FEATURIZER_OUTPUT_DIM`. Naively that means re-materialising and retraining
 four corpora. ADR-0044 retrains only `BCModel` and the Schupfen Network and
@@ -28,7 +31,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM
+from tichu_training import featurizer_versions
 
 
 def _first_projection(module: nn.Module) -> nn.Linear:
@@ -60,19 +63,28 @@ def _first_projection(module: nn.Module) -> nn.Linear:
     )
 
 
-def widen_to_current_featurizer(
+def widen_into_additive_featurizer(
     old: nn.Module,
     new: nn.Module,
     *,
     old_feature_dim: int,
-    new_feature_dim: int = FEATURIZER_OUTPUT_DIM,
+    target_featurizer_version: str,
 ) -> nn.Module:
-    """Copy `old`'s parameters into `new`, widening the first projection.
+    """Copy `old`'s parameters into `new`, widening the first projection to the
+    width of `target_featurizer_version` (read from that generation's module).
 
     `new` must be the same architecture as `old` apart from the featurizer width
     (and, for `BCModel`, an optional legal-mask trunk input). Mutates and returns
-    `new`.
+    `new`. The target must be an additive layout (`featurizer_versions.is_additive`);
+    there is no default, because the live featurizer (v8) is not one.
     """
+    if not featurizer_versions.is_additive(target_featurizer_version):
+        raise ValueError(
+            f"Net Widening needs an additive featurizer target; "
+            f"{target_featurizer_version!r} is not one. v8 is non-additive "
+            "(ADR-0046): retrain instead of widening."
+        )
+    new_feature_dim = featurizer_versions.output_dim(target_featurizer_version)
     if new_feature_dim < old_feature_dim:
         raise ValueError(
             f"widening cannot shrink the featurizer: {old_feature_dim} -> "

@@ -83,6 +83,10 @@ META_DTYPE: np.dtype = np.dtype([
 _DEFAULT_CHUNK_SIZE: int = 25_000
 
 
+from tichu_training.bc.block_shuffle import iter_block_shuffled
+from tichu_training.bc.durable_io import append_array, existing_rows  # noqa: E402
+
+
 class SchupfenBundleWriter:
     """Push-style writer for the schupfen bundle. `add_many()` buffers
     SchupfenExamples and flushes on the chunk cadence; `close()` drains and
@@ -91,6 +95,7 @@ class SchupfenBundleWriter:
 
     def __init__(
         self, out_dir: str | Path, *, chunk_size: int = _DEFAULT_CHUNK_SIZE,
+        resume: bool = False,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -104,13 +109,28 @@ class SchupfenBundleWriter:
         self._cont_path = self.out_dir / "schupfen_feat_cont.dat"
         self._mask_path = self.out_dir / "schupfen_hand_mask.dat"
         self._meta_path = self.out_dir / "schupfen_meta.dat"
-        for p in (self._bits_path, self._cont_path, self._mask_path, self._meta_path):
-            with p.open("wb"):
-                pass  # truncate
-
         self._buf: list[SchupfenExample] = []
         self._rows_written = 0
         self._seen = 0
+        if resume:
+            counts = {
+                existing_rows(self._bits_path, self.feat_bits_bytes),
+                existing_rows(self._cont_path, len(self.cont_cols) * 4),
+                existing_rows(self._mask_path, self.hand_mask_bytes),
+                existing_rows(self._meta_path, META_DTYPE.itemsize),
+            }
+            if len(counts) != 1:
+                raise ValueError(
+                    f"cannot resume {self.out_dir}: files disagree on row count "
+                    f"{sorted(counts)}"
+                )
+            self._rows_written = self._seen = counts.pop()
+            log.info("resuming schupfen bundle at %s with %d rows",
+                     self.out_dir, self._rows_written)
+        else:
+            for p in (self._bits_path, self._cont_path, self._mask_path, self._meta_path):
+                with p.open("wb"):
+                    pass  # truncate
         self._t0 = time.perf_counter()
 
     def _flush(self) -> None:
@@ -128,14 +148,10 @@ class SchupfenBundleWriter:
             meta[i]["skill_decile"] = e.skill_decile
             meta[i]["game_id"] = e.game_id
             meta[i]["round_id"] = e.round_id
-        with self._bits_path.open("ab") as fh:
-            feat_bits.tofile(fh)
-        with self._cont_path.open("ab") as fh:
-            feat_cont.tofile(fh)
-        with self._mask_path.open("ab") as fh:
-            hand_mask.tofile(fh)
-        with self._meta_path.open("ab") as fh:
-            meta.tofile(fh)
+        append_array(self._bits_path, feat_bits)
+        append_array(self._cont_path, feat_cont)
+        append_array(self._mask_path, hand_mask)
+        append_array(self._meta_path, meta)
         self._rows_written += len(self._buf)
         self._buf.clear()
         del feat, feat_bits, feat_cont, hand_mask, meta
@@ -298,44 +314,52 @@ class MemmapSchupfenDataset(Iterable[SchupfenExample]):
     def iter_batches(
         self, batch_size: int, *, drop_last: bool = False,
         shuffle: bool = False, seed: int = 0,
+        block_size: int = 65_536, shuffle_buffer: int = 1_048_576,
     ) -> Iterator[dict[str, np.ndarray]]:
         """Yield pre-stacked batches keyed for the schupfen training loop:
         `features` (B,D) f32, `hand_mask` (B,56) f32, `target` (B,3) i64,
         `skill_decile` (B,) i64, `sample_weight` (B,) f32.
 
-        `shuffle=True` walks a full random permutation of the rows (seeded by
-        `seed`). The schupfen slice is single-digit GB, so a global permutation
-        is cheap and random memmap access stays in page cache — no block-shuffle
-        machinery needed (unlike the 280 GB BC bundle)."""
+        `shuffle=True` visits every row once in a seeded two-level order:
+        contiguous `block_size`-row blocks in random order, mixed within a
+        `shuffle_buffer`-row pool (`block_shuffle.iter_block_shuffled`). A
+        full row permutation is a random disk read per row, which the v8
+        slice (~63 GiB, larger than RAM) cannot afford."""
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
-        order = (
-            np.random.default_rng(seed).permutation(self.count)
-            if shuffle else None
-        )
+        if shuffle:
+            for arrays in iter_block_shuffled(
+                self.count, self._read_rows, batch_size, seed=seed,
+                block_size=block_size, buffer_rows=shuffle_buffer,
+                drop_last=drop_last,
+            ):
+                yield self._assemble(*arrays)
+            return
         start = 0
         while start < self.count:
             stop = min(start + batch_size, self.count)
             if stop - start < batch_size and drop_last:
                 break
-            idx = order[start:stop] if order is not None else np.arange(start, stop)
-            yield self._gather_batch(idx)
+            yield self._assemble(*self._read_rows(start, stop))
             start = stop
 
-    def _gather_batch(self, idx: np.ndarray) -> dict[str, np.ndarray]:
-        feat = self._codec.unpack(
-            np.asarray(self._feat_bits[idx]), np.asarray(self._feat_cont[idx]),
+    def _read_rows(self, start: int, stop: int):
+        return (
+            np.array(self._feat_bits[start:stop]),
+            np.array(self._feat_cont[start:stop]),
+            np.array(self._hand_mask[start:stop]),
+            np.array(self._meta[start:stop]),
         )
-        hand_mask = self._unpack_hand_mask(np.asarray(self._hand_mask[idx]))
-        meta = np.asarray(self._meta[idx])
+
+    def _assemble(self, bits, cont, hand_mask, meta) -> dict[str, np.ndarray]:
         target = np.stack(
             [meta["target_to_next"], meta["target_to_partner"],
              meta["target_to_previous"]],
             axis=1,
         ).astype(np.int64)
         return {
-            "features": feat,
-            "hand_mask": hand_mask,
+            "features": self._codec.unpack(bits, cont),
+            "hand_mask": self._unpack_hand_mask(hand_mask),
             "target": target,
             "skill_decile": meta["skill_decile"].astype(np.int64),
             "sample_weight": meta["sample_weight"].astype(np.float32),
