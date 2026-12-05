@@ -552,9 +552,10 @@ def _maybe_solicit_tichu(
         called = _calls(run.seat_agents[seat], private, "tichu")
     if called:
         callers = frozenset(run.state.public.tichu_callers | {seat})
-        run.state = GameState(
-            hands=run.state.hands,
-            public=replace(run.state.public, tichu_callers=callers),
+        # `replace` keeps every GameState field — notably `schupfen_received`,
+        # which a bare GameState(hands, public) would reset to None for all seats.
+        run.state = replace(
+            run.state, public=replace(run.state.public, tichu_callers=callers),
         )
 
 
@@ -564,7 +565,4 @@ def _calls(agent: Agent, private_state, kind: str) -> bool:
 
 
 def _inject_callers(state: GameState, *, grand: frozenset[int]) -> GameState:
-    return GameState(
-        hands=state.hands,
-        public=replace(state.public, grand_tichu_callers=grand),
-    )
+    return replace(state, public=replace(state.public, grand_tichu_callers=grand))

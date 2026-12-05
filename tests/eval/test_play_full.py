@@ -330,3 +330,33 @@ def test_round_is_fully_scored_when_the_third_player_goes_out_with_the_mahjong()
     # Team 0: seat 3's King in hand (10) + seat 3's tricks (20).
     # Team 1: loses those 20 and the failed Tichu (-100).
     assert result.total == (30, -120)
+
+
+class _RecordingTichuCaller(ScriptedCaller):
+    """Calls Tichu when asked and records each Play Decision's exchange provenance."""
+
+    def __init__(self) -> None:
+        super().__init__(tichu=True)
+        self.seen: list[tuple] = []
+
+    def act(self, private_state):
+        if private_state.public.pending_decision is None:
+            self.seen.append(
+                (private_state.public.tichu_callers,
+                 private_state.schupfen_received, private_state.schupfen_given)
+            )
+        return super().act(private_state)
+
+
+def test_tichu_call_keeps_every_seats_schupfen_provenance():
+    # `_with_callers` must not drop the exchange cards when it injects a call:
+    # gate and A/B rounds would otherwise play post-call decisions with the
+    # schupfen sections zeroed, unlike serving.
+    start = deal_for_schupfen(seed=5)
+    agents = tuple(_RecordingTichuCaller() for _ in range(4))
+    play_full_round(agents, start, _grand_prefixes(start))
+    after_call = [s for a in agents for s in a.seen if s[0]]
+    assert after_call, "expected Play Decisions after a Tichu call"
+    for _callers, received, given in after_call:
+        assert None not in received
+        assert None not in given

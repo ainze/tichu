@@ -723,3 +723,43 @@ def test_collector_scores_the_round_when_the_third_player_goes_out_with_the_mahj
     # Team 0 gains seat 3's King (10) + seat 3's tricks (20) = 30;
     # team 1 loses those 20 and the failed Tichu (-100) = -120.
     assert _collector_reward(GameState(hands=hands, public=public)) == 30 - (-120)
+
+
+class _TichuCaller(RuleAgent):
+    """RuleAgent that calls (small) Tichu whenever asked, never Grand."""
+
+    def should_call(self, private_state, kind: str) -> bool:
+        return kind == "tichu"
+
+
+class _ExchangeRecordingPolicy(RulePlayPolicy):
+    """RulePlayPolicy that records each Play Decision's exchange provenance."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[tuple] = []
+
+    def act_play_batch(self, decisions) -> list[PlayChoice]:
+        for _seat, private_state, _gs in decisions:
+            self.seen.append(
+                (private_state.public.tichu_callers,
+                 private_state.schupfen_received, private_state.schupfen_given)
+            )
+        return super().act_play_batch(decisions)
+
+
+def test_tichu_call_keeps_every_seats_schupfen_provenance():
+    # A Tichu call is injected into the state mid-round. It must not drop the
+    # exchange cards: serving always sends them, so a rollout that wipes them
+    # after a call trains on states the deployed agent never sees.
+    policy = _ExchangeRecordingPolicy()
+    positions = generate_full_position_pool(seed=0, n=4)
+    collect_rollout(
+        positions, policy, learner_team=0,
+        seat_agents=[_TichuCaller() for _ in range(4)],
+    )
+    after_call = [s for s in policy.seen if s[0]]
+    assert after_call, "expected Play Decisions after a Tichu call"
+    for _callers, received, given in after_call:
+        assert None not in received
+        assert None not in given

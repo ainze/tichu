@@ -345,7 +345,9 @@ def _with_callers(state: GameState, *, grand=None, tichu=None) -> GameState:
         kw["grand_tichu_callers"] = frozenset(grand)
     if tichu is not None:
         kw["tichu_callers"] = frozenset(tichu)
-    return GameState(hands=state.hands, public=replace(state.public, **kw))
+    # `replace` keeps `schupfen_received` (a bare GameState(hands, public) would
+    # reset every seat's exchange provenance to None after a Tichu call).
+    return replace(state, public=replace(state.public, **kw))
 
 
 def _call_bonus(
