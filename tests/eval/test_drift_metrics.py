@@ -163,3 +163,43 @@ def test_phoenix_combination_when_legal_counts_only_decisions_where_one_was_lega
     ])
     got = _cells(metric("phoenix_combination_when_legal").fn(log))
     assert got == {("bc", "all"): (1, 3)}
+
+
+def _window(arm, deal, *, action, holder="opponent", seat=0, subject=True):
+    return {"arm": arm, "deal": deal, "half": 0, "seat": seat, "kind": "bomb_window",
+            "is_subject": subject, "holder": holder, "action": action, "holds_bomb": True}
+
+
+def _rounds_for(arm, deals):
+    return [{"arm": arm, "deal": d, "half": 0} for d in deals]
+
+
+def test_bombs_per_round_counts_out_of_turn_bombs():
+    log = _log(decisions=[
+        _play("bc", 0, holder="opponent", action="bomb", holds_bomb=True),
+        _window("bc", 0, action="bomb"),
+        _window("bc", 0, action="pass"),
+        _window("bc", 0, action="bomb", subject=False),            # opponent seat: out
+    ], rounds=_rounds_for("bc", [0]))
+    assert _cells(metric("bombs_per_round").fn(log)) == {("bc", "per seat-Round"): (2, 2)}
+
+
+def test_bomb_unplayed_is_cleared_by_an_out_of_turn_bomb():
+    log = _log(decisions=[
+        _play("bc", 0, holder="none", action="single", holds_bomb=True, seat=0),
+        _window("bc", 0, action="bomb", seat=0),                   # bombed out of turn
+        _play("bc", 0, holder="none", action="single", holds_bomb=True, seat=2),
+        _window("bc", 0, action="pass", seat=2),                   # never bombed
+    ])
+    assert _cells(metric("bomb_unplayed").fn(log)) == {("bc", "all"): (1, 2)}
+
+
+def test_bomb_window_taken_splits_by_trick_holder():
+    log = _log(decisions=[
+        _window("bc", 0, action="bomb", holder="opponent"),
+        _window("bc", 0, action="pass", holder="opponent"),
+        _window("bc", 0, action="pass", holder="partner"),
+        _window("bc", 0, action="bomb", holder="opponent", subject=False),
+    ])
+    assert _cells(metric("bomb_window_taken").fn(log)) == {
+        ("bc", "opponent"): (1, 2), ("bc", "partner"): (0, 1)}

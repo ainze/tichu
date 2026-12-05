@@ -4,6 +4,16 @@
 **Data:** [summary.csv](2026-09-26-behavioral-drift-v7-champion-vs-bc/summary.csv) (tidy panel) ·
 [aa_summary.csv](2026-09-26-behavioral-drift-v7-champion-vs-bc/aa_summary.csv) (A/A gate)
 
+> **Update 2026-12-05:** `report.html` now shows the v7 run side by side with the v8
+> champion (`cotrain_v8_reanchor_all` iter-12160) vs its own v8 BC, on the same 20,000
+> deals. The v7 numbers below are unchanged; the original single-run report is
+> [report_v7.html](2026-09-26-behavioral-drift-v7-champion-vs-bc/report_v7.html). v8 data:
+> [v8_summary.csv](2026-09-26-behavioral-drift-v7-champion-vs-bc/v8_summary.csv),
+> [v8_aa_summary.csv](2026-09-26-behavioral-drift-v7-champion-vs-bc/v8_aa_summary.csv),
+> [report_v8.html](2026-09-26-behavioral-drift-v7-champion-vs-bc/report_v8.html).
+> Config `configs/drift_v8_iter12160.yaml`; rebuild the combined page with
+> `scripts/drift_compare_report.py`. The v8 findings and caveats are at the top of the report.
+
 ## TL;DR
 
 A descriptive map of **how** the shipped champion (`cotrain_v7_gated` iter-15360)
