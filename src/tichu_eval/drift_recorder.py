@@ -112,6 +112,8 @@ def decision_row(seat: int, kind: str, game_state, action, *, deal, half, subjec
     }
     if kind == "play":
         row.update(_play_facts(seat, game_state, action))
+    elif kind == "bomb_window":
+        row.update(_window_facts(seat, game_state, action))
     elif kind in ("grand", "tichu"):
         row.update(_call_facts(seat, game_state, action))
     elif kind == "schupfen":
@@ -191,6 +193,18 @@ def _play_facts(seat: int, game_state, action) -> dict:
             not isinstance(a, Pass) and len(c := _cards_in(a)) > 1 and PHOENIX in c
             for a in legal),
         "action": _action_label(action),
+    }
+
+
+def _window_facts(seat: int, game_state, action) -> dict:
+    """An out-of-turn Bomb Window (ADR-0045): only seats holding a beating Bomb
+    are asked, so the only facts are who holds the Trick and whether it bombed."""
+    leader = game_state.public.trick.leader
+    return {
+        "holder": "partner" if leader is not None and leader % 2 == seat % 2 else "opponent",
+        "holds_bomb": True,
+        "trick_points": trick_point_value(game_state.public.trick),
+        "action": "pass" if isinstance(action, Pass) else "bomb",
     }
 
 
