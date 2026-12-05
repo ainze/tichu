@@ -90,7 +90,7 @@ league:
 
 cotrain_wish: true
 # Dragon give from the net's dragon_assignment head (ADR-0034 addendum, 2026-12-05).
-# Switched on at the resume from iter 17280; tight anchor, as for the wish.
+# Takes effect if this run (stopped at iter 6519) is ever resumed; tight anchor, as for the wish.
 cotrain_dragon: true
 
 kl:
