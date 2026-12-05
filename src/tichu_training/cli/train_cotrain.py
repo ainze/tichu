@@ -54,7 +54,9 @@ _NET_TYPES = ("play", "schupfen", "tichu", "grand")
 _BUNDLE_NAME = "train_state.bin"
 # The CSV schema (`log_fields`) is built per-run from the active decision types so the
 # per-net dials always line up across a stop/resume (ADR-0034 attribution); the wish
-# columns appear only when `cotrain_wish` is on, keeping existing run logs unchanged.
+# and dragon columns appear only when `cotrain_wish` / `cotrain_dragon` is on, keeping
+# existing run logs unchanged. A resume that changes the columns rewrites the header
+# (`_open_log`), so old rows stay aligned.
 
 
 # The arch blocks `_build_models` reads. Every place that ships an arch sub-config
@@ -62,6 +64,30 @@ _BUNDLE_NAME = "train_state.bin"
 # silently drops `grand_model` and rebuilds grand with the residual `call_model`
 # arch, crashing the warm-start load. Keep this the single source of truth.
 _ARCH_CFG_KEYS = ("model", "schupfen_model", "call_model", "grand_model")
+
+
+def _open_log(log_path: Path, log_fields: list[str]):
+    """Open the run's CSV log for appending under `log_fields`. A resume whose
+    active decision types changed (e.g. `cotrain_dragon` switched on) would append
+    rows wider than the existing header, so the file is first rewritten under the
+    new header, with the old rows padded blank in the new columns."""
+    if log_path.exists() and log_path.stat().st_size > 0:
+        with open(log_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            old_fields = reader.fieldnames or []
+            rows = list(reader) if old_fields != log_fields else None
+        if rows is not None:
+            fields = log_fields + [f for f in old_fields if f not in log_fields]
+            with open(log_path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore", restval="")
+                w.writeheader()
+                w.writerows(rows)
+            log_fields[:] = fields
+    fh = open(log_path, "a", newline="", encoding="utf-8")
+    writer = csv.DictWriter(fh, fieldnames=log_fields, extrasaction="ignore", restval="")
+    if log_path.stat().st_size == 0:
+        writer.writeheader()
+    return fh, writer
 
 
 def _arch_cfg(config) -> dict:
@@ -365,7 +391,12 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     # so the wish controller/coef/log-columns stay inert). The wish head rides the
     # play net's trunk either way.
     cotrain_wish = bool(config.get("cotrain_wish", False))
-    decision_types = _NET_TYPES + (("wish",) if cotrain_wish else ())
+    # Dragon-give co-training is opt-in the same way: OFF leaves the give on the
+    # frozen inline RuleAgent (byte-identical to before). The 2-way
+    # `dragon_assignment` head rides the play net's trunk, like the wish.
+    cotrain_dragon = bool(config.get("cotrain_dragon", False))
+    decision_types = (_NET_TYPES + (("wish",) if cotrain_wish else ())
+                      + (("dragon",) if cotrain_dragon else ()))
     log_fields = ["iter", "wall_s", "loss", "value_loss"] + [
         f"{dt}_{k}" for dt in decision_types
         for k in ("policy_loss", "kl", "entropy", "kl_coef")
@@ -647,6 +678,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         bc_policy = BatchedCoTrainPolicy(
             *(bc_models[dt] for dt in _NET_TYPES), critic,
             skill_decile=skill_decile, perfect_info=perfect_info, train_wish=cotrain_wish,
+            train_dragon=cotrain_dragon,
         )
         _critic_warmup(
             bc_policy, critic, _sample_positions,
@@ -757,11 +789,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                **{k: v for k, v in stats.items() if k != "iter"}}
         log_state["last_t"] = now
         if log_state["writer"] is None:
-            fh = open(log_path, "a", newline="", encoding="utf-8")
-            writer = csv.DictWriter(fh, fieldnames=log_fields, extrasaction="ignore", restval="")
-            if log_path.stat().st_size == 0:
-                writer.writeheader()
-            log_state["fh"], log_state["writer"] = fh, writer
+            log_state["fh"], log_state["writer"] = _open_log(log_path, log_fields)
         log_state["writer"].writerow(row)
         log_state["fh"].flush()
 
@@ -851,6 +879,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             critic_depth=int(config.get("critic", {}).get("depth", 1)),
             skill_decile=skill_decile, perfect_info=perfect_info, workers=rollout_workers,
             train_wish=cotrain_wish, skip_forced_play=skip_forced_play,
+            train_dragon=cotrain_dragon,
         )
         weights_path = str(run_dir / "_rollout_weights.pt")
 
@@ -932,7 +961,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             on_iteration=_on_iteration, start_iter=start_iter,
             update_device=update_device, rollout_collect=rollout_collect,
             train_wish=cotrain_wish, vine_collect=vine_collect,
-            reanchor_play_every=reanchor_play_every,
+            reanchor_play_every=reanchor_play_every, train_dragon=cotrain_dragon,
             skip_forced_play=skip_forced_play,
         )
     finally:

@@ -290,6 +290,17 @@ co-training in the loop; **Dragon-give remains FROZEN** as recommended.
   on rare/lever states, not the KL targets.
 - **Dragon-give:** left frozen on RuleAgent (shorter-handed opponent) per the recommendation;
   revisit only if a measured plateau traces to it specifically.
+- **Dragon-give — now wirable, opt-in (2026-12-05).** The owner wants the net to make every
+  decision, so the Dragon give is wired the same way as the wish: `cotrain_dragon: true` routes
+  `DragonGivePending` to `act_dragon_batch`, which samples the play net's 2-way
+  `dragon_assignment` head (0 = the winner's left opponent, 1 = right) and records a
+  `decision_type="dragon"` step; its KL anchor and entropy are keyed `dragon`. Default OFF:
+  a seeded collect is byte-identical to before. With wish and dragon both on, the RuleAgent
+  makes **zero** decisions in a co-train collect. The low-value verdict above still stands as
+  the prior (oracle ceiling ~5.5 pts/round); the switch makes it measurable, not assumed.
+  Depends on the engine fix in the same branch: the engine now hands the give to the Dragon's
+  winner even after it went out (before, the next seat with cards, usually an opponent, was asked).
+  Given the wish-leash lesson, start with a tight anchor (`kl.dragon.target: 0.008`).
 
 ## Addendum (2026-06-10): League outcome — FLAT at full power; ACCEPT, strength program closed
 

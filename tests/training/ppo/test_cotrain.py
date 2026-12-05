@@ -32,7 +32,7 @@ from tichu_training.ppo.rollout import Trajectory, TrajectoryStep, collect_rollo
 _PLAY_DIM = HEAD_LOGIT_DIMS["play"]
 
 
-def _tiny_cotrain_policy(*, perfect_info=True, seed=0, train_wish=False):
+def _tiny_cotrain_policy(*, perfect_info=True, seed=0, train_wish=False, train_dragon=False):
     play = BCModel(FEATURIZER_OUTPUT_DIM, skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16)
     schupfen = SchupfenNetwork(FEATURIZER_OUTPUT_DIM, skill_dim=8, hidden=16)
     tichu = TichuCallNetwork(FEATURIZER_OUTPUT_DIM, skill_dim=8, hidden=16)
@@ -42,6 +42,7 @@ def _tiny_cotrain_policy(*, perfect_info=True, seed=0, train_wish=False):
         play, schupfen, tichu, grand, critic,
         skill_decile=9, perfect_info=perfect_info,
         generator=torch.Generator().manual_seed(seed), train_wish=train_wish,
+        train_dragon=train_dragon,
     )
 
 
@@ -655,3 +656,213 @@ def test_cotrain_reforward_matches_the_rollout_input_condition():
         update_logp = _masked_logp_at(reforward, masks, actions)
 
     torch.testing.assert_close(update_logp, rollout_logp)
+
+
+# --- Dragon-give co-training (the give is a 2-way head on the play trunk, like wish) ---
+
+_DRAGON_DIM = HEAD_LOGIT_DIMS["dragon_assignment"]
+
+
+def _dragon_pending_position(winner: int = 0):
+    """A FullStartingPosition-shaped object at a DragonGivePending: `winner` leads the
+    Dragon as its LAST card (so it is already out) and the other three pass. The
+    winner, not the next seat with cards, is the seat asked to give."""
+    from dataclasses import dataclass
+    from tichu_engine.cards import DRAGON, Card, Suit
+    from tichu_engine.combinations import Single
+    from tichu_engine.engine import step
+    from tichu_engine.legality import PASS
+    from tichu_engine.state import DragonGivePending, GameState, PublicState, Trick
+
+    @dataclass
+    class _Pos:
+        state: object
+        grand_prefixes: tuple
+
+    hands = [frozenset({Card(Suit.JADE, 3 + p), Card(Suit.STAR, 3 + p)}) for p in range(4)]
+    hands[winner] = frozenset({DRAGON})
+    state = GameState(
+        hands=tuple(hands),
+        public=PublicState(current_player=winner,
+                           hand_sizes=tuple(len(h) for h in hands),
+                           scores=(0, 0), trick=Trick.empty()),
+    )
+    state, _, _, _ = step(state, Single(DRAGON))
+    for _ in range(3):
+        state, _, _, _ = step(state, PASS)
+    assert isinstance(state.public.pending_decision, DragonGivePending)
+    assert state.public.current_player == winner
+    return _Pos(state=state, grand_prefixes=(frozenset(),) * 4)
+
+
+def test_dragon_index_round_trips_through_the_action_space():
+    # The collector decodes the 2-way head index to a DragonGive and records the
+    # index; the decode must invert action_space.dragon_intent_index for every winner.
+    from tichu_training.action_space import dragon_intent_index
+    from tichu_training.ppo.cotrain import _dragon_give_for_index
+    for winner in range(4):
+        for idx in range(_DRAGON_DIM):
+            give = _dragon_give_for_index(idx, winner)
+            assert give.target % 2 != winner % 2
+            assert dragon_intent_index(give, winner) == idx
+
+
+def test_batched_cotrain_policy_act_dragon_batch_gives_to_an_opponent():
+    from tichu_engine.legality import DragonGive, legal_actions
+    policy = _tiny_cotrain_policy(perfect_info=True, seed=11, train_dragon=True)
+    gs = _dragon_pending_position(winner=0).state
+    choices = policy.act_dragon_batch([(0, gs.private_view(0), gs)])
+    assert len(choices) == 1
+    ch = choices[0]
+    assert isinstance(ch.concrete_action, DragonGive)
+    assert ch.concrete_action in legal_actions(gs)
+    assert 0 <= ch.intent_index < _DRAGON_DIM
+    assert math.isfinite(ch.logprob) and math.isfinite(ch.value)
+
+
+def test_dragon_routing_is_off_by_default():
+    # Default: no usable act_dragon_batch, so the give stays on the frozen seat agent
+    # and training is byte-identical to before.
+    from tichu_training.ppo.rollout import _supports_dragon
+    assert not _supports_dragon(_tiny_cotrain_policy(seed=0))
+    assert _supports_dragon(_tiny_cotrain_policy(seed=0, train_dragon=True))
+
+
+def test_collector_records_the_dragon_give_for_a_learner_winner_who_went_out():
+    # The winner (learner seat 0) is already out when it gives the Dragon; the give is
+    # still its decision, recorded once on its own trajectory.
+    learner = _tiny_cotrain_policy(seed=5, train_dragon=True)
+    opponent = _tiny_cotrain_policy(seed=6, train_dragon=True)
+    trajs = collect_rollout([_dragon_pending_position(winner=0)], learner,
+                            opponent_policy=opponent, learner_team=0)
+    by_seat = {t.seat: t for t in trajs}
+    dragon_steps = [s for s in by_seat[0].steps if s.decision_type == "dragon"]
+    assert len(dragon_steps) == 1
+    assert 0 <= dragon_steps[0].intent_index < _DRAGON_DIM
+    assert not any(s.decision_type == "dragon" for s in by_seat[2].steps)
+
+
+
+
+class _CountingRuleAgent:
+    """A RuleAgent seat agent that counts every decision it is handed."""
+
+    def __init__(self, counts):
+        from tichu_ml.rule_agent import RuleAgent
+        self._r = RuleAgent()
+        self._counts = counts
+
+    def act(self, private_state):
+        pending = private_state.public.pending_decision
+        self._counts[type(pending).__name__ if pending is not None else "play"] += 1
+        return self._r.act(private_state)
+
+    def should_call(self, private_state, kind):
+        self._counts["call_" + kind] += 1
+        return self._r.should_call(private_state, kind)
+
+
+def test_an_opponent_winner_gives_via_the_opponent_policy_unrecorded():
+    # The opponent's give goes to the opponent policy's head (not the RuleAgent) and
+    # is not recorded on the learner's trajectories.
+    import collections
+    counts = collections.Counter()
+    learner = _tiny_cotrain_policy(seed=5, train_dragon=True)
+    opponent = _tiny_cotrain_policy(seed=6, train_dragon=True)
+    asked = []
+    inner = opponent.act_dragon_batch
+    opponent.act_dragon_batch = lambda d: (asked.extend(s for s, _p, _g in d), inner(d))[1]
+    trajs = collect_rollout([_dragon_pending_position(winner=1)], learner,
+                            opponent_policy=opponent, learner_team=0,
+                            seat_agents=[_CountingRuleAgent(counts) for _ in range(4)])
+    assert asked[:1] == [1]
+    assert counts["DragonGivePending"] == 0
+    assert not any(s.decision_type == "dragon" for t in trajs for s in t.steps)
+
+
+def test_with_wish_and_dragon_on_the_net_makes_every_decision():
+    # The full-stack co-train: no decision may fall through to the frozen RuleAgent.
+    import collections
+    from tichu_eval.full_position_pool import generate_full_position_pool
+    counts = collections.Counter()
+    learner = _tiny_cotrain_policy(seed=1, train_wish=True, train_dragon=True)
+    opponent = _tiny_cotrain_policy(seed=2, train_wish=True, train_dragon=True)
+    positions = generate_full_position_pool(seed=0, n=60) + [_dragon_pending_position(0),
+                                                             _dragon_pending_position(1)]
+    trajs = collect_rollout(positions, learner, opponent_policy=opponent, learner_team=0,
+                            seat_agents=[_CountingRuleAgent(counts) for _ in range(4)])
+    assert sum(counts.values()) == 0, f"RuleAgent still decided: {dict(counts)}"
+    assert any(s.decision_type == "dragon" for t in trajs for s in t.steps)
+
+
+def test_cotrain_update_trains_the_dragon_head_on_the_play_net():
+    torch.manual_seed(0)
+    models = {
+        "play": BCModel(_F, skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16),
+        "schupfen": SchupfenNetwork(_F, skill_dim=8, hidden=16),
+        "tichu": TichuCallNetwork(_F, skill_dim=8, hidden=16),
+        "grand": GrandTichuCallNetwork(_F, skill_dim=8, hidden=16),
+    }
+    bc_models = {k: copy.deepcopy(m) for k, m in models.items()}
+    critic = ValueBaseline(_FC, hidden=16)
+    trajs = [
+        Trajectory(seat=0, team=0, reward=float(10 - r * 6), steps=[
+            _mk_step("play", 7, _play_mask([5, 7, 9]), 0.2, -0.5),
+            _mk_step("dragon", r % _DRAGON_DIM, None, 0.3, -0.7),
+        ])
+        for r in range(4)
+    ]
+    batch = build_cotrain_batch(trajs, skill_decile=9, gamma=1.0, lam=0.95)
+    assert "dragon" in batch.nets and batch.nets["dragon"].masks is None  # 2-way, all legal
+    params = list(critic.parameters())
+    for m in models.values():
+        params += list(m.parameters())
+    optimizer = torch.optim.Adam(params, lr=1e-2)
+    head_before = copy.deepcopy(models["play"].heads["dragon_assignment"].state_dict())
+    stats = cotrain_update(
+        models, bc_models, critic, optimizer, batch,
+        clip_eps=0.1, vf_coef=0.5,
+        ent_coefs={"play": 0.01, "dragon": 0.01},
+        kl_coefs={"play": 0.5, "dragon": 0.5},
+        epochs=2,
+    )
+    assert math.isfinite(stats["dragon_policy_loss"]) and stats["dragon_kl"] >= -1e-6
+    assert any(
+        not torch.equal(head_before[k], v)
+        for k, v in models["play"].heads["dragon_assignment"].state_dict().items()
+    ), "dragon head did not update"
+
+
+def test_train_cotrain_with_dragon_enabled_trains_the_dragon_head():
+    import copy as _copy
+    from tichu_training.ppo.cotrain import train_cotrain
+    from tichu_training.ppo.train import AdaptiveKLController
+
+    torch.manual_seed(0)
+    policy = _tiny_cotrain_policy(perfect_info=True, seed=3, train_dragon=True)
+    models = {
+        "play": policy.play_model, "schupfen": policy.schupfen_model,
+        "tichu": policy.call_models["tichu"], "grand": policy.call_models["grand"],
+    }
+    bc_models = {k: _copy.deepcopy(m) for k, m in models.items()}
+    params = list(policy.critic.parameters())
+    for m in models.values():
+        params += list(m.parameters())
+    optimizer = torch.optim.Adam(params, lr=1e-2)
+    decision_types = ("play", "schupfen", "tichu", "grand", "dragon")
+    controllers = {dt: AdaptiveKLController(coef=0.5, target=0.02) for dt in decision_types}
+    head_before = _copy.deepcopy(models["play"].heads["dragon_assignment"].state_dict())
+    history = train_cotrain(
+        models, bc_models, policy.critic,
+        lambda it: [_dragon_pending_position(0), _dragon_pending_position(2)],
+        optimizer=optimizer, kl_controllers=controllers,
+        ent_coefs={dt: 0.01 for dt in decision_types},
+        iterations=1, gamma=1.0, lam=0.95, clip_eps=0.1, vf_coef=0.5, ppo_epochs=2,
+        perfect_info=True, generator=torch.Generator().manual_seed(4), train_dragon=True,
+    )
+    assert math.isfinite(history[0]["dragon_policy_loss"])
+    assert "dragon_kl_coef" in history[0]
+    assert any(
+        not torch.equal(head_before[k], v)
+        for k, v in models["play"].heads["dragon_assignment"].state_dict().items()
+    ), "dragon head did not train end-to-end"

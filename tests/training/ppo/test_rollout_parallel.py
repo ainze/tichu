@@ -95,6 +95,23 @@ def test_league_opponent_honors_train_wish(tmp_path):
     assert not _supports_wish(declining)
 
 
+def test_league_opponent_honors_train_dragon(tmp_path):
+    # When the run co-trains the Dragon give, a league opponent gives via its own
+    # head too, not the frozen RuleAgent.
+    from tichu_training.ppo.rollout import _supports_dragon
+    torch.manual_seed(0)
+    models = _build_models(_ARCH)
+    critic = ValueBaseline(PERFECT_INFO_DIM, hidden=16)
+    opp_w = tmp_path / "opp.pt"
+    save_rollout_weights(str(opp_w), models, critic)
+
+    _init_worker(_ARCH, 16, 1, True)
+    on = _league_opponent(str(opp_w), skill_decile=9, seed=0, train_wish=False, train_dragon=True)
+    off = _league_opponent(str(opp_w), skill_decile=9, seed=0, train_wish=False)
+    assert _supports_dragon(on)
+    assert not _supports_dragon(off)
+
+
 def test_worker_task_carries_skip_forced_play_across_the_spawn_boundary(tmp_path):
     # The spawn pool ships a RolloutTask verbatim to the worker. Running the
     # worker body in-process (the pool itself needs spawned children) proves the
@@ -134,3 +151,47 @@ def test_worker_task_carries_skip_forced_play_across_the_spawn_boundary(tmp_path
         for s in t.steps:
             if s.decision_type == "play" and s.legal_mask is not None:
                 assert int(s.legal_mask.sum()) > 1
+
+
+def test_worker_task_carries_train_dragon_across_the_spawn_boundary(tmp_path):
+    # The real co-train collects only through the pool, so the flag must survive the
+    # RolloutTask hand-off and actually route the give to the net there.
+    from dataclasses import dataclass
+    from tichu_engine.cards import DRAGON, Card, Suit
+    from tichu_engine.combinations import Single
+    from tichu_engine.engine import step
+    from tichu_engine.legality import PASS
+    from tichu_engine.state import GameState, PublicState, Trick
+    from tichu_training.ppo.rollout_parallel import RolloutTask, _rollout_chunk
+
+    @dataclass
+    class _Pos:
+        state: object
+        grand_prefixes: tuple
+
+    hands = [frozenset({Card(Suit.JADE, 3 + p), Card(Suit.STAR, 3 + p)}) for p in range(4)]
+    hands[0] = frozenset({DRAGON})  # learner seat 0 goes out with the Dragon
+    state = GameState(hands=tuple(hands), public=PublicState(
+        current_player=0, hand_sizes=tuple(len(h) for h in hands), scores=(0, 0),
+        trick=Trick.empty()))
+    state, _, _, _ = step(state, Single(DRAGON))
+    for _ in range(3):
+        state, _, _, _ = step(state, PASS)
+    pos = _Pos(state=state, grand_prefixes=(frozenset(),) * 4)
+
+    torch.manual_seed(0)
+    models = _build_models(_ARCH)
+    critic = ValueBaseline(PERFECT_INFO_DIM, hidden=16)
+    weights = tmp_path / "w.pt"
+    save_rollout_weights(str(weights), models, critic)
+    _init_worker(_ARCH, 16, 1, True)
+
+    def dragon_steps(on: bool):
+        trajs = _rollout_chunk(RolloutTask(
+            positions=[pos], weights_path=str(weights), opp_weights_path=None,
+            learner_team=0, skill_decile=9, seed=0, train_wish=False, train_dragon=on,
+        ))
+        return [s for t in trajs if t.seat == 0 for s in t.steps if s.decision_type == "dragon"]
+
+    assert len(dragon_steps(True)) == 1
+    assert dragon_steps(False) == []
