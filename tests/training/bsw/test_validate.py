@@ -122,12 +122,10 @@ def test_game_100021_mahjong_wish_auto_decline_does_not_eat_subsequent_passes():
 
 
 def test_game_10078_bomb_as_lead_via_interrupt_replays_cleanly():
-    """Regression guard for the empty-trick bomb-interrupt fix. In round 10
-    of game 10078, the previous trick winner (p2) had just resolved and not
-    yet led when p3 preempted with a 5-card straight-flush bomb (B9–BK). The
-    pre-fix engine rejected this because legal_bomb_interrupts returned an
-    empty set when top is None. The fix allows preempt-bombs on empty
-    tricks; the round must now match BSW (195, 105)."""
+    """Regression guard. In round 10 of game 10078, p3 bombs (straight flush
+    B9–BK) right after the pass that closed p2's trick. This was once replayed
+    as an empty-trick pre-empt; it is the rulebook's final-pass bomb, stepped on
+    the closing state (ADR-0047). The round must match BSW (195, 105)."""
     fixture = Path(__file__).resolve().parent / "data" / "game_10078.tch"
     game = parse_tch(fixture.read_text(encoding="utf-8"), game_id="10078")
     result = validate_game(game)

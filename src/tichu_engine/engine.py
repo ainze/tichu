@@ -311,6 +311,54 @@ def step(
     return new_state, 0.0, done, info  # type: ignore[arg-type]
 
 
+def final_pass_window(state: GameState) -> tuple[GameState, tuple[int, ...]] | None:
+    """The final-pass Bomb Window, asked BEFORE the current seat's Pass is stepped
+    (ADR-0047; rulebook FAQ: "When 3 players pass in turn order, any player may
+    bomb before the trick is considered over").
+
+    `step` resolves a trick inside the closing Pass, so this moment has no state
+    of its own. When the current seat's Pass would close the trick, return
+    `(closing, seats)`: `closing` is the state after that Pass with the trick
+    still open and the turn back with the trick's owner (`trick.leader`), and
+    `seats` are the seats with a bomb that beats the top, asked in turn order from
+    the passer's left (the passer last). The owner is not asked: it is the seat to
+    act in `closing`, and it would win the trick and can lead its bomb.
+
+    A bomb is stepped on `closing` as a `BombInterrupt`. If every seat declines,
+    the driver steps the Pass on `state` itself. Returns None when the Pass would
+    not close the trick, or when no seat may bomb.
+    """
+    public = state.public
+    trick = public.trick
+    if public.pending_decision is not None or trick.top_combination is None:
+        return None
+    passer = public.current_player
+    passed = trick.add_pass(passer)
+    _next, resolved = _advance_or_resolve(
+        trick=passed, hand_sizes=public.hand_sizes, current=passer,
+    )
+    if resolved.leader is not None:
+        return None  # the Pass does not close the trick
+    declined, lead, pass_stats, rich = _fold_decision(public, passer, PASS)
+    closing = replace(state, public=replace(
+        public,
+        current_player=trick.leader,
+        trick=passed,
+        declined_top_by_player=declined,
+        lead_summary_by_player=lead,
+        pass_stats_by_player=pass_stats,
+        rich_history=rich,
+    ))
+    seats = tuple(
+        seat
+        for seat in ((passer + offset) % NUM_PLAYERS for offset in range(1, NUM_PLAYERS + 1))
+        if legal_bomb_interrupts(closing, seat)
+    )
+    if not seats:
+        return None
+    return closing, seats
+
+
 def _play_fulfils_wish(combo: Combination, wish_rank: int) -> bool:
     """True if `combo` contains a natural card of the wished rank (Phoenix
     substitution doesn't count)."""

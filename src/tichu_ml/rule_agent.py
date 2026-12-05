@@ -107,6 +107,10 @@ class RuleAgent(Agent):
 
         top = private_state.public.trick.top_combination
         if top is None:
+            if private_state.player != private_state.public.current_player:
+                # An off-turn poll on an empty trick: no bomb may be played onto
+                # an empty trick (ADR-0047), so Pass is the only legal answer.
+                return next(a for a in legal if isinstance(a, Pass))
             return self._lead(legal)
         return self._follow(legal)
 

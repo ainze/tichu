@@ -1,6 +1,6 @@
 # ADR-0045: Interrupt Cotrain — Bomb Windows always on, on the v7 trunk
 
-- **Status:** Accepted (design). Not yet built.
+- **Status:** Accepted (design). Not yet built. §2 amended by [ADR-0047](0047-final-pass-bomb-window.md): a window also opens at the closing Pass.
 - **Date:** 2026-11-09
 - **Lifts the descope in** [ADR-0029](0029-ppo-refine-design.md) §"Out-of-turn bombs — on-turn only for v1" and [ADR-0030](0030-phase-2-search-design.md) §"On-turn only". Builds on b821066 (PR #95: `/act` answers honest off-turn polls).
 - **Related:** [ADR-0044](0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md) (the v7 trunk this keeps), [ADR-0040](0040-frozen-reference-vine-pooled-ratchet.md) (read the ship check, not the gate stream), [ADR-0018](0018-tichu-call-featurises-at-first-non-pass-play.md) (Tichu call at first card play); `tichu-nuxt` arena ADR-0011 + `docs/arena-log.md` (the Bomb Window contract adopted here).

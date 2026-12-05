@@ -27,6 +27,9 @@ from tichu_engine.legality import (
 )
 
 NUM_PLAYERS = 4
+# "empty" is retired: since ADR-0047 `legal_bomb_interrupts` allows no bomb onto an
+# empty trick, so that mode opens no window. The rulebook moment the #110 probe
+# could not see (after the final pass) is now offered by every driver.
 MODE = {"after_pass": False, "empty": False}
 COUNTS: Counter = Counter()
 _extra: str | None = None  # kind of the window queue now being asked, if extra

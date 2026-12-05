@@ -323,13 +323,16 @@ def test_rollout_trunk_mask_matches_serving_at_every_play_decision(monkeypatch):
     for pos in generate_full_position_pool(seed=0, n=40):
         collect_rollout([pos], policy, opponent_policy=policy, learner_team=0)
 
-    windows = 0
+    windows = closing = 0
     for (seat, private_state, _gs), trunk in pairs:
         if seat != private_state.public.current_player:
             windows += 1
+            # ADR-0047 closing-Pass window: the turn is back with the trick's owner.
+            closing += private_state.public.current_player == private_state.public.trick.leader
         served = _trunk_legal_mask(private_state, is_play_decision=True)[0].bool()
         assert torch.equal(trunk.bool(), served), (seat, private_state.public.trick)
     assert windows > 0, "no Bomb Window decision in 40 rounds"
+    assert closing > 0, "no closing-Pass Bomb Window in 40 rounds"
 
 
 def test_build_batch_feeds_the_trunk_the_served_mask_at_bomb_windows():

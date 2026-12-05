@@ -21,7 +21,8 @@ from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Protocol, Sequence
 
 from tichu_engine.engine import step
-from tichu_engine.legality import ConcreteAction, Pass, bomb_window_queue, legal_actions
+from tichu_engine.bomb_windows import BombWindows
+from tichu_engine.legality import ConcreteAction, Pass, legal_actions
 from tichu_engine.state import (
     DragonGivePending, GameState, MahjongWishPending, SchupfenPending,
     grand_tichu_decision_state,
@@ -189,7 +190,8 @@ class _GameRun:
     asked_tichu: set[int] = field(default_factory=set)  # seats already solicited for Tichu
     # Seats still to be offered a Bomb Window (ADR-0045), in ask order; refilled
     # by `_advance` after every action.
-    window_queue: list[int] = field(default_factory=list)
+    # Pending Bomb Window (ADR-0045 after a Play, ADR-0047 at the closing Pass).
+    windows: BombWindows = field(default_factory=BombWindows)
 
 
 def collect_rollout(
@@ -307,8 +309,8 @@ def _drive(
         for run in runs:
             if run.done:
                 continue
-            if run.window_queue:  # a Bomb Window is this game's Decision this tick
-                seat = run.window_queue.pop(0)
+            if run.windows.queue:  # a Bomb Window is this game's Decision this tick
+                seat, _ = run.windows.next_actor(run.state)
                 group = groups[policy if seat % 2 == learner_team else opponent_policy]
                 group.meta.append((run, seat, True, None))
                 group.batch.append((seat, run.state.private_view(seat), run.state))
@@ -366,13 +368,16 @@ def _drive(
                         )
                     )
                 if in_window and isinstance(choice.concrete_action, Pass):
-                    continue  # a declined Bomb Window changes nothing
+                    # A declined window changes nothing, except that the last
+                    # decline of a closing-Pass window steps the deferred Pass.
+                    _advance(run, choice.concrete_action, seat, in_window=True)
+                    continue
                 # Tichu Call: solicited once per seat at its first non-Pass Play
                 # (ADR-0018). A call-capable model decides + records it via
                 # `act_call_batch`; a play-only model falls back to `should_call`. The
                 # +/-100 bonus lands in `round_outcome` either way.
                 _maybe_solicit_tichu(run, seat, choice.concrete_action, model)
-                _advance(run, choice.concrete_action, seat, legal=legal)
+                _advance(run, choice.concrete_action, seat, legal=legal, in_window=in_window)
         for model, group in schupfen_groups.items():
             if not group.batch:
                 continue
@@ -519,15 +524,15 @@ def _record_call(run: _GameRun, seat: int, choice, kind: str) -> None:
 
 def _advance(
     run: _GameRun, action: ConcreteAction, actor: int, *, legal: frozenset | None = None,
+    in_window: bool = False,
 ) -> None:
-    """Step `run`. `legal`, when given, is `legal_actions(run.state)` already
-    computed this tick — passed through so `step` does not enumerate it again."""
-    run.state, _, done, _ = step(run.state, action, legal=legal)
+    """Apply `actor`'s `action` to `run` through its `BombWindows` (an on-turn Pass
+    that closes the trick opens the ADR-0047 window instead of being stepped).
+    `legal`, when given, is `legal_actions(run.state)` already computed this tick
+    — passed through so `step` does not enumerate it again."""
+    run.state, done, _ = run.windows.apply(run.state, action, actor, in_window, legal=legal)
     if done:
         run.done = True
-        run.window_queue = []
-    else:
-        run.window_queue = list(bomb_window_queue(run.state, action, actor))
 
 
 def _maybe_solicit_tichu(

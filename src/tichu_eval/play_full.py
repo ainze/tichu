@@ -16,7 +16,7 @@ from dataclasses import replace
 from typing import NamedTuple, Sequence
 
 from tichu_engine.combinations import FourOfAKindBomb, StraightFlushBomb
-from tichu_engine.engine import step
+from tichu_engine.bomb_windows import BombWindows
 from tichu_engine.legality import (
     BombInterrupt, Pass, _cards_in, bomb_window_queue, legal_actions,
 )
@@ -137,13 +137,14 @@ def play_full_round(
     round_started: set[int] = set()
     first_out: int | None = None
     done = False
-    window_queue: list[int] = []
+    # Bomb Windows (ADR-0045 after a Play, ADR-0047 at the closing Pass). The
+    # queue is looked up at call time so a probe can widen `bomb_window_queue`.
+    windows = BombWindows(queue_fn=lambda s, a, x: bomb_window_queue(s, a, x))
     for _ in range(_MAX_STEPS):
         if done:
             break
-        # A queued Bomb Window seat (ADR-0045) is asked before the seat on turn.
-        in_window = bool(window_queue)
-        actor = window_queue.pop(0) if in_window else state.public.current_player
+        # A queued Bomb Window seat is asked before the seat on turn.
+        actor, in_window = windows.next_actor(state)
         private = state.private_view(actor)
         # Run-time policy adaptation hook (ADR-0036): fire `on_round_start` once
         # per seat, at its first Play Decision, before it acts. Duck-typed and
@@ -234,8 +235,6 @@ def play_full_round(
             if called:
                 tichu_callers.add(actor)
                 state = _with_callers(state, tichu=frozenset(tichu_callers))
-        if in_window and isinstance(action, Pass):
-            continue  # a declined Bomb Window changes nothing
         # Does this Play empty the actor's Hand? Needed because the step that
         # ends the Round also runs `_finalise_round`, which resets `out_order` —
         # so the Round-ending finisher never appears in any post-step state.
@@ -246,9 +245,7 @@ def play_full_round(
             and len(state.hands[actor]) == len(
                 _cards_in(action.bomb if isinstance(action, BombInterrupt) else action))
         )
-        state, _, done, info = step(state, action)
-        if not done:
-            window_queue = list(bomb_window_queue(state, action, actor))
+        state, done, info = windows.apply(state, action, actor, in_window)
         if first_out is None and state.public.out_order:
             first_out = state.public.out_order[0]
         if collect_telemetry:

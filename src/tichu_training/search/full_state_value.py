@@ -24,8 +24,8 @@ import random
 
 import numpy as np
 
-from tichu_engine.engine import step
-from tichu_engine.legality import Pass, bomb_window_queue, legal_actions_for
+from tichu_engine.bomb_windows import BombWindows
+from tichu_engine.legality import Pass, legal_actions_for
 from tichu_eval.play_full import _calls, _with_callers, play_full_round
 from tichu_training.featurizer import FEATURIZER_VERSION
 from tichu_training.perfect_info import PERFECT_INFO_DIM, featurize_perfect_info
@@ -55,10 +55,9 @@ def resume_round(agents, state, *, forced_action=None, asked_tichu=frozenset(),
     grand_callers = state.public.grand_tichu_callers
     forced = forced_action
     taken = 0
-    window_queue: list[int] = []
+    windows = BombWindows()  # ADR-0045 after-Play + ADR-0047 closing-Pass windows
     for _ in range(_MAX_STEPS):
-        in_window = bool(window_queue)
-        actor = window_queue.pop(0) if in_window else state.public.current_player
+        actor, in_window = windows.next_actor(state)
         on_turn_play = state.public.pending_decision is None and not in_window
         was_forced = forced is not None
         if on_turn_play and not was_forced:
@@ -82,12 +81,9 @@ def resume_round(agents, state, *, forced_action=None, asked_tichu=frozenset(),
             if _calls(agents[actor], private, "tichu"):
                 tichu_callers.add(actor)
                 state = _with_callers(state, tichu=frozenset(tichu_callers))
-        if in_window and isinstance(action, Pass):
-            continue
-        state, _, done, _ = step(state, action)
+        state, done, _ = windows.apply(state, action, actor, in_window)
         if done:
             return state, True
-        window_queue = list(bomb_window_queue(state, action, actor))
     raise RuntimeError(f"resume_round exceeded {_MAX_STEPS} steps")
 
 
