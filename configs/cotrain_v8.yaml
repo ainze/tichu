@@ -1,0 +1,133 @@
+# v8 CO-TRAIN (ADR-0046 point 8): fresh from the v8 BC, Bomb Windows on.
+#
+# The recipe is configs/cotrain_v7_gated.yaml (the from-BC run that produced the
+# served bot) with the Interrupt Cotrain rules (ADR-0045: Bomb Windows are always
+# on in this code, lam = 1). Gate settings, KL targets and their schupfen anneal,
+# entropy and the PPO block are carried over UNCHANGED. The deltas are:
+#
+#   1) featurizer v8 (965 dims); every net is trained on the v8 corpus. No
+#      warm start from v7 weights and no Net Widening (v8 is non-additive).
+#   2) the two v7 reference bots are gate opponents through the frozen v7
+#      featurizer (`featurizer: v7`), held out of the rollout, and OBSERVE-ONLY
+#      (`require: false`).
+#
+# WHY OBSERVE-ONLY. A fresh BC starts well below a co-trained champion. If the v7
+# bots were required, no promotion could fire until the learner beat them, and
+# promotion is the only thing that advances the play KL anchor
+# (reanchor_on_promote): the run would sit on its BC anchor (the 129-window
+# stall, docs/notes on the gate CI bug). Promotion therefore needs the run's own
+# champion and its own BC only; the v7 streams are scored every window into
+# promotion_gate.csv as the progress reading against the ship bar.
+#
+# The "bc" gate opponent and the first champion are written by the run itself
+# from the warm-started nets (_bc_opponent.pt, _champion.pt): no seeding step.
+#
+# LAUNCH outside the Claude app (WMI Win32_Process.Create), with THIS worktree's
+# src first on PYTHONPATH:
+#   python -m tichu_training.cli.train_cotrain --config configs\cotrain_v8.yaml
+# Never run alongside another heavy job (ADR-0034).
+#
+# READING IT. The ship bar (ADR-0046 point 10) is a separate paired, seat-swapped
+# A/B against the served export: ship if not worse (95% CI lower bound above
+# about -1 point per round). Gate streams are evidence, not the ship decision.
+
+resume: auto
+
+warm_start:
+  # All four from the v8 corpus (D:\tichu\data\materialised_full_v8).
+  play:     C:\workbench\tichu\data\runs\bc_full_corpus_v8_memmap\checkpoints\step_000001.bin
+  schupfen: C:\workbench\tichu\data\runs\schupfen_full_corpus_v8_resid\checkpoints\schupfen_final.bin
+  tichu:    C:\workbench\tichu\data\runs\calls_full_corpus_v8_tichu_resid\checkpoints\tichu_final.bin
+  grand:    C:\workbench\tichu\data\runs\calls_full_corpus_v8_grand\checkpoints\grand_final.bin
+
+run_dir: C:\workbench\tichu\data\runs\cotrain_v8
+
+promotion_gate:
+  enabled:             true
+  greedy:              true      # margin source = greedy mini-tournament (deployed MLAgent)
+  greedy_n_deals:      4096      # deals/opponent/window => 8192 seat-swapped obs/opp
+  greedy_every:        128
+  greedy_workers:      10
+  threshold:           0.0
+  bootstrap_iters:     1000
+  reanchor_on_promote: true
+  also_beat_bc:        true      # "bc" = the v8 BC stack this run starts from
+  paired:              true      # seat-swap cluster bootstrap
+  pooled:              true
+  pool_windows:        10
+  extra_opponents:
+    # The SERVED export (v7 gated, iter 15360). The ship bar.
+    - name: iter15360
+      path: C:\workbench\tichu\data\runs\cotrain_v7_gated\iter15360_opponent.pt
+      featurizer: v7
+      require: false
+      rollout: false
+    # The strongest v7 net: the v7 gated champion (iter 34304). The Interrupt
+    # Cotrain run started from it and never promoted past it.
+    - name: iter34304
+      path: C:\workbench\tichu\data\interrupt_v7\warm\source_opponent.pt
+      featurizer: v7
+      require: false
+      rollout: false
+
+model:         { skill_dim: 64, trunk_hidden: 1024, trunk_depth: 4, trunk_out_dim: 512, head_hidden: 256, use_legal_mask: true }
+schupfen_model: { skill_dim: 64, hidden: 512, depth: 4, residual: true }
+call_model:     { skill_dim: 64, hidden: 512, depth: 4, residual: true }   # tichu
+grand_model:    { skill_dim: 64, hidden: 256 }                              # grand
+
+# Perfect-Info Critic, fresh. Warm-up iters cover it.
+critic: { hidden: 1024, depth: 3, warmup_iters: 20, warmup_epochs: 3 }
+perfect_info: true
+
+update_device: cuda
+rollout_workers: 10
+
+league:
+  enabled:        false
+  snapshot_every: 50
+  max_snapshots:  3
+
+cotrain_wish: true
+
+kl:
+  play:     { coef: 1.0, target: 0.12,  factor: 2.0 }
+  # From-BC schedule of cotrain_v7_gated: tight at first, loosened over 2000 iters.
+  schupfen: { coef: 1.0, target: 0.008, factor: 2.0, target_final: 0.025, anneal_start: 750, anneal_iters: 2000 }
+  tichu:    { coef: 1.0, target: 0.02,  factor: 2.0 }
+  grand:    { coef: 1.0, target: 0.008, factor: 1.5 }
+  wish:     { coef: 1.0, target: 0.008, factor: 2.0 }
+
+entropy: { play: 0.01, schupfen: 0.01, tichu: 0.01, grand: 0.01, wish: 0.01 }
+
+snapshot_every: 25
+
+eval:
+  starting_position_pool: C:\workbench\tichu\data\full_position_pool_s0_n20000.parquet
+  n_deals:        4000
+  bootstrap_iters: 1000
+  seed:           0
+  workers:        8       # do NOT run while training is using the CPU (OOM, ADR-0034)
+  master:                 # out-of-loop check_cotrain target = the SERVED export (v7)
+    featurizer:      v7
+    checkpoint_path: C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\policy.pt
+    schupfen_path:   C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\schupfen.pt
+    tichu_call_path: C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\tichu_call.pt
+    grand_call_path: C:\workbench\tichu\data\runs\cotrain_v7_gated\export\iter_15360\grand_tichu_call.pt
+
+ppo:
+  iterations:         100000   # ceiling; resume continues
+  positions_per_iter: 512
+  pool_seed:          0
+  gamma:              1.0
+  lam:                1.0    # at lam=1 the advantage is R - V(s): Bomb Window steps cost no
+                             # credit dilution (ADR-0045 Consequences).
+  clip_eps:           0.1
+  vf_coef:            0.5
+  ppo_epochs:         3
+  policy_lr:          1.0e-4
+  critic_lr:          1.0e-3
+  skill_decile:       9
+  learner_team:       0
+  pbrs:
+    enabled:   true
+    potential: banked_points

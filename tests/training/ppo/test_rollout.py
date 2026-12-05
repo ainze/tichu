@@ -335,6 +335,23 @@ def test_grand_asked_in_seat_order_and_never_over_partners_grand():
     assert [s.decision_type for s in by_seat[2].steps].count("grand") == 0
 
 
+def test_grand_decision_state_has_the_asked_seat_to_act():
+    """ADR-0046 point 2: the Grand Tichu decision is featurized with Seat To
+    Act = "me" — the rollout no longer pins `current_player` to 0."""
+    seen: list = []
+
+    class SpyPolicy(AlwaysGrandPolicy):
+        def act_call_batch(self, kind, decisions):
+            if kind == "grand":
+                seen.extend((seat, ps.player, ps.public.current_player,
+                             gs.public.current_player) for seat, ps, gs in decisions)
+            return [CallChoice(called=False, logprob=0.0, value=0.0) for _ in decisions]
+
+    pos = generate_full_position_pool(seed=0, n=1)[0]
+    collect_rollout([pos], SpyPolicy(), opponent_policy=SpyPolicy(), learner_team=0)
+    assert seen == [(s, s, s, s) for s in range(4)]
+
+
 def test_outcome_matches_trusted_runner_with_a_tichu_caller():
     # ADR-0034 parity gate: the full-stack collector, driven by the same agents as
     # the trusted `play_full_round`, must reach the same Round outcome even with a

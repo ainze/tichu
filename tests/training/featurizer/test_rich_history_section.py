@@ -102,7 +102,7 @@ def test_the_block_is_identically_zero_at_schupfen_and_grand_tichu():
     approximately.
     """
     from tichu_engine.state import deal_for_schupfen
-    from tichu_training.featurizer import V6_FEATURIZER_OUTPUT_DIM
+    from tichu_training.featurizer import RICH_HISTORY_SECTIONS
 
     state = deal_for_schupfen(seed=7)
     assert state.public.rich_history == RichHistory(), (
@@ -110,6 +110,9 @@ def test_the_block_is_identically_zero_at_schupfen_and_grand_tichu():
     )
     for seat in range(4):
         vec = featurize(state.private_view(seat))
-        tail = vec[V6_FEATURIZER_OUTPUT_DIM:]
-        assert tail.shape == (233,)
-        assert not tail.any(), f"seat {seat} has a non-zero rich block at Schupfen"
+        block = np.concatenate([
+            vec[SECTION_OFFSETS[n]:SECTION_OFFSETS[n] + SECTION_DIMS[n]]
+            for n in RICH_HISTORY_SECTIONS
+        ])
+        assert block.shape == (233,)
+        assert not block.any(), f"seat {seat} has a non-zero rich block at Schupfen"

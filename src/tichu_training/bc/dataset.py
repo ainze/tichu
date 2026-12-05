@@ -303,7 +303,7 @@ class ParquetBCDataset(Iterable[BCExample]):
         from tichu_training.bsw.archive import iter_archive
         from tichu_training.bsw.parser import parse_tch
         from tichu_training.bsw.records import game_team_totals
-        from tichu_training.bsw.replay import replay_round
+        from tichu_training.bsw.replay import replay_game
         from tichu_training.action_space import bc_target_for_concrete, legal_mask
         from tichu_training.featurizer import featurize
         from tichu_engine.state import DragonGivePending
@@ -321,10 +321,8 @@ class ParquetBCDataset(Iterable[BCExample]):
             # the row's acting player's seat. None for an Incomplete Session.
             team_totals = game_team_totals(game)
             valid_rounds = self._manifest[stem]
-            for parsed_round in game.rounds:
-                if parsed_round.round_index not in valid_rounds:
-                    continue
-                replay = replay_round(parsed_round)
+            for parsed_round, _start, replay in replay_game(
+                    game, only_rounds=valid_rounds):
                 if replay.final_state is None:
                     continue  # round failed to replay — manifest disagrees, skip
                 team_outcome = float(

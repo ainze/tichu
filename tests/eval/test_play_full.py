@@ -118,6 +118,23 @@ def test_grand_is_asked_in_seat_order_with_earlier_callers_visible():
     assert log == [(0, set()), (1, {0}), (2, {0, 1}), (3, {0, 1, 2})]
 
 
+def test_grand_decision_state_has_the_asked_seat_to_act():
+    """ADR-0046 point 2: at the Grand Tichu decision the Seat To Act is "me",
+    so every seat is asked on a state whose `current_player` is itself (the
+    v7-era pin to seat 0 is gone)."""
+    seen: list = []
+
+    class SpySeat(RuleAgent):
+        def should_call(self, private_state, kind):
+            if kind == "grand":
+                seen.append((private_state.player, private_state.public.current_player))
+            return False
+
+    start = deal_for_schupfen(seed=2)
+    play_full_round(tuple(SpySeat() for _ in range(4)), start, _grand_prefixes(start))
+    assert seen == [(0, 0), (1, 1), (2, 2), (3, 3)]
+
+
 def test_grand_caller_is_not_also_charged_for_tichu():
     start = deal_for_schupfen(seed=3)
     prefixes = _grand_prefixes(start)

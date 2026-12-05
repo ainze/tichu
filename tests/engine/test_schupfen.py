@@ -189,3 +189,72 @@ def test_schupfen_start_state_matches_what_the_engine_actually_produces():
         state, _, _, _ = step(state, SchupfenPass(
             to_next=hand[0], to_partner=hand[1], to_previous=hand[2],
         ))
+
+
+# ---- v8 (ADR-0046, #102): self-only schupfen_given ----
+
+def _submit_distinct_schupfens(state):
+    """Each seat passes hand[0..2] as (to_next, to_partner, to_previous); returns
+    the final state and each seat's literal submission."""
+    sent: dict[int, tuple] = {}
+    for _ in range(4):
+        current = state.public.current_player
+        hand = sorted(state.hands[current], key=card_to_id)
+        sent[current] = (hand[0], hand[1], hand[2])
+        state, _, _, _ = step(
+            state, SchupfenPass(to_next=hand[0], to_partner=hand[1], to_previous=hand[2])
+        )
+    return state, sent
+
+
+def test_private_view_schupfen_given_is_none_before_the_exchange():
+    state = deal_for_schupfen(seed=0)
+    for _ in range(3):  # three of four seats submitted: exchange not yet resolved
+        assert all(state.private_view(r).schupfen_given == (None, None, None) for r in range(4))
+        current = state.public.current_player
+        hand = list(state.hands[current])
+        state, _, _, _ = step(
+            state, SchupfenPass(to_next=hand[0], to_partner=hand[1], to_previous=hand[2])
+        )
+    assert all(state.private_view(r).schupfen_given == (None, None, None) for r in range(4))
+
+
+def test_private_view_schupfen_given_matches_the_seats_own_submission():
+    """After the exchange, seat r sees exactly the three cards it passed, ordered
+    [to_next, to_partner, to_previous]."""
+    state, sent = _submit_distinct_schupfens(deal_for_schupfen(seed=3))
+    for r in range(4):
+        assert state.private_view(r).schupfen_given == sent[r]
+
+
+def test_schupfen_given_mirrors_the_receivers_schupfen_received():
+    """given[to_X] of seat r is the card seat X reports receiving from r:
+    next seat sees it as from_previous, partner as from_partner, previous seat
+    as from_next."""
+    state, _ = _submit_distinct_schupfens(deal_for_schupfen(seed=7))
+    for r in range(4):
+        given = state.private_view(r).schupfen_given
+        assert given[0] == state.private_view((r + 1) % 4).schupfen_received[2]
+        assert given[1] == state.private_view((r + 2) % 4).schupfen_received[1]
+        assert given[2] == state.private_view((r + 3) % 4).schupfen_received[0]
+
+
+def test_schupfen_given_persists_after_given_cards_are_played():
+    """Given cards leave the giver's hand at the exchange and may later be played
+    by the receiver; the giver's view must keep them for the whole round."""
+    state, sent = _submit_distinct_schupfens(deal_for_schupfen(seed=0))
+    given_cards = {c for cards in sent.values() for c in cards}
+    played_a_given_card = False
+    for _ in range(500):
+        actions = list(legal_actions(state))
+        if not actions:
+            break
+        state, _, done, _ = step(state, actions[-1])
+        if done:
+            break
+        held = set().union(*state.hands)
+        if given_cards - held:
+            played_a_given_card = True
+        for r in range(4):
+            assert state.private_view(r).schupfen_given == sent[r]
+    assert played_a_given_card

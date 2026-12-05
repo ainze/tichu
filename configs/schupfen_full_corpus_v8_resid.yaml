@@ -1,0 +1,22 @@
+# Schupfen Network (residual 512x4), full v8 corpus.
+# Featurizer v8 (ADR-0046), bundle on D:. Arch and hyperparameters copied
+# unchanged from schupfen_full_corpus_v6_resid.yaml; it matches the v7 lineage (cotrain_v7_gated.yaml).
+# Run from the worktree with its src first on PYTHONPATH.
+dataset: memmap
+dataset_kwargs:
+  data_dir: D:\tichu\data\materialised_full_v8\schupfen
+
+model:
+  hidden: 512
+  depth: 4
+  residual: true
+  skill_dim: 64
+
+learning_rate: 3.0e-4
+batch_size: 1024
+epochs: 4
+seed: 0
+
+shuffle: true
+
+val_frac: 0.05

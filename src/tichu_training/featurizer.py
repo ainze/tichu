@@ -1,4 +1,4 @@
-"""Featurizer (v6): PrivateState → fixed-shape float32 ndarray.
+"""Featurizer (v8): PrivateState → fixed-shape float32 ndarray.
 
 Pure function. No I/O, no globals, no hash-seed-sensitive ordering. Output
 shape is `(FEATURIZER_OUTPUT_DIM,)` for every legal PrivateState (including
@@ -9,6 +9,18 @@ uses a 50-dim union-of-fields layout
 (`intent_kind[8] + primary_rank[15] + secondary_rank[13] + length[13]
 + phoenix_used[1]`) — see `TRICK_TOP_COMBO_SUBFIELDS` and
 [ADR-0017](../../docs/adr/0017-featurizer-v4-compact-trick-top-combo.md).
+
+v8 over v7 (ADR-0046): non-additive, **Seat-Relative Encoding**. Every per-seat
+section is ordered from the acting seat's point of view (me, next, partner,
+previous; teams as mine, theirs), so rotating all four seats of a PrivateState
+leaves the Feature Vector unchanged. `current_player` becomes the relative
+**Seat To Act** (`seat_to_act`): "me" on an ordinary turn and at the Grand Tichu
+decision, another seat in a Bomb Window poll. `declined_top`, `lead_summary` and
+`pass_pressure` are dropped — each is a deterministic function of `declined_ctx`,
+`lead_profile` and `pressure_profile`. 824 → 797. `schupfen_given[3][56]` (the
+three cards the acting seat passed, #102) follows `schupfen_received`: 797 → 965.
+No prefix of a v8 vector
+reproduces a v6 or v7 one; v7 Checkpoints play through `featurizer_v7_frozen`.
 
 v4 over v3: replaces the 1,809-dim one-hot over the v1 Action Space with
 a 50-dim compact encoding. 1,223 of the 1,809 v3 slots were phoenix-
@@ -40,7 +52,15 @@ from tichu_training.action_space import (
 )
 
 
-FEATURIZER_VERSION: str = "v7"
+FEATURIZER_VERSION: str = "v8"
+
+# v8 (ADR-0046): Seat-Relative Encoding of the eight v4-era absolute-seat
+# sections, `current_player` -> relative `seat_to_act`, and the 27-dim bounded
+# cleanup (`declined_top`, `lead_summary`, `pass_pressure`). 824 -> 797. Plus
+# `schupfen_given[3][56]` (#102, ADR-0046 point 4) after `schupfen_received`:
+# 797 -> 965.
+#
+# v7 (ADR-0044): + the Rich History Block (233 dims), appended to v6.
 
 # v6 (ADR-0038): drops aggregate `seen_cards[56]`, adds per-player
 # `played_by[4][56]` (relative-seat [self, next, partner, previous]), re-adds
@@ -74,26 +94,19 @@ SECTION_DIMS: dict[str, int] = {
     "tichu_callers": 4,
     "grand_tichu_callers": 4,
     "mahjong_wish": 15,
-    "current_player": 4,
+    "seat_to_act": 4,         # v8: relative one-hot of the seat to act
     "phase": 5,
     "trick_top_combo": sum(TRICK_TOP_COMBO_SUBFIELDS.values()),
     "trick_passes": 4,
     "trick_leader": 4,        # v6: who led the current trick, relative-seat
     "played_by": 4 * 56,      # v6: per-player provenance, relative-seat planes
     "schupfen_received": 3 * 56,  # v6: self-only, 3 give-directions × 56
-    "declined_top": 3 * 6,    # v6 (ADR-0028 B-core): 3 opp × 6 intent-types
-    "lead_summary": 3 * 2,    # v6 (ADR-0028 B-core): 3 opp × (tricks_led, low-lead)
-    "pass_pressure": 3 * 1,   # v6 (ADR-0028 B-core): 3 opp × pass-fraction
-    # ---- v7 (ADR-0044): the Rich History Block, 233 dims. -------------------
-    # APPEND-ONLY. Everything above is the v6 layout and `featurize(...)[:591]`
-    # must stay byte-identical to it — that invariant is what lets a v6
-    # Checkpoint (the served cpfix3328) act in a v7 rollout/gate behind a
-    # v6-View Prefix slice, and what makes the v6-equivalent control arm
-    # provable. Never insert or reorder above this line; pinned by
-    # tests/training/featurizer/test_v7_additive_prefix.py.
-    #
-    # The first nine supersede the three B-core sections above (kept: dropping
-    # them would cost the prefix, which is worth far more than 27 dims). Laid
+    "schupfen_given": 3 * 56,     # v8 (#102): self-only, [to_next, to_partner, to_previous] × 56
+    # ---- The Rich History Block (v7, ADR-0044), 233 dims. --------------------
+    # v8 (ADR-0046) ends the v7 append-only rule: the v6 B-core sections that
+    # used to sit here (`declined_top`, `lead_summary`, `pass_pressure`) are
+    # dropped because the channels below carry them exactly (proved in
+    # tests/training/featurizer/test_featurize_v8.py). Laid
     # out per-CHANNEL (3 opp × k), matching the v6 convention — `rich_history`'s
     # own per-opponent interleaving is a pure input permutation a dense trunk
     # cannot distinguish, so house layout wins.
@@ -110,17 +123,15 @@ SECTION_DIMS: dict[str, int] = {
 }
 FEATURIZER_OUTPUT_DIM: int = sum(SECTION_DIMS.values())
 
-# v7 (ADR-0044). The v6 contract, frozen as a constant: `featurize(...)[:V6_DIM]`
-# is byte-identical to a v6 Feature Vector. Read by the v6-View Prefix slice that
-# keeps v6 Checkpoints (the served cpfix3328) playable inside a v7 process.
-V6_FEATURIZER_OUTPUT_DIM: int = 591
-_RICH_HISTORY_SECTIONS: tuple[str, ...] = (
+assert FEATURIZER_OUTPUT_DIM == 965
+
+# The Rich History Block (ADR-0044): the per-opponent, round-long channels. All
+# zero at the Grand Tichu and Schupfen Decisions (nothing has been played yet).
+RICH_HISTORY_SECTIONS: tuple[str, ...] = (
     "declined_ctx", "declined_count", "declined_len", "declined_bomb",
     "declined_stakes", "wish_void", "wish_soft", "lead_profile",
     "pressure_profile", "card_play_time",
 )
-_RICH_HISTORY_DIM: int = sum(SECTION_DIMS[s] for s in _RICH_HISTORY_SECTIONS)
-assert FEATURIZER_OUTPUT_DIM == V6_FEATURIZER_OUTPUT_DIM + _RICH_HISTORY_DIM
 
 # v6 (ADR-0028 B-core): fixed cap to normalise a per-opponent tricks-led count
 # into [0, 1]. A Round has at most a handful of tricks per seat in practice;
@@ -143,20 +154,21 @@ def _compute_section_offsets() -> dict[str, int]:
 SECTION_OFFSETS: dict[str, int] = _compute_section_offsets()
 
 
-def mask_self_tichu_call(features: np.ndarray, seat: int) -> None:
-    """Zero `seat`'s own bit in the `tichu_callers` section, in-place.
+def mask_self_tichu_call(features: np.ndarray) -> None:
+    """Zero the acting seat's own bit in the `tichu_callers` section, in-place.
 
     Required when the features feed a *Tichu-call classifier*: the seat
     decides whether to call before its first card play, but engine state
     at the seat's first non-Pass Play (the call-classifier featurise
     moment, per ADR-0018) already reflects that decision in
-    `pub.tichu_callers`. Without masking, slot `tichu_callers[seat]`
-    *is* the label → trivial 100% accuracy. The other three seats' bits
-    stay set: they are legitimate public context (opponents' calls).
+    `pub.tichu_callers`. Without masking, the own bit *is* the label →
+    trivial 100% accuracy. The other three seats' bits stay set: they are
+    legitimate public context (partner's and opponents' calls).
+
+    v8 (ADR-0046): sections are seat-relative, so the own bit is always
+    relative slot 0 ("me") — no seat argument.
     """
-    if not 0 <= seat < 4:
-        raise ValueError(f"seat must be in 0..3, got {seat}")
-    features[SECTION_OFFSETS["tichu_callers"] + seat] = 0.0
+    features[SECTION_OFFSETS["tichu_callers"]] = 0.0
 
 
 # Sections whose `featurize()` output is a continuous ratio (negatives
@@ -171,8 +183,6 @@ def mask_self_tichu_call(features: np.ndarray, seat: int) -> None:
 CONTINUOUS_SECTIONS: frozenset[str] = frozenset(
     {
         "hand_sizes", "team_scores", "round_points",
-        # v6 (ADR-0028 B-core): normalised ratios, not 0/1 indicators.
-        "declined_top", "lead_summary", "pass_pressure",
         # v7 (ADR-0044): the Rich History Block is mostly normalised ratios.
         # 155 continuous dims here; the two wish channels are the only 0/1
         # indicators in the block (78 dims) and stay bit-packable. This split
@@ -263,45 +273,54 @@ def featurize(private_state: PrivateState) -> np.ndarray:
     out = np.zeros(FEATURIZER_OUTPUT_DIM, dtype=np.float32)
     cursor = 0
     pub: PublicState = private_state.public
+    me = private_state.player
+
+    def rel(seat: int) -> int:
+        """Seat-Relative slot (ADR-0046): 0 me, 1 next, 2 partner, 3 previous."""
+        return (seat - me) % 4
 
     # 1. Own hand (56 dims).
     for card in private_state.hand:
         out[cursor + _card_slot(card)] = 1.0
     cursor += SECTION_DIMS["own_hand"]
 
-    # 2. Hand sizes / 14.
-    for i in range(4):
-        out[cursor + i] = pub.hand_sizes[i] / 14.0
+    # 2. Hand sizes / 14, seat-relative.
+    for seat in range(4):
+        out[cursor + rel(seat)] = pub.hand_sizes[seat] / 14.0
     cursor += SECTION_DIMS["hand_sizes"]
 
-    # 3. Team scores / 1000.
-    out[cursor] = pub.scores[0] / 1000.0
-    out[cursor + 1] = pub.scores[1] / 1000.0
+    # 3. Team scores / 1000, (mine, theirs). Team = seat % 2. The game score
+    # at ROUND START (#104): the engine adds banked trick points to `scores`
+    # mid-round, which `round_points` already carries — strip them so the
+    # section is constant for the whole round.
+    start = pub.scores_at_round_start
+    out[cursor] = start[me % 2] / 1000.0
+    out[cursor + 1] = start[1 - me % 2] / 1000.0
     cursor += SECTION_DIMS["team_scores"]
 
-    # 4. Round points / 100.
-    for i in range(4):
-        out[cursor + i] = pub.round_points_by_player[i] / 100.0
+    # 4. Round points / 100, seat-relative.
+    for seat in range(4):
+        out[cursor + rel(seat)] = pub.round_points_by_player[seat] / 100.0
     cursor += SECTION_DIMS["round_points"]
 
-    # 5. Out-order one-hot: 4 slots × 4 seats. Each slot encodes who finished in that position.
+    # 5. Out-order one-hot: 4 finishing positions × 4 relative seats.
     for i in range(4):
         if i < len(pub.out_order):
             seat = pub.out_order[i]
             if 0 <= seat < 4:
-                out[cursor + i * 4 + seat] = 1.0
+                out[cursor + i * 4 + rel(seat)] = 1.0
     cursor += SECTION_DIMS["out_order"]
 
-    # 6. Tichu callers.
+    # 6. Tichu callers, seat-relative.
     for seat in pub.tichu_callers:
         if 0 <= seat < 4:
-            out[cursor + seat] = 1.0
+            out[cursor + rel(seat)] = 1.0
     cursor += SECTION_DIMS["tichu_callers"]
 
-    # 7. Grand Tichu callers.
+    # 7. Grand Tichu callers, seat-relative.
     for seat in pub.grand_tichu_callers:
         if 0 <= seat < 4:
-            out[cursor + seat] = 1.0
+            out[cursor + rel(seat)] = 1.0
     cursor += SECTION_DIMS["grand_tichu_callers"]
 
     # 8. Mahjong wish: ranks 2..14 = 13 dims, slot 13 = "no wish active", slot 14 = "wish fulfilled / N/A".
@@ -314,10 +333,11 @@ def featurize(private_state: PrivateState) -> np.ndarray:
         out[cursor + 14] = 1.0
     cursor += SECTION_DIMS["mahjong_wish"]
 
-    # 9. Current player one-hot.
+    # 9. Seat To Act (v8, ADR-0046): relative one-hot of `current_player`.
+    # "me" on an ordinary turn; the turn holder in a Bomb Window poll.
     if 0 <= pub.current_player < 4:
-        out[cursor + pub.current_player] = 1.0
-    cursor += SECTION_DIMS["current_player"]
+        out[cursor + rel(pub.current_player)] = 1.0
+    cursor += SECTION_DIMS["seat_to_act"]
 
     # 10. Phase one-hot.
     phase_idx = _phase_index(pub)
@@ -330,10 +350,10 @@ def featurize(private_state: PrivateState) -> np.ndarray:
         _emit_trick_top_combo(out, cursor, top)
     cursor += SECTION_DIMS["trick_top_combo"]
 
-    # 12. Trick passes one-hot.
+    # 12. Trick passes, seat-relative multi-hot.
     for seat in pub.trick.passes:
         if 0 <= seat < 4:
-            out[cursor + seat] = 1.0
+            out[cursor + rel(seat)] = 1.0
     cursor += SECTION_DIMS["trick_passes"]
 
     # 13. Trick leader (v6): who led the current trick, in relative-seat order
@@ -360,34 +380,16 @@ def featurize(private_state: PrivateState) -> np.ndarray:
             out[cursor + direction * 56 + _card_slot(card)] = 1.0
     cursor += SECTION_DIMS["schupfen_received"]
 
-    # 16. declined_top (v6, ADR-0028 B-core): per opponent (relative-seat
-    # [next, partner, previous]) × 6 non-bomb intent types, the max primary
-    # rank that opponent declined to beat, normalised rank/14.
-    for rel in range(1, 4):  # next, partner, previous
-        seat = (private_state.player + rel) % 4
-        seat_declines = pub.declined_top_by_player[seat]
-        for t in range(6):
-            out[cursor + (rel - 1) * 6 + t] = seat_declines[t] / 14.0
-    cursor += SECTION_DIMS["declined_top"]
+    # 16. schupfen_given (v8, ADR-0046 point 4, #102): self-only — the three
+    # cards the acting seat passed, by relative give-direction [to_next,
+    # to_partner, to_previous]. Raw: set for the whole round, not cleared when a
+    # given card is played (`played_by` says that). All-zero before the exchange.
+    for direction, card in enumerate(private_state.schupfen_given):
+        if card is not None:
+            out[cursor + direction * 56 + _card_slot(card)] = 1.0
+    cursor += SECTION_DIMS["schupfen_given"]
 
-    # 17. lead_summary (v6, ADR-0028 B-core): per opponent (relative-seat),
-    # tricks_led / cap and lowest single-lead rank / 14.
-    for rel in range(1, 4):
-        seat = (private_state.player + rel) % 4
-        tricks_led, lowest_single = pub.lead_summary_by_player[seat]
-        out[cursor + (rel - 1) * 2] = tricks_led / LEAD_TRICKS_CAP
-        out[cursor + (rel - 1) * 2 + 1] = lowest_single / 14.0
-    cursor += SECTION_DIMS["lead_summary"]
-
-    # 18. pass_pressure (v6, ADR-0028 B-core): per opponent (relative-seat),
-    # fraction of that opponent's play decisions that were Passes.
-    for rel in range(1, 4):
-        seat = (private_state.player + rel) % 4
-        n_pass, n_dec = pub.pass_stats_by_player[seat]
-        out[cursor + (rel - 1)] = n_pass / n_dec if n_dec else 0.0
-    cursor += SECTION_DIMS["pass_pressure"]
-
-    # 19. The v7 Rich History Block (ADR-0044): a pure read-out of the engine's
+    # 17. The v7 Rich History Block (ADR-0044): a pure read-out of the engine's
     # accumulator, relative-seat ordered (next / partner / previous) and
     # normalised, with the raw values kept in engine state per the v6 convention.
     # Self is excluded — this is a per-OPPONENT projection.

@@ -224,3 +224,41 @@ def test_bundle_is_written_by_streaming_not_full_buffering(tmp_path, monkeypatch
         f"(pulled {state['games_pulled_at_first_example']}/{len(games)} games "
         "before the first example reached the writer)"
     )
+
+
+def test_consolidated_bundle_can_drop_forced_play_rows_like_the_legacy_path(tmp_path):
+    """`skip_forced_play` on the single-pass path must drop exactly the rows
+    the legacy `ParquetBCDataset(skip_forced_play=True)` drops (ADR-0044 §4),
+    so the full corpus can be materialised in ONE replay pass instead of two."""
+    legacy_parquet = tmp_path / "legacy_parquet"
+    stream_to_parquet(_sample_games(), legacy_parquet)
+    archive = tmp_path / "sample.zst"
+    _build_archive(_SAMPLES, archive)
+    legacy_ds = ParquetBCDataset(
+        legacy_parquet,
+        archive_path=archive,
+        expected_featurizer_version=FEATURIZER_VERSION,
+        expected_action_space_version=ACTION_SPACE_VERSION,
+        skip_forced_play=True,
+    )
+    legacy_bundle = tmp_path / "legacy_bundle"
+    materialise(legacy_ds, legacy_bundle)
+
+    with_forced = tmp_path / "with_forced"
+    stream_to_parquet(_sample_games(), tmp_path / "p1", bundle_dirs={"bc": with_forced})
+    consolidated_bundle = tmp_path / "consolidated_bundle"
+    stream_to_parquet(
+        _sample_games(), tmp_path / "p2",
+        bundle_dirs={"bc": consolidated_bundle}, skip_forced_play=True,
+    )
+
+    assert MemmapBCDataset(consolidated_bundle).total < MemmapBCDataset(with_forced).total
+    for t in TYPE_ORDER:
+        for suffix in ("feat_bits", "feat_cont", "legal_mask", "meta"):
+            name = f"{t}_{suffix}.dat"
+            assert (legacy_bundle / name).read_bytes() == (
+                consolidated_bundle / name
+            ).read_bytes(), f"{name} differs"
+    assert (legacy_bundle / "order.dat").read_bytes() == (
+        consolidated_bundle / "order.dat"
+    ).read_bytes()

@@ -599,12 +599,28 @@ A **Play** Decision with exactly **one legal Intent** (`legal_mask.sum() == 1`) 
 _Avoid_: singleton decision, trivial move, no-choice state.
 
 **v6-View Prefix**:
-`feats[:, :591]` — the slice of a v7 **Feature Vector** that reproduces a v6 one exactly, used to let a v6 **Checkpoint** act inside a v7 process. The cheap alternative to the `featurizer_v5_frozen.py` pattern, available only because v7 is additive.
+`feats[:, :591]` — the slice of a v7 **Feature Vector** that reproduces a v6 one exactly. It is the property that makes **Net Widening** function-preserving; in practice a v6 **Checkpoint** acts inside a v7 process as a widened net, and nothing slices the vector at run time. The cheap alternative to the `featurizer_v5_frozen.py` pattern, available only because v7 is additive — it ends at v8.
 _Avoid_: v6 compatibility mode, featurizer downgrade, backward-compatible featurizer.
 
 **Net Widening**:
 Warm-starting a v7-shaped net from a v6 **Checkpoint** by copying the v6 weights into the new first layer and **zero-initialising** the added input columns — **exactly** function-preserving at init, not approximately. Used for the **Call Networks** at v7, and held in reserve as the fallback route for warm-starting the co-train from `cpfix3328` itself. The cost is that zero-initialised columns carry no supervised signal, so a widened net must discover the new inputs from the RL gradient alone.
 _Avoid_: net2net, transfer, resize, upcast.
+
+### Featurizer v8 terms
+
+**Rule:** v8 is **not additive**. Every per-seat section is re-indexed, so no prefix of a v8 **Feature Vector** reproduces a v6 or v7 one, and neither the **v6-View Prefix** nor **Net Widening** can carry an older **Checkpoint** into a v8 process — an older Checkpoint acts there only through a frozen v7 featurizer. Proposed in the grilling session of 2026-11-14; see [ADR-0046](docs/adr/0046-featurizer-v8-non-additive-seat-relative.md).
+
+**Seat-Relative Encoding**:
+Every per-seat section of the **Feature Vector** is ordered from the acting seat's point of view — me, next, partner, previous — and team sections as mine, theirs. The net is never told which absolute seat it occupies, so rotating all four seats of a **PrivateState** leaves its Feature Vector unchanged. Partly true since v6; true of every section from v8.
+_Avoid_: rotation invariance (that is the property, not the encoding), canonical seat, seat normalisation.
+
+**Seat To Act**:
+The seat whose turn it is, expressed in **Seat-Relative Encoding** — "me" on an ordinary turn, another seat when the acting seat is being polled in a **Bomb Window**. Replaces the absolute current-player one-hot at v8. At the **Grand Tichu** decision it is always "me".
+_Avoid_: current player (the engine's absolute seat), turn flag, is-my-turn.
+
+**v8 Rider**:
+A change that leaves the **Feature Vector** layout alone but alters how training rows are built, and is therefore bundled into the v8 re-materialise and retrain. It does not bump the featurizer version on its own.
+_Avoid_: v8 feature, v8 section.
 
 ### Out-of-turn bomb terms
 

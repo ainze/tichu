@@ -162,14 +162,12 @@ def _call_examples_for_game(
         return out
     sample_weight = _sample_weight(stem, recency_cutoff, recency_weight)
 
-    if call_type == "tichu":
-        from tichu_training.bsw.replay import replay_round
+    if call_type == "grand_tichu":
+        from tichu_training.bsw.records import rounds_with_start_scores
 
-    for parsed_round in game.rounds:
-        if parsed_round.round_index not in valid_rounds:
-            continue
-
-        if call_type == "grand_tichu":
+        for parsed_round, start in rounds_with_start_scores(game):
+            if parsed_round.round_index not in valid_rounds:
+                continue
             out.extend(grand_tichu_examples_for_round(
                 parsed_round,
                 skill_lookup=skill_lookup,
@@ -177,17 +175,19 @@ def _call_examples_for_game(
                 sample_weight=sample_weight,
                 game_id=stem,
                 round_id=parsed_round.round_index,
+                start_scores=start,
             ))
-            continue
+        return out
 
-        # Tichu: featurise at each seat's first non-Pass Play state (ADR-0018).
-        # Early-stop once all four seats have made a first non-Pass Play — the
-        # rest of the round is unused, and the per-step legal-action
-        # enumeration is the dominant replay cost. The consolidated parse pass
-        # instead reuses its full replay (see call_emit.tichu_examples_for_round).
-        replay = replay_round(
-            parsed_round, early_stop=_all_seats_have_first_play,
-        )
+    from tichu_training.bsw.replay import replay_game
+
+    # Tichu: featurise at each seat's first non-Pass Play state (ADR-0018).
+    # Early-stop once all four seats have made a first non-Pass Play — the
+    # rest of the round is unused, and the per-step legal-action
+    # enumeration is the dominant replay cost. The consolidated parse pass
+    # instead reuses its full replay (see call_emit.tichu_examples_for_round).
+    for parsed_round, _start, replay in replay_game(
+            game, only_rounds=valid_rounds, early_stop=_all_seats_have_first_play):
         if replay.final_state is None:
             continue  # round failed replay; manifest disagrees, skip
         out.extend(tichu_examples_for_round(

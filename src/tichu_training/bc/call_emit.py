@@ -21,7 +21,37 @@ small for the in-flight Tichu train/val-split work.
 
 from __future__ import annotations
 
+import random
+
 from tichu_training.bc.call_training import CallExample
+from tichu_training.bsw.records import grand_caller_order
+
+
+def visible_grand_callers(
+    order: tuple[int, ...], seat: int, *, game_id: str, round_index: int,
+) -> frozenset[int]:
+    """The Grand Tichu callers `seat` sees at its own Grand Tichu decision
+    (#103), given the round's de-duplicated caller `order`.
+
+    * A **caller** sees the callers listed before its own line.
+    * A **non-caller** has no line, so its decision time is unknown. It is
+      placed at a uniformly random slot among the k+1 positions of the k-caller
+      order and sees the callers before that slot. The slot is seeded from
+      (game_id, round_index, seat), so rows are reproducible.
+
+    Why not "a non-caller sees ALL callers": it makes what a row sees depend on
+    its label. Non-callers would always see every caller, callers only the
+    earlier ones, so a visible caller would predict "decline" even when no seat
+    reacts to anyone. In a seeded null simulation (independent calls at p=0.08,
+    random log order) that rule gave P(call | opponent call visible) = 0.042 vs
+    0.087 otherwise, a fabricated opponent-call effect. The random slot gives
+    0.080 vs 0.080. Under a real effect the random slot can only attenuate it
+    (some non-callers are shown fewer callers than they actually saw); it never
+    invents one."""
+    if seat in order:
+        return frozenset(order[:order.index(seat)])
+    rng = random.Random(f"grand-slot:{game_id}:{round_index}:{seat}")
+    return frozenset(order[:rng.randint(0, len(order))])
 
 
 def grand_tichu_examples_for_round(
@@ -32,26 +62,33 @@ def grand_tichu_examples_for_round(
     sample_weight: float,
     game_id: str = "",
     round_id: int = 0,
+    start_scores: tuple[int, int] = (0, 0),
 ) -> list[CallExample]:
     """One CallExample per seat at the synthetic deal-time (8-card) state.
 
-    `current_player=0` is arbitrary — no engine step runs against this state;
-    the featurizer reads PrivateState fields directly. `game_id`/`round_id`
-    flow onto each example (game-level split key + bundle provenance)."""
-    from tichu_engine.state import GameState, PublicState, Trick
+    `current_player` is the seat being featurized: at v8 the Seat To Act at
+    the Grand Tichu decision is "me" (ADR-0046 point 2), matching the rollout
+    and `play_full_round`. `game_id`/`round_id` flow onto each example
+    (game-level split key + bundle provenance). `start_scores` is the game
+    score at the start of the round (#104).
+
+    `grand_tichu_callers` is the callers this seat saw before deciding, per
+    `visible_grand_callers` (#103): earlier lines for a caller, a seeded random
+    slot for a non-caller. Never the seat's own call (that is the label)."""
+    from tichu_engine.state import grand_tichu_decision_state
     from tichu_training.featurizer import featurize
 
-    public = PublicState(
-        current_player=0,
-        hand_sizes=(8, 8, 8, 8),
-        scores=(0, 0),
-        trick=Trick.empty(),
-        pending_decision=None,
-    )
-    state = GameState(hands=parsed_round.pre_deal_hands, public=public)
     callers = parsed_round.grand_tichu_callers
+    order = grand_caller_order(parsed_round)
     out: list[CallExample] = []
     for seat in range(4):
+        state = grand_tichu_decision_state(
+            parsed_round.pre_deal_hands, seat,
+            grand_tichu_callers=visible_grand_callers(
+                order, seat, game_id=game_id, round_index=parsed_round.round_index,
+            ),
+            start_scores=start_scores,
+        )
         private = state.private_view(seat)
         features = featurize(private)
         handle = parsed_round.handles[seat]
@@ -109,8 +146,8 @@ def tichu_examples_for_round(
         # seat's own call (the regular Tichu window closes when the seat plays
         # its first card). Slot `tichu_callers[seat]` IS the label — mask it
         # out or the classifier trivially solves the task. (Ported from main's
-        # label-leak fix; PR #27.)
-        mask_self_tichu_call(features, seat)
+        # label-leak fix; PR #27.) At v8 the own bit is relative slot 0.
+        mask_self_tichu_call(features)
         handle = parsed_round.handles[seat]
         skill = skill_lookup.get(handle, neutral_decile)
         if skill is None:  # nullable lookup (consolidated pass); default neutral

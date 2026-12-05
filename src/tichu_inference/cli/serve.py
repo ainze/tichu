@@ -8,6 +8,9 @@ integration tests can drive the app via `TestClient` instead.
 It stays OFF until the client sends `public.rich_history`, because the codec
 decodes a missing accumulator to zeros — so an out-of-date client degrades the
 policy's input silently, with nothing in any metric to show it.
+
+`--require-v8` is the same switch for `private_state.schupfen_given` (ADR-0046,
+#102); it only ever rejects requests made after the Schupfen exchange.
 """
 
 import argparse
@@ -51,6 +54,13 @@ def main(argv: list[str] | None = None) -> int:
                         "which degrades play with nothing in any metric to show it. "
                         "Turn this on as soon as the client sends the block. Can "
                         "also be set as `require_v7: true` in the config.")
+    p.add_argument("--require-v8", action="store_true",
+                   help="Reject /act and /call payloads made after the Schupfen "
+                        "exchange whose private state omits `schupfen_given` (v8 "
+                        "section, ADR-0046 / #102). Off by default; pre-exchange "
+                        "requests are never rejected. Turn on once the client "
+                        "sends the field. Can also be set as `require_v8: true` "
+                        "in the config.")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -74,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
     # switch exists to prevent.
     if args.require_v7:
         config["require_v7"] = True
+    if args.require_v8:
+        config["require_v8"] = True
 
     app = build_app_for_config(config)
     if args.no_serve:

@@ -54,9 +54,11 @@ def test_emit_branches_adds_positive_advantage_alternative_rows():
     # must NOT become rows — pushing down already-low-probability actions is the
     # unbounded burn-down that NaN'd vine v2's first run (play KL 0.01 -> 0.158,
     # then exp-overflow in the ratio).
+    # n_games=4: with 2 games, whether a positive-advantage alternative exists is
+    # a property of the random init, which moves with the input width (965 at v8).
     models = _models()
-    chosen_only = _rows(models)
-    rows = _rows(models, emit_branches=True)
+    chosen_only = _rows(models, n_games=4)
+    rows = _rows(models, n_games=4, emit_branches=True)
     assert len(rows) > len(chosen_only)  # some better-than-baseline alts exist
     for r in rows:
         assert bool(r["mask"][r["action"]])

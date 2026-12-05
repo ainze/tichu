@@ -25,10 +25,18 @@ _WORKER: dict = {}
 def save_rollout_weights(path: str, models: dict, critic) -> None:
     """Write the current learner weights (four nets + shared critic) the workers
     load each iteration. Small (tens of MB), overwritten per iteration, read by all
-    workers (OS file cache), so no large tensors cross the pool boundary."""
+    workers (OS file cache), so no large tensors cross the pool boundary.
+
+    The file is stamped with this run's featurizer version (ADR-0046 point 9):
+    the same format is every league / gate opponent file, and those are checked
+    against the run's version at load (`opponent_files.load_opponent_weights`)."""
+    from tichu_training.featurizer import FEATURIZER_VERSION
+    from tichu_training.ppo.opponent_files import STAMP_KEY
+
     torch.save(
         {"models": {k: m.state_dict() for k, m in models.items()},
-         "critic": critic.state_dict()},
+         "critic": critic.state_dict(),
+         STAMP_KEY: FEATURIZER_VERSION},
         path,
     )
 
@@ -67,9 +75,12 @@ def _league_opponent(opp_weights_path: str, *, skill_decile, seed: int, train_wi
     reuse the learner's. When the run co-trains the wish, the opponent wishes via its
     own head too — its snapshot's full policy, matching how the eval master plays."""
     from tichu_training.ppo.cotrain import BatchedCoTrainPolicy
+    from tichu_training.ppo.opponent_files import load_opponent_weights
 
     opp = _opponent_models()
-    opp_state = torch.load(opp_weights_path, map_location="cpu", weights_only=False)
+    # The batched policy featurizes with the live featurizer, so only a file of
+    # this run's version may play here (ADR-0046 point 9: pre-v8 is gate-only).
+    opp_state = load_opponent_weights(opp_weights_path)
     for key, module in opp.items():
         module.load_state_dict(opp_state["models"][key])
     return BatchedCoTrainPolicy(

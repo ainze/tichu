@@ -1,0 +1,46 @@
+# BC on the full v8 corpus (ADR-0046): Featurizer v8, 965 dims, Seat-Relative
+# Encoding, game score in team_scores, schupfen_given. Same recipe as
+# bc_full_corpus_v7_memmap.yaml — only the bundle changes — so a difference from
+# the v7 BC is attributable to the Feature Vector and the rider rows.
+#
+# Prereq: the v8 bundle, materialised 2026-11-29 with --skip-forced-play
+# (756,790,988 play / 21,496,993 wish / 19,903,608 dragon rows). See #115.
+#
+# MUST run with this checkout's src first on PYTHONPATH — an editable install
+# can point at another worktree, which would fail the bundle's manifest pin:
+#   $env:PYTHONPATH = "<checkout>\src"
+#   python -c "import tichu_training.featurizer as f; print(f.FEATURIZER_VERSION, f.FEATURIZER_OUTPUT_DIM)"   # v8 965
+#
+# Use:
+#   python -m tichu_training.cli.train_bc `
+#     --config  configs\bc_full_corpus_v8_memmap.yaml `
+#     --run-dir C:\workbench\tichu\data\runs\bc_full_corpus_v8_memmap `
+#     --device  cuda -v
+
+dataset: memmap
+dataset_kwargs:
+  data_dir: D:\tichu\data\materialised_full_v8\bc
+
+model:
+  trunk_hidden: 1024
+  trunk_depth: 4
+  trunk_out_dim: 512
+  skill_dim: 64
+  head_hidden: 256
+  use_legal_mask: true
+
+learning_rate: 3.0e-4
+batch_size: 1024
+epochs: 1
+
+head_weights:
+  play: 1.0
+  wish: 0.3
+  dragon_assignment: 0.2
+
+shuffle: true
+shuffle_buffer: 1048576           # rows held per drain (within-batch mixing)
+shuffle_block: 65536              # contiguous order.dat rows per read (I/O locality)
+checkpoint_every: 100000           # won't fire — epochs=1
+checkpoint_every_batches: 50000    # ~51M ex per save, ~15 mid-epoch checkpoints
+seed: 0

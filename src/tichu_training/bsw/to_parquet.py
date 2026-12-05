@@ -45,8 +45,10 @@ from tichu_engine.combinations import CardOrSpecial
 from tichu_training.action_space import ACTION_SPACE_VERSION
 from tichu_training.bc.dataset import BCExample, _KIND_TO_DECISION_TYPE
 from tichu_training.bsw.parser import parse_tch
-from tichu_training.bsw.records import ParsedAction, ParsedGame, ParsedRound, game_team_totals
-from tichu_training.bsw.replay import ReplayResult, replay_round
+from tichu_training.bsw.records import (
+    ParsedAction, ParsedGame, ParsedRound, game_team_totals,
+)
+from tichu_training.bsw.replay import ReplayResult, replay_game
 from tichu_training.featurizer import FEATURIZER_VERSION
 
 
@@ -190,6 +192,7 @@ def _process_game(
     recency_cutoff_game_id: int,
     recency_weight: float,
     bundle_tasks: frozenset[str] = frozenset(),
+    skip_forced_play: bool = False,
     neutral_decile: int = _DEFAULT_SKILL_BUCKETS,
 ) -> _GameResult:
     """Replay every round of `game` and emit per-decision records for the
@@ -228,8 +231,9 @@ def _process_game(
     want_calls = "calls" in bundle_tasks
     want_schupfen = "schupfen" in bundle_tasks
     want_belief = "belief" in bundle_tasks
-    for parsed_round in game.rounds:
-        replay = replay_round(parsed_round)
+    # #104: each round replays from the game's running total, so every row of
+    # the round featurises the real round-start game score.
+    for parsed_round, start, replay in replay_game(game):
         rounds_total += 1
         failure = _classify_round_failure(game_id, parsed_round, replay)
         if failure is not None:
@@ -250,6 +254,7 @@ def _process_game(
                 sample_weight=sample_weight,
                 team_totals=team_totals,
                 neutral_decile=neutral_decile,
+                skip_forced_play=skip_forced_play,
             ))
         if want_calls:
             # call_emit sets game_id (str, the split key) + round_id + guards
@@ -268,6 +273,7 @@ def _process_game(
                 neutral_decile=neutral_decile,
                 sample_weight=sample_weight,
                 game_id=_gid, round_id=rid,
+                start_scores=start,
             ))
         if want_schupfen:
             schupfen_examples.extend(_stamp_provenance(
@@ -276,6 +282,7 @@ def _process_game(
                     skill_lookup=skill_lookup,
                     neutral_decile=neutral_decile,
                     sample_weight=sample_weight,
+                    start_scores=start,
                 ),
                 game_id_int, rid, neutral_decile,
             ))
@@ -307,6 +314,7 @@ def _parse_and_process(
     recency_cutoff_game_id: int,
     recency_weight: float,
     bundle_tasks: frozenset[str] = frozenset(),
+    skip_forced_play: bool = False,
 ) -> _GameResult:
     """Worker for `stream_raw_to_parquet`: parse `.tch` text + replay + emit
     in one process boundary crossing. Moves the parse cost off the dispatcher
@@ -329,6 +337,7 @@ def _parse_and_process(
         recency_cutoff_game_id=recency_cutoff_game_id,
         recency_weight=recency_weight,
         bundle_tasks=bundle_tasks,
+        skip_forced_play=skip_forced_play,
     )
 
 
@@ -345,7 +354,7 @@ def _classify_round_failure(
             mode="illegal_action",
             detail=f"{kind}: {reason}",
         )
-    actual = replay.final_state.public.scores
+    actual = replay.round_scores
     if actual != parsed.ergebnis:
         return RoundFailure(
             game_id=game_id,
@@ -388,6 +397,8 @@ def stream_to_parquet(
     rows_per_flush: int = _DEFAULT_ROWS_PER_FLUSH,
     workers: int = 1,
     bundle_dirs: Mapping[str, Path] | None = None,
+    skip_forced_play: bool = False,
+    bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
 ) -> StreamStats:
     """Stream pre-parsed games to per-decision Parquet shards, filtering at
@@ -410,12 +421,14 @@ def stream_to_parquet(
         recency_cutoff_game_id=recency_cutoff_game_id,
         recency_weight=recency_weight,
         bundle_tasks=frozenset(bundle_dirs or ()),
+        skip_forced_play=skip_forced_play,
     )
     return _run_stream(
         games, output_dir, worker,
         rows_per_flush=rows_per_flush,
         workers=workers,
         bundle_dirs=bundle_dirs,
+        bundle_resume=bundle_resume,
         on_game_done=on_game_done,
     )
 
@@ -430,6 +443,8 @@ def stream_raw_to_parquet(
     rows_per_flush: int = _DEFAULT_ROWS_PER_FLUSH,
     workers: int = 1,
     bundle_dirs: Mapping[str, Path] | None = None,
+    skip_forced_play: bool = False,
+    bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
 ) -> StreamStats:
     """Stream raw `(game_id, tch_text)` pairs to per-decision Parquet shards,
@@ -446,12 +461,14 @@ def stream_raw_to_parquet(
         recency_cutoff_game_id=recency_cutoff_game_id,
         recency_weight=recency_weight,
         bundle_tasks=frozenset(bundle_dirs or ()),
+        skip_forced_play=skip_forced_play,
     )
     return _run_stream(
         pairs, output_dir, worker,
         rows_per_flush=rows_per_flush,
         workers=workers,
         bundle_dirs=bundle_dirs,
+        bundle_resume=bundle_resume,
         on_game_done=on_game_done,
     )
 
@@ -464,6 +481,7 @@ def _run_stream(
     rows_per_flush: int,
     workers: int,
     bundle_dirs: Mapping[str, Path] | None = None,
+    bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None,
 ) -> StreamStats:
     """Shared dispatch loop. `worker` consumes one source item and returns a
@@ -566,11 +584,11 @@ def _run_stream(
         from tichu_training.bc.schupfen_materialised import SchupfenBundleWriter
         from tichu_training.belief.belief_materialised import BeliefBundleWriter
         if "bc" in bundle_dirs:
-            bundle_writers["bc"] = BCBundleWriter(bundle_dirs["bc"])
+            bundle_writers["bc"] = BCBundleWriter(bundle_dirs["bc"], resume=bundle_resume)
         if "calls" in bundle_dirs:
-            bundle_writers["calls"] = CallBundleWriter(bundle_dirs["calls"])
+            bundle_writers["calls"] = CallBundleWriter(bundle_dirs["calls"], resume=bundle_resume)
         if "schupfen" in bundle_dirs:
-            bundle_writers["schupfen"] = SchupfenBundleWriter(bundle_dirs["schupfen"])
+            bundle_writers["schupfen"] = SchupfenBundleWriter(bundle_dirs["schupfen"], resume=bundle_resume)
         if "belief" in bundle_dirs:
             bundle_writers["belief"] = BeliefBundleWriter(bundle_dirs["belief"])
 
@@ -661,6 +679,7 @@ def _emit_bc_examples_for_round(
     sample_weight: float,
     team_totals: tuple[int, int] | None,
     neutral_decile: int,
+    skip_forced_play: bool = False,
 ):
     """Yield one `BCExample` per BC-relevant decision in a validated round.
 
@@ -707,6 +726,8 @@ def _emit_bc_examples_for_round(
         mask = legal_mask(
             decision_type, pre_state, player, cached_actions=cached_actions,
         )
+        if skip_forced_play and decision_type == "play" and int(mask.sum()) == 1:
+            continue  # Forced Play Decision: zero gradient (ADR-0044 §4)
         if not mask[target]:
             continue
         handle = parsed_round.handles[player]

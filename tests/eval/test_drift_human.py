@@ -144,3 +144,31 @@ def test_summarise_adds_the_reference_without_touching_deltas():
                 lengths[g.game_id] = i
                 break
     assert rpg.rate == pytest.approx(sum(lengths.values()) / len(lengths))
+
+
+def test_human_rounds_replay_from_their_round_start_game_score(monkeypatch):
+    """Train/eval parity (#104): the BC rows replay each round from the game score
+    at its start, so the human reference must too, at every Decision it logs
+    (the Grand Tichu state included), never from 0-0."""
+    import tichu_eval.drift_human as drift_human
+    from tichu_training.bsw.records import round_start_scores
+
+    game = next(g for g in _games() if sum(1 for s in round_start_scores(g) if s != (0, 0)) >= 2)
+    starts = dict(zip((r.round_index for r in game.rounds), round_start_scores(game)))
+    seen: list[tuple[str, tuple[int, int]]] = []
+    real = drift_human.decision_row
+
+    def spy(seat, kind, game_state, action, **kw):
+        seen.append((kind, game_state.public.scores_at_round_start))
+        return real(seat, kind, game_state, action, **kw)
+
+    monkeypatch.setattr(drift_human, "decision_row", spy)
+    log = human_log([game], name="human", n_rounds=len(game.rounds))
+
+    by_round = log.decisions.groupby("round_index", sort=False).size()
+    assert len(by_round) >= 3
+    expected = []
+    for rid, n in by_round.items():   # rows are logged round by round, in order
+        expected += [starts[rid]] * n
+    assert [s for _kind, s in seen] == expected
+    assert {"grand", "play"} <= {k for k, s in seen if s != (0, 0)}

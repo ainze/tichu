@@ -132,3 +132,21 @@ def test_decisions_from_game_yields_decisions_from_a_sample_game():
     assert 0.0 <= out["play"]["top1"] <= 1.0
     # RuleAgent doesn't implement rank_actions → top5 is None.
     assert out["play"]["top5"] is None
+
+
+def test_human_decisions_replay_from_their_round_start_game_score():
+    """Train/eval parity (#104): each round's decisions carry the game score at
+    that round's start, as the BC rows do, not 0-0."""
+    from pathlib import Path
+
+    from tichu_eval.move_prediction import decisions_from_game
+    from tichu_training.bsw.parser import parse_tch
+    from tichu_training.bsw.records import round_start_scores
+
+    sample = Path(__file__).resolve().parents[2] / "sample" / "2417500.tch"
+    game = parse_tch(sample.read_text(encoding="utf-8"), game_id="2417500")
+    starts = set(round_start_scores(game))
+    assert len(starts - {(0, 0)}) >= 2
+
+    seen = {d.private_state.public.scores_at_round_start for d in decisions_from_game(game)}
+    assert seen == starts

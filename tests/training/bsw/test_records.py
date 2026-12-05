@@ -4,6 +4,7 @@ from tichu_training.bsw.records import (
     ParsedGame,
     ParsedRound,
     game_team_totals,
+    round_start_scores,
 )
 
 
@@ -49,3 +50,27 @@ def test_game_team_totals_either_team_reaching_threshold_completes_the_game():
     to be team 0. Mirrors the 'first-to-1000' rule symmetrically."""
     game = ParsedGame(game_id="x", rounds=(_round((-50, 1200)),))
     assert game_team_totals(game) == (-50, 1200)
+
+
+def test_round_start_scores_sum_the_earlier_rounds_ergebnis():
+    """The game score at the START of each round: round 0 starts at 0-0, each
+    later round at the running total of every earlier round's Ergebnis (the
+    round's own result is NOT included). Worked example, hand-summed."""
+    game = ParsedGame(game_id="x", rounds=(
+        _round((400, -100)),
+        _round((-25, 125)),
+        _round((350, 400)),
+    ))
+    assert round_start_scores(game) == ((0, 0), (400, -100), (375, 25))
+
+
+def test_round_start_scores_work_for_an_incomplete_session():
+    """An abandoned game (nobody at 1000) still has a round-start score per
+    round; unlike `game_team_totals` it never returns None."""
+    game = ParsedGame(game_id="x", rounds=(_round((100, 0)), _round((20, 80))))
+    assert game_team_totals(game) is None
+    assert round_start_scores(game) == ((0, 0), (100, 0))
+
+
+def test_round_start_scores_of_an_empty_game_is_empty():
+    assert round_start_scores(ParsedGame(game_id="x", rounds=())) == ()

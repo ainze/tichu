@@ -28,6 +28,7 @@ from tichu_training.action_space import ACTION_SPACE_VERSION
 from tichu_training.bc.training import load_checkpoint
 from tichu_training.cli.train_cotrain import _build_models
 from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM, FEATURIZER_VERSION
+from tichu_training.ppo.opponent_files import build_ml_agent_for
 
 # Side-effect import: registers the `ml` agent factory (and makes it resolvable in
 # spawned tournament workers, mirroring eval_matrix).
@@ -138,13 +139,18 @@ def run_check(config, *, iteration: int | None = None, positions=None, progress:
         progress=progress,
     )
     name = f"cotrain_{it:05d}"
+    master_cfg = dict(eval_cfg["master"])
+    master_featurizer = str(master_cfg.pop("featurizer", FEATURIZER_VERSION))
     agent_builders = {
-        "master": partial(_build_agent, "ml", skill_decile=skill_decile, **eval_cfg["master"]),
+        # `eval.master.featurizer` (default: this run's) lets an older export be the
+        # master: it then plays through its frozen featurizer (ADR-0046 point 9).
+        "master": partial(build_ml_agent_for, master_featurizer,
+                          skill_decile=skill_decile, **master_cfg),
         name: partial(_build_agent, "ml", skill_decile=skill_decile, **cotrain),
     }
 
     if progress:
-        m = eval_cfg["master"]
+        m = master_cfg
         for label, key in (("policy", "checkpoint_path"), ("schupfen", "schupfen_path"),
                            ("tichu", "tichu_call_path"), ("grand", "grand_call_path")):
             print(f"  master {label:8s} {m[key]}", flush=True)

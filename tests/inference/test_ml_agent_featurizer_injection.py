@@ -5,6 +5,9 @@ process to drive a v6 net (591-dim features) and a v5 net (224-dim features). Th
 featurizer is therefore injected per agent: default = the live v6 module; pass
 `featurizer_v5_frozen` to feed a v5-stamped export its 224-dim features and load it
 past the version guard. These tests pin both halves of that contract.
+
+v8 (ADR-0046) is non-additive, so v7 Checkpoints play in a v8 process the same
+way, through `featurizer_v7_frozen` (gate and eval only).
 """
 
 import pytest
@@ -82,6 +85,26 @@ def test_default_agent_rejects_v5_export(tmp_path):
     """Without the injection, the default (v6) agent must still reject a v5 export —
     the version guard is intact, not bypassed."""
     artifact = _export(tmp_path, feature_dim=224, featurizer_version="v5")
+    with pytest.raises(VersionMismatchError):
+        MLAgent(artifact)
+
+
+def test_v7_frozen_agent_loads_and_acts_on_824_dims(tmp_path):
+    """ADR-0046 point 9: a v7 Checkpoint plays in a v8 process (gate and eval
+    only) through the frozen v7 featurizer."""
+    from tichu_training import featurizer_v7_frozen
+
+    artifact = _export(tmp_path, feature_dim=824, featurizer_version="v7")
+    agent = MLAgent(artifact, featurizer=featurizer_v7_frozen)
+    _first_legal_act(agent)
+    state = deal_initial_state(seed=0)
+    features, _skill = agent._inputs(state.private_view(state.public.current_player))
+    assert features.shape == (1, 824)
+
+
+def test_default_agent_rejects_v7_export(tmp_path):
+    """The live featurizer is v8; a v7 export needs the frozen v7 injection."""
+    artifact = _export(tmp_path, feature_dim=824, featurizer_version="v7")
     with pytest.raises(VersionMismatchError):
         MLAgent(artifact)
 
