@@ -60,6 +60,8 @@ promotion_gate:
   greedy_n_deals:      4096      # deals/opponent/window => 8192 seat-swapped obs/opp
   greedy_every:        128       # run the eval every N iters
   greedy_workers:      10        # tournament worker procs (rollout pool idle during eval)
+  greedy_lockstep:     true      # batch the gate's forwards (tichu_eval.lockstep): margins
+                                 # bit-identical to serial on the v7 exports, ~3.3x faster
   threshold:           0.0
   bootstrap_iters:     1000
   reanchor_on_promote: true

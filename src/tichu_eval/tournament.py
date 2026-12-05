@@ -228,7 +228,7 @@ def _run_full_tournament_parallel(
 def collect_pair_deltas(
     builder_a: Callable[[], Agent], builder_b: Callable[[], Agent], positions: list,
     *, workers: int = 1, progress: Callable[[int], None] | None = None,
-    max_chunk: int | None = None,
+    max_chunk: int | None = None, lockstep: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Raw seat-swap A-minus-B deltas for ONE agent pair over `positions` —
     `(total_deltas, call_bonus_deltas)`, 2*len(positions) entries each, in Position
@@ -240,20 +240,30 @@ def collect_pair_deltas(
 
     `builder_a` / `builder_b` must be importable-by-qualname callables (e.g.
     module-level `partial`s), never closures or `__main__`-defined functions, or
-    the spawn workers cannot unpickle them."""
+    the spawn workers cannot unpickle them.
+
+    `lockstep=True` plays each chunk's Positions concurrently with their network
+    forwards batched (`tichu_eval.lockstep`) — same deltas, far fewer forwards."""
     if workers <= 1:
+        if lockstep:
+            from tichu_eval.lockstep import play_positions_lockstep
+
+            return play_positions_lockstep(builder_a(), builder_b(), positions,
+                                           progress=progress)
         return _play_pair_full(builder_a(), builder_b(), positions, label="a vs b",
                                progress=progress)
     builder_a(); builder_b()  # fail-fast on the main process before the Pool
     builders = {"a": builder_a, "b": builder_b}
+    # Lockstep wants big chunks (one per worker by default): its batch size is the
+    # number of Positions in flight, and 64-Position slices would cap it there.
     bounds = _chunk_bounds(len(positions), workers,
-                           max_chunk=(max_chunk or _PROGRESS_CHUNK))
+                           max_chunk=(max_chunk or (None if lockstep else _PROGRESS_CHUNK)))
     ctx = mp.get_context("spawn")
     with ctx.Pool(processes=workers, initializer=_worker_init,
                   initargs=(builders, positions)) as pool:
         pending = [
             pool.apply_async(
-                _worker_play_chunk, ("a", "b", s, e),
+                _worker_play_chunk, ("a", "b", s, e, lockstep),
                 callback=(None if progress is None else (lambda _r, n=e - s: progress(n))),
             )
             for s, e in bounds
@@ -316,13 +326,18 @@ def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions: list
 
 
 def _worker_play_chunk(
-    a_name: str, b_name: str, start: int, end: int
+    a_name: str, b_name: str, start: int, end: int, lockstep: bool = False,
 ) -> tuple[list[float], list[float]]:
     """Play one pair over the Position slice [start, end) using this worker's
     rebuilt agents and cached Pool. Returns (total deltas, call-bonus deltas) in
     Position order, two entries per Position (seat-swap)."""
     agent_a = _WORKER_AGENTS[a_name]
     agent_b = _WORKER_AGENTS[b_name]
+    if lockstep:
+        from tichu_eval.lockstep import play_positions_lockstep
+
+        t, b = play_positions_lockstep(agent_a, agent_b, _WORKER_POSITIONS[start:end])
+        return t.tolist(), b.tolist()
     totals: list[float] = []
     bonuses: list[float] = []
     for pos in _WORKER_POSITIONS[start:end]:

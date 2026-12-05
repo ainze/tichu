@@ -532,6 +532,9 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             greedy_n_deals = int(gate_cfg.get("greedy_n_deals", 2048))
             greedy_every = int(gate_cfg.get("greedy_every", 64))
             greedy_workers = int(gate_cfg.get("greedy_workers", rollout_workers))
+            # Lockstep batched gate play (tichu_eval.lockstep): identical margins,
+            # one batched forward per tick instead of one per Decision.
+            greedy_lockstep = bool(gate_cfg.get("greedy_lockstep", False))
             gate_arch_cfg = _arch_cfg(config)
             from tichu_training.ppo.promotion_gate import PromotionGate
             from tichu_training.ppo.rollout_parallel import save_rollout_weights as _save_champion
@@ -672,6 +675,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             positions=eval_positions, skill_decile=skill_decile,
             workers=greedy_workers, export_root=run_dir / "_gate_export",
             featurizer_versions=gate_featurizer_versions,
+            lockstep=greedy_lockstep,
         )
         if progress:
             # Report the POOL DEPTH each opponent now carries, not just "done". Under
