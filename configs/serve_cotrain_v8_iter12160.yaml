@@ -1,0 +1,60 @@
+# Native serve spec for the first v8 champion: cotrain_v8_reanchor_all, iter 12160.
+#
+# Featurizer v8 (965 dims, ADR-0046). The export is the co-train champion from
+# promotion #9 (iteration 12,160). Ship A/B against the served v7 export
+# (cotrain_v7_gated iter_15360), 20,000 held-out deals seat-swapped, four nets
+# each side: +3.20 per Round, 95% CI [+0.99, +5.45]. Card play is level
+# (-0.46 [-1.63, +0.64]); the gain is call bonus. Details and caveats:
+# docs/notes/2026-12-05-cotrain-v8-state.md.
+#
+# The co-train is paused, not finished: a later champion (iter 14,976) exists but
+# has no A/B, so this is the bundle with evidence behind it.
+#
+# CLIENT REQUIREMENTS. A v8 service needs a client that
+#   - expects `featurizer_version: "v8"` on GET /health (tichu-nuxt pins "v7"),
+#   - sends `private_state.schupfen_given` [to_next, to_partner, to_previous],
+#   - sends `public.scores` as the game score at the START of the round.
+# Contract: docs/handoffs/2026-11-15-featurizer-v8-client-and-adapter.md.
+#
+# --require-v8 : NOT YET, for the same reason --require-v7 started off. Order:
+#   1. ship the client change (schupfen_given),
+#   2. confirm it is arriving,
+#   3. THEN restart with --require-v8 (or `require_v8: true` below).
+# Until step 3 a client that omits the field is served with the 168
+# schupfen_given dims at zero, below strength, and no metric says so.
+# GET /health reports `requires_v8`.
+#
+# Single checkpoint serves all ML tiers; Difficulty = the Skill Decile fed to the
+# Skill Embedding (ADR-0027). `easy` is the RuleAgent baseline (ADR-0003).
+# The co-train trained at skill_decile 9 only, so medium/hard are the same nets
+# read at a decile the RL never optimised (unchanged from earlier serve specs).
+#
+# Docker: docker\build.ps1 -ExportRoot C:\workbench\tichu\data\export `
+#                          -Model cotrain_v8_reanchor_all_iter12160 `
+#                          -Tag tichu-inference:cotrain-v8-iter12160
+
+_shared_nets: &shared_nets
+  schupfen:   C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\schupfen.pt
+  tichu_call: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\tichu_call.pt
+  grand_call: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\grand_tichu_call.pt
+
+agents:
+  easy:
+    factory: rule
+  medium:
+    factory: ml
+    checkpoint: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\policy.pt
+    skill_decile: 3
+    <<: *shared_nets
+  hard:
+    factory: ml
+    checkpoint: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\policy.pt
+    skill_decile: 6
+    <<: *shared_nets
+  master:
+    factory: ml
+    checkpoint: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\policy.pt
+    skill_decile: 9
+    <<: *shared_nets
+
+port: 8000
