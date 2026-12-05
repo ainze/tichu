@@ -285,7 +285,7 @@ def _drive(
             if run.window_queue:  # a Bomb Window is this game's Decision this tick
                 seat = run.window_queue.pop(0)
                 group = groups[policy if seat % 2 == learner_team else opponent_policy]
-                group.meta.append((run, seat, True))
+                group.meta.append((run, seat, True, None))
                 group.batch.append((seat, run.state.private_view(seat), run.state))
                 continue
             current = run.state.public.current_player
@@ -293,14 +293,20 @@ def _drive(
             model = policy if current % 2 == learner_team else opponent_policy
             pending = run.state.public.pending_decision
             if pending is None:  # a Play Decision
+                legal = None
                 if skip_forced_play:
-                    forced = _forced_action(run.state)
-                    if forced is not None:
+                    # Kept for `step`, which would otherwise re-run the beat filter
+                    # on this same state to validate the chosen action. Still exact
+                    # if a Tichu Call swaps in a copy of the state first: legality
+                    # never reads `tichu_callers`.
+                    legal = legal_actions(run.state)
+                    if len(legal) == 1:
+                        forced = next(iter(legal))
                         _maybe_solicit_tichu(run, current, forced, model)
-                        _advance(run, forced, current)
+                        _advance(run, forced, current, legal=legal)
                         continue
                 group = groups[model]
-                group.meta.append((run, current, False))
+                group.meta.append((run, current, False, legal))
                 # (seat, private_state, game_state): the GameState carries all four
                 # hands for an asymmetric Perfect-Info Critic (ADR-0033); symmetric
                 # policies ignore it.
@@ -319,7 +325,7 @@ def _drive(
             if not group.batch:
                 continue
             choices = model.act_play_batch(group.batch)
-            for (run, seat, in_window), choice in zip(group.meta, choices):
+            for (run, seat, in_window, legal), choice in zip(group.meta, choices):
                 if seat in run.trajs:
                     run.trajs[seat].steps.append(
                         TrajectoryStep(
@@ -335,7 +341,7 @@ def _drive(
                 # `act_call_batch`; a play-only model falls back to `should_call`. The
                 # +/-100 bonus lands in `round_outcome` either way.
                 _maybe_solicit_tichu(run, seat, choice.concrete_action, model)
-                _advance(run, choice.concrete_action, seat)
+                _advance(run, choice.concrete_action, seat, legal=legal)
         for model, group in schupfen_groups.items():
             if not group.batch:
                 continue
@@ -461,8 +467,12 @@ def _record_call(run: _GameRun, seat: int, choice, kind: str) -> None:
         )
 
 
-def _advance(run: _GameRun, action: ConcreteAction, actor: int) -> None:
-    run.state, _, done, _ = step(run.state, action)
+def _advance(
+    run: _GameRun, action: ConcreteAction, actor: int, *, legal: frozenset | None = None,
+) -> None:
+    """Step `run`. `legal`, when given, is `legal_actions(run.state)` already
+    computed this tick — passed through so `step` does not enumerate it again."""
+    run.state, _, done, _ = step(run.state, action, legal=legal)
     if done:
         run.done = True
         run.window_queue = []

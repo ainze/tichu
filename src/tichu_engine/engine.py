@@ -41,10 +41,16 @@ from tichu_engine.state import (
 )
 
 
-def step(state: GameState, action: ConcreteAction) -> tuple[GameState, float, bool, dict]:
+def step(
+    state: GameState, action: ConcreteAction, *, legal: frozenset | None = None,
+) -> tuple[GameState, float, bool, dict]:
     """Apply an action; return (next_state, reward, done, info).
 
     Raises ValueError if the action is not legal in the given state.
+
+    `legal`, if given, must be `legal_actions(state)` for this same state — a
+    caller that already enumerated it (the co-train rollout's forced-play check)
+    passes it in so the validation does not run the beat filter a second time.
     """
     # BombInterrupt is validated separately because it comes from a non-current player.
     if isinstance(action, BombInterrupt):
@@ -52,10 +58,15 @@ def step(state: GameState, action: ConcreteAction) -> tuple[GameState, float, bo
             raise ValueError(f"BombInterrupt {action!r} is not legal in this state")
         return _apply_bomb_interrupt(state, action)
 
-    if action not in legal_actions(state):
-        raise ValueError(f"action {action!r} is not legal in this state")
-
     pending = state.public.pending_decision
+    if isinstance(pending, SchupfenPending):
+        # Checked directly: the enumerated set is every ordered triple of distinct
+        # in-hand cards (2184 SchupfenPass objects for a full hand), built only to
+        # test membership of one — the rollout's single largest engine cost.
+        if not _is_legal_schupfen(state, action):
+            raise ValueError(f"action {action!r} is not legal in this state")
+    elif action not in (legal if legal is not None else legal_actions(state)):
+        raise ValueError(f"action {action!r} is not legal in this state")
 
     # Pending-decision actions short-circuit normal play.
     if isinstance(action, DragonGive):
@@ -557,6 +568,16 @@ def trick_point_value(trick: Trick) -> int:
         for c in _cards_in(play.combination):  # type: ignore[arg-type]
             total += _card_value(c)
     return total
+
+
+def _is_legal_schupfen(state: GameState, action: object) -> bool:
+    """`action in legal_actions(state)` for a SchupfenPending state, without the
+    enumeration: three pairwise-distinct cards from the current player's hand."""
+    if not isinstance(action, SchupfenPass):
+        return False
+    hand = state.hands[state.public.current_player]
+    a, b, c = action.to_next, action.to_partner, action.to_previous
+    return a in hand and b in hand and c in hand and a != b and a != c and b != c
 
 
 def _apply_schupfen(
