@@ -13,12 +13,12 @@
 #   docker compose -f docker-compose.prod.yml up -d
 #   docker compose -f docker-compose.prod.yml logs -f tichu_production
 #
-# Image tags are pinned via .env (NUXT_TAG / INFERENCE_TAG) so a release is a
+# Image tags are pinned via .env (TICHU_PRODUCTION_TAG / TICHU_INFERENCE_TAG) so a release is a
 # tag bump + `up -d`, not an edit to this file.
 
 services:
   tichu_production:
-    image: ${REGISTRY}/tichu-nuxt:${NUXT_TAG}
+    image: ${REGISTRY}/tichu-nuxt:${TICHU_PRODUCTION_TAG}
     restart: unless-stopped
     ports:
       - "3002:3000"
@@ -43,7 +43,7 @@ services:
         condition: service_healthy
 
   tichu-inference:
-    image: ${REGISTRY}/tichu:${INFERENCE_TAG}
+    image: ${REGISTRY}/tichu:${TICHU_INFERENCE_TAG}
     container_name: tichu-inference
     restart: unless-stopped
     # Host port publish is OPTIONAL — container-to-container calls use the
