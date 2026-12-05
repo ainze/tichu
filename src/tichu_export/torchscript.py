@@ -10,8 +10,10 @@ is mirrored here so callers see a consistent exception type regardless
 of whether they load the python `.bin` or the TorchScript `.pt`.
 """
 
+import contextlib
+import warnings
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import torch
 
@@ -23,6 +25,25 @@ _EXTRA_FILE_ACTION_SPACE = "action_space_version"
 # with the artifact — otherwise a loader must guess, and guessing wrong either
 # crashes or (worse) silently feeds 1809 zeros where training saw the legal set.
 _EXTRA_FILE_LEGAL_MASK = "use_legal_mask"
+
+
+@contextlib.contextmanager
+def _quiet_jit_deprecation() -> Iterator[None]:
+    """Silence torch's "`torch.jit.*` is not supported in Python 3.14+" FutureWarning.
+
+    TorchScript is still the artifact format the inference service and every
+    on-disk export use, and it works on our interpreter. Unfiltered, the warning
+    fires once per call site in EVERY spawned rollout/gate worker, which floods
+    the training log. Scoped to these calls only, so a real breakage still
+    raises, and other FutureWarnings still show.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"`torch\.jit\.\w+` is not supported in Python 3\.14\+",
+            category=FutureWarning,
+        )
+        yield
 
 
 class VersionMismatchError(RuntimeError):
@@ -44,13 +65,15 @@ def export_torchscript(
     # strict=False permits dict-shaped outputs (e.g. BCModel's per-head logit
     # map). Trace inputs determine the dict's key set, which is fixed for the
     # life of the module — the only thing strict mode is meant to catch.
-    traced = torch.jit.trace(module, tuple(example_inputs), strict=False)
+    with _quiet_jit_deprecation():
+        traced = torch.jit.trace(module, tuple(example_inputs), strict=False)
     extra_files = {
         _EXTRA_FILE_FEATURIZER: featurizer_version.encode("utf-8"),
         _EXTRA_FILE_ACTION_SPACE: action_space_version.encode("utf-8"),
         _EXTRA_FILE_LEGAL_MASK: (b"1" if use_legal_mask else b"0"),
     }
-    torch.jit.save(traced, str(output_path), _extra_files=extra_files)
+    with _quiet_jit_deprecation():
+        torch.jit.save(traced, str(output_path), _extra_files=extra_files)
 
 
 def load_exported(
@@ -61,7 +84,8 @@ def load_exported(
 ) -> torch.jit.ScriptModule:
     path = Path(path)
     extra_files = {_EXTRA_FILE_FEATURIZER: b"", _EXTRA_FILE_ACTION_SPACE: b""}
-    module = torch.jit.load(str(path), _extra_files=extra_files)
+    with _quiet_jit_deprecation():
+        module = torch.jit.load(str(path), _extra_files=extra_files)
     stored_feat = extra_files[_EXTRA_FILE_FEATURIZER].decode("utf-8")
     stored_as = extra_files[_EXTRA_FILE_ACTION_SPACE].decode("utf-8")
     if expected_featurizer_version is not None and stored_feat != expected_featurizer_version:
@@ -84,5 +108,6 @@ def exported_uses_legal_mask(path: str | Path) -> bool:
     traced with a two-argument forward.
     """
     extra_files = {_EXTRA_FILE_LEGAL_MASK: b""}
-    torch.jit.load(str(Path(path)), _extra_files=extra_files)
+    with _quiet_jit_deprecation():
+        torch.jit.load(str(Path(path)), _extra_files=extra_files)
     return extra_files[_EXTRA_FILE_LEGAL_MASK].decode("utf-8") == "1"
