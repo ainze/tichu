@@ -1,0 +1,131 @@
+# v8 CO-TRAIN, RULES-FIX RESTART: fresh from the rules-fix v8 BC stack.
+#
+# Why a fresh run. The training-loop rules review (docs/notes/2026-12-05-training-
+# loop-rules-review.md) found rollout bugs that the paused cotrain_v8_reanchor_all
+# lineage learned under (a Tichu call wiping Schupfen provenance, the Bomb Window
+# trunk mask, Grand decisions featurized at 0-0) and added the closing-Pass Bomb
+# Window (ADR-0047). The corpus was re-materialised and all four BC nets retrained
+# on 2026-12-07; this run starts from them so every net and every KL anchor has
+# only seen the corrected rules.
+#
+# Recipe = configs/cotrain_v8_reanchor_all.yaml (the arm that produced the
+# iter-12160 champion) with these deltas:
+#   1) warm_start: the four *_rulesfix checkpoints.
+#   2) run_dir: cotrain_v8_rulesfix (fresh, nothing to resume).
+#   3) gate opponents: the v8 iter-12160 champion is added (observe-only) as the
+#      bar this run has to clear; iter34304 is dropped (v7, no longer a reference).
+#   4) eval.master: the iter-12160 export (v8) instead of the v7 served export.
+#
+# EVERY NET IS CO-TRAINED: play, schupfen, tichu, grand (no freeze_nets), plus the
+# wish and the Dragon give as heads on the play net (cotrain_wish, cotrain_dragon).
+# Every anchor follows a promotion (reanchor_nets: all four; wish and Dragon ride
+# the play anchor).
+#
+# LAUNCH outside the Claude app (WMI Win32_Process.Create) from a pinned worktree
+# whose src carries the rules fixes, src first on PYTHONPATH:
+#   python -m tichu_training.cli.train_cotrain --config configs\cotrain_v8_rulesfix.yaml
+# Never run alongside another heavy job (ADR-0034).
+
+resume: auto
+
+warm_start:
+  # All four trained 2026-12-07 on the rebuilt D:\tichu\data\materialised_full_v8.
+  play:     C:\workbench\tichu\data\runs\bc_full_corpus_v8_rulesfix\checkpoints\step_000001.bin
+  schupfen: C:\workbench\tichu\data\runs\schupfen_full_corpus_v8_resid_rulesfix\checkpoints\schupfen_final.bin
+  tichu:    C:\workbench\tichu\data\runs\calls_full_corpus_v8_tichu_resid_rulesfix\checkpoints\tichu_final.bin
+  grand:    C:\workbench\tichu\data\runs\calls_full_corpus_v8_grand_rulesfix\checkpoints\grand_final.bin
+
+run_dir: C:\workbench\tichu\data\runs\cotrain_v8_rulesfix
+
+promotion_gate:
+  enabled:             true
+  greedy:              true      # margin source = greedy mini-tournament (deployed MLAgent)
+  greedy_n_deals:      4096      # deals/opponent/window => 8192 seat-swapped obs/opp
+  greedy_every:        128
+  greedy_workers:      10
+  greedy_lockstep:     true
+  threshold:           0.0
+  bootstrap_iters:     1000
+  reanchor_on_promote: true
+  reanchor_nets:       [play, schupfen, tichu, grand]
+  also_beat_bc:        true      # "bc" = the rules-fix BC stack this run starts from
+  paired:              true
+  pooled:              true
+  pool_windows:        10
+  extra_opponents:
+    # The first v8 champion (cotrain_v8_reanchor_all iter 12160, +3.20 vs the
+    # v7 served export). Rebuilt from its TorchScript export, tensors verified
+    # equal. Observe-only: required, it would block every early promotion.
+    - name: iter12160
+      path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\iter12160_opponent.pt
+      require: false
+      rollout: false
+    # The v7 served export (cotrain_v7_gated iter 15360).
+    - name: iter15360
+      path: C:\workbench\tichu\data\runs\cotrain_v7_gated\iter15360_opponent.pt
+      featurizer: v7
+      require: false
+      rollout: false
+
+model:         { skill_dim: 64, trunk_hidden: 1024, trunk_depth: 4, trunk_out_dim: 512, head_hidden: 256, use_legal_mask: true }
+schupfen_model: { skill_dim: 64, hidden: 512, depth: 4, residual: true }
+call_model:     { skill_dim: 64, hidden: 512, depth: 4, residual: true }   # tichu
+grand_model:    { skill_dim: 64, hidden: 256 }                              # grand
+
+# Perfect-Info Critic, fresh. Warm-up iters cover it.
+critic: { hidden: 1024, depth: 3, warmup_iters: 20, warmup_epochs: 3 }
+perfect_info: true
+
+update_device: cuda
+rollout_workers: 10
+
+league:
+  enabled:        false
+  snapshot_every: 50
+  max_snapshots:  3
+
+cotrain_wish: true
+cotrain_dragon: true   # Dragon give from the play net's dragon_assignment head
+
+kl:
+  play:     { coef: 1.0, target: 0.12,  factor: 2.0 }
+  # From-BC schedule: tight at first, loosened over 2000 iters.
+  schupfen: { coef: 1.0, target: 0.008, factor: 2.0, target_final: 0.025, anneal_start: 750, anneal_iters: 2000 }
+  tichu:    { coef: 1.0, target: 0.02,  factor: 2.0 }
+  grand:    { coef: 1.0, target: 0.008, factor: 1.5 }
+  wish:     { coef: 1.0, target: 0.008, factor: 2.0 }
+  dragon:   { coef: 1.0, target: 0.008, factor: 2.0 }
+
+entropy: { play: 0.01, schupfen: 0.01, tichu: 0.01, grand: 0.01, wish: 0.01, dragon: 0.01 }
+
+snapshot_every: 25
+
+eval:
+  starting_position_pool: C:\workbench\tichu\data\full_position_pool_s0_n20000.parquet
+  n_deals:        4000
+  bootstrap_iters: 1000
+  seed:           0
+  workers:        8       # do NOT run while training is using the CPU (OOM, ADR-0034)
+  master:                 # out-of-loop check_cotrain target = the v8 iter-12160 champion
+    checkpoint_path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\policy.pt
+    schupfen_path:   C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\schupfen.pt
+    tichu_call_path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\tichu_call.pt
+    grand_call_path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\grand_tichu_call.pt
+
+ppo:
+  iterations:         100000   # ceiling; resume continues
+  positions_per_iter: 512
+  pool_seed:          0
+  gamma:              1.0
+  lam:                1.0
+  clip_eps:           0.1
+  vf_coef:            0.5
+  ppo_epochs:         3
+  policy_lr:          1.0e-4
+  critic_lr:          1.0e-3
+  skill_decile:       9
+  learner_team:       0
+  # No `pbrs:` block. Earlier configs carried `pbrs: {enabled: true, potential:
+  # banked_points}`, but nothing in src reads it (PBRS was never merged), so those
+  # runs trained without shaping. Dropping it changes nothing; it only stops the
+  # config claiming shaping that does not happen.

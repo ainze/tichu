@@ -113,7 +113,8 @@ def play_full_round(
         raise ValueError(f"expected 4 agents (one per seat), got {len(agents)}")
     initial_scores = start_state.public.scores
 
-    grand_callers = _ask_grand(agents, grand_prefixes, decision_observer)
+    grand_callers = _ask_grand(agents, grand_prefixes, decision_observer,
+                               start_scores=start_state.public.scores_at_round_start)
     tichu_callers: set[int] = set()
     state = _with_callers(start_state, grand=grand_callers)
 
@@ -293,7 +294,8 @@ def play_full_round(
 
 
 def _ask_grand(
-    agents: Sequence[Agent], grand_prefixes: Sequence[frozenset], decision_observer=None
+    agents: Sequence[Agent], grand_prefixes: Sequence[frozenset], decision_observer=None,
+    *, start_scores: tuple[int, int] = (0, 0),
 ) -> frozenset[int]:
     """Ask each seat for a Grand-Tichu Call on its synthetic (8,8,8,8) deal-time
     state, in seat order, each seeing the Grand callers asked before it — as the
@@ -303,7 +305,8 @@ def _ask_grand(
     callers: set[int] = set()
     for seat in range(4):
         grand_state = grand_tichu_decision_state(
-            grand_prefixes, seat, grand_tichu_callers=frozenset(callers))
+            grand_prefixes, seat, grand_tichu_callers=frozenset(callers),
+            start_scores=start_scores)
         called = _calls(agents[seat], grand_state.private_view(seat), "grand")
         if decision_observer is not None:
             decision_observer(seat, "grand", grand_state, called)

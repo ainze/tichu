@@ -490,7 +490,8 @@ def _solicit_grand(
             if (seat + 2) % _NUM_PLAYERS in seen:
                 continue
             grand_state = grand_tichu_decision_state(
-                prefixes, seat, grand_tichu_callers=frozenset(seen))
+                prefixes, seat, grand_tichu_callers=frozenset(seen),
+                start_scores=run.state.public.scores_at_round_start)
             items.append((run, grand_state.private_view(seat), grand_state))
         if not items:
             continue
