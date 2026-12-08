@@ -583,15 +583,24 @@ Every CLI has a smoke test that does the full thing on a tiny synthetic dataset.
 
 ## Known limitations and deferred work
 
-The following items are documented but not yet implemented. They live as comments in the relevant modules.
+State as of 2026-12-08, with featurizer v8 served (`cotrain_v8_rulesfix_iter9728`, [ADR-0046](docs/adr/0046-featurizer-v8-non-additive-seat-relative.md)).
 
-- **Schupfen Network implementation.** [ADR-0012](docs/adr/0012-schupfen-is-a-standalone-network.md) carves Schupfen out into a standalone network because a Schupfen Decision is structurally "pick 3 of 14 cards, assign 3 labeled destinations" — not a single-discrete-output decision that fits the shared-trunk multi-head pattern. The `tichu_training/bc/schupfen_model.py` module + `train_schupfen` CLI are not yet implemented; for now the ML Agent falls back to a heuristic at Schupfen-time. Output shape (multi-output, autoregressive decoder, or pointer network) is itself an open design choice to be resolved when the implementation lands.
-- **Wish / dragon_assignment inference decoding.** The BC heads exist and train end-to-end as of [ADR-0011](docs/adr/0011-bc-training-replay-on-the-fly.md), but the `MLAgent` doesn't yet wire the `wish` and `dragon_assignment` head outputs through to concrete engine actions. At inference the ML Agent currently delegates pending-decision moments to `RuleAgent` heuristics. The plumbing is small — argmax + the small index→engine-value mapping — and is the most immediate follow-up.
-- **Negative call examples.** The BSW parser only emits positive Tichu / Grand Tichu calls. Negative examples (a player at a call-decision point who chose not to call) need to be synthesized — deferred to a follow-up.
-- **Trunk sharing between BC and value baseline.** The AWR value baseline is its own small MLP rather than sharing the BC trunk. Cleaner from a wiring standpoint at this stage; trunk sharing is a possible optimization later.
+**Serving and the website (tichu-nuxt)**
+
+- **No closing-Pass Bomb Window on the website.** The served model is trained with the final-pass Bomb Window of [ADR-0047](docs/adr/0047-final-pass-bomb-window.md), but tichu-nuxt does not poll at the closing Pass yet, so the live bot never gets that chance. Polls into an empty trick are answered with Pass.
+- **Strict serving mode is off in the Docker image.** `require_v7` / `require_v8` are on in the v8 serve configs, but `configs/serve_docker.yaml` does not enable them, so a client that drops a v6–v8 field is served on zero-filled inputs instead of getting a 400.
+- **Parity on recorded website games is not built.** `scripts/check_parity.py` checks the training drivers and `/act` bodies; replaying recorded tichu-nuxt matches needs an exporter on the tichu-nuxt side (see `docs/notes/2026-12-05-training-loop-rules-review.md`).
+
+**Rules the training contract leaves out on purpose** (`docs/notes/2026-12-05-training-loop-rules-review.md`, §2)
+
+- **Bombs after a mid-trick Pass, on one's own trick, or by the seat to act under a wish** (E2, E4) are not offered. Bombs onto an empty trick are illegal (ADR-0047). The probe on #110 found no strength gap from the extra after-Pass moments.
+- **Tichu is asked only at the first non-Pass play** ([ADR-0018](docs/adr/0018-tichu-call-featurises-at-first-non-pass-play.md)), never before schupfen, so the partner signal of an early call is not learned (#106, deferred).
+
+**Training**
+
+- **The objective is still the round margin.** v8 nets see the game score at round start, but co-training rewards the round only; the game-level reward is #114.
+- **v8 rider acceptance is unmeasured** (#105 schupfen to a partner who called, #103 Grand Tichu calls split by who called before).
+- **Trunk sharing between BC and the AWR value baseline.** The AWR value baseline is its own small MLP rather than sharing the BC trunk.
 - **ONNX export.** TorchScript is the primary target. The `--format onnx` flag is reserved but currently rejected with a clear message.
-- ~~**BombInterrupt in tournament play.**~~ Done ([ADR-0045](docs/adr/0045-interrupt-cotrain-bomb-windows-always-on.md)): Bomb Windows are always on in `play_round`, `play_full_round` and the PPO rollout.
-- **Tichu calling composed onto play agents.** The play and call models exist as separate networks; a thin wrapper that uses the call models to decide whether to announce Tichu before play begins is a follow-up.
-- **Within-epoch shuffle buffer.** `ParquetBCDataset` iterates the archive in offset order (= chronological by `tools/compress.py` construction). SGD tolerates this, but a bounded shuffle buffer (e.g. 16k examples) would improve within-epoch independence. Documented in ADR-0011's "Consequences" section.
 
 The combination of "what's complete + what's deferred" is also captured in the commit messages, in `documentation/PRD-python-ai-implementation.md`, and across the ADRs under `docs/adr/`.
