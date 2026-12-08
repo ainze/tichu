@@ -1,0 +1,37 @@
+<style>.upd{border:1px solid var(--line);background:var(--head);padding:10px 16px;margin:12px 0 4px;border-radius:6px}.upd h2{margin-top:6px}.upd li{margin:3px 0}</style>
+<section class="upd"><h2>Update 2026-12-05: v8 champion iter-12160 added</h2>
+<p>The original v7 run (2026-09-26) is unchanged: same numbers, same human columns. Its standalone report is kept as
+<a href="report_v7.html">report_v7.html</a>. The new run puts <b>cotrain_v8_reanchor_all iter-12160</b> (ship A/B +3.20/Round vs served)
+against <b>its own v8 BC</b> (the run's warm-start stack) on the <b>same 20,000 deals</b> (pool seed 0). Its standalone report is
+<a href="report_v8.html">report_v8.html</a>; data in <a href="v8_summary.csv">v8_summary.csv</a> and <a href="v8_aa_summary.csv">v8_aa_summary.csv</a>.</p>
+<p><b>Validation (v8):</b> A/A Null Run passed: 0 / 140 Δs survive BH, 94.3% of CIs cover 0, Synthetic-Game win rate 50.6%.
+Champion margin vs its BC is <b>+18.32/Round [16.66, 20.08]</b>, against the promotion gate's +19.3 (v7: +14.06 vs gate +14.67).</p>
+<p><b>How the two champions drifted from their BCs (Δ, each within its own run):</b></p>
+<ul>
+<li><b>Where the margin comes from.</b> v7: card play +12.77, calls −1.55. v8: card play +9.53, calls <b>+3.19</b>.</li>
+<li><b>Same direction of play drift, smaller in v8.</b> Pass with a beat on an opponent's Trick: −10.2pt (v7) vs −6.0pt (v8).
+Phoenix inside a combination: −17.9pt vs −8.9pt. Single leads: +7.5pt vs +5.6pt. Dog lead (partner not called): +12.1pt vs +9.8pt.
+Partner Overtake (partner called): +3.7pt vs +1.9pt.</li>
+<li><b>Calls.</b> v7 cut Grand calls (−2.5pt, mostly at power 2: −14.1pt). v8 does not (Grand −0.0pt overall; power 2 −1.6pt, power 3 +7.7pt).
+Tichu calls +2.8pt (v7) vs +1.0pt (v8). Grand success +0.2pt (v7) vs +2.3pt (v8).</li>
+<li><b>Schupfen moved in v8, not in v7.</b> Dragon → partner −12.5pt (v7 +0.3pt). Dog → opponent +8.4pt (v7 +3.0pt). Highest card to partner (no Grand) −9.1pt (v7 −0.1pt).</li>
+<li><b>Wish.</b> Wishing a rank passed to an opponent: −2.1pt (v7) vs −5.9pt (v8).</li>
+<li><b>Bombs: same amount, different timing.</b> Total Bombs per seat-Round rise by the same small step in both runs (v7 +0.003, v8 +0.003;
+v8 BC 0.115, level with the v7 BC 0.113). The v8 champion moves its Bombs out of the Bomb Window and into its own turn: out of turn on an
+opponent's Trick 9.1% → 4.6% (−4.5pt), in turn when legal 9.8% → 12.5% (+2.7pt). It also ends the Round with a Bomb still in hand more often:
+3.8% → 5.6% (+1.9pt; v7 went the other way, 8.3% → 6.7%).</li>
+</ul>
+<p><b>Baselines differ between runs (BC nets and play loop both changed, so not attributable to either):</b> the v8 BC passes with a beat on
+an opponent's Trick 31.1% (v7 BC 36.0%, humans 30.6%), plays the Phoenix in a combination 49.6% (v7 BC 58.5%), calls Grand 13.0% (v7 BC 10.9%,
+top humans 13.3%), and wishes a rank it passed to an opponent 51% (v7 BC 29%, humans 43%; v8 sees <code>schupfen_given</code>).
+Both champions end near the same pass rate (25.8% / 25.1%) and Phoenix-in-combination rate (40.6% / 40.7%).</p>
+<p class="caveats"><b>Read across runs with care.</b> (1) Each champion plays against its <i>own</i> BC, so v7 and v8 columns are not paired with each other;
+compare Δs, not raw rates. (2) BH runs within each run's panel. (3) Code changed between runs: the v8 run has always-on out-of-turn
+Bomb Windows (ADR-0045), the Dragon-give and wish engine fixes, the no-Grand-over-partner rule, and no partner-trick bomb guard.
+In the v8 run <code>bombs_per_round</code> and <code>bomb_unplayed</code> count Bombs both in turn and out of turn;
+<code>bomb_when_legal</code> is in turn only, and the new <code>bomb_window_taken</code> covers the Bomb Window (v8 only). v7 had no
+Bomb Windows, so its bomb numbers stand as they are, but <code>bomb_unplayed</code> is not comparable across runs: the Windows give a
+held Bomb many more chances to be played (BC 3.8% in v8 vs 8.3% in v7). A Bomb played out of turn also removes later in-turn follow
+Decisions, so in-turn follow metrics (pass with a beat, caller passivity, Partner Overtake) shift between runs as well. (4) v8 nets see the game score, but every Round here starts 0–0, so v8 Synthetic Games are approximate.
+(5) <code>phoenix_combination_when_legal</code> was added after the v7 run, so it has v8 data only.</p>
+</section>

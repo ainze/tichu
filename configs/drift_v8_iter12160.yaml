@@ -1,0 +1,49 @@
+# Behavioral Drift Benchmark (GLOSSARY.md): HOW the v8 champion plays vs its BC.
+#
+# Subject = cotrain_v8_reanchor_all iter 12160 (9th promotion; ship A/B +3.20/round
+#           vs served iter15360). Export: data/export/cotrain_v8_reanchor_all_iter12160.
+# BC      = the run's own WARM-START stack (v8 play BC + resid schupfen/tichu + grand),
+#           exported once with:
+#
+#   py -3.15 -m scripts.export_rollout_weights --warm-start `
+#     --config configs/cotrain_v8_reanchor_all.yaml `
+#     --out C:\workbench\tichu\data\export\bc_v8_warmstart_cotrain_v8_reanchor_all
+#
+# Same pool seed / deals / bootstrap / floor as configs/drift_v7_iter15360.yaml, so the
+# two runs play the same 20,000 deals (each champion against its OWN BC opponents).
+# Both greedy at Skill Decile 9 (the co-train's only decile), live v8 features.
+# v8 nets are score-aware but every Round here starts 0-0 (as in the co-train gate);
+# Synthetic Games are therefore approximate for this pair.
+#
+# No `human` block: the human reference columns live in the v7 run's summary.csv and
+# are not re-replayed here.
+#
+#   1. py -3.15 -m tichu_training.cli.drift_benchmark --config configs/drift_v8_iter12160.yaml --aa
+#   2. py -3.15 -m tichu_training.cli.drift_benchmark --config configs/drift_v8_iter12160.yaml
+
+subject:
+  name: champion-v8-iter12160
+  factory: ml
+  kwargs:
+    checkpoint_path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\policy.pt
+    schupfen_path:   C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\schupfen.pt
+    tichu_call_path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\tichu_call.pt
+    grand_call_path: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\grand_tichu_call.pt
+    skill_decile: 9
+
+bc:
+  name: bc-v8-warmstart
+  factory: ml
+  kwargs:
+    checkpoint_path: C:\workbench\tichu\data\export\bc_v8_warmstart_cotrain_v8_reanchor_all\policy.pt
+    schupfen_path:   C:\workbench\tichu\data\export\bc_v8_warmstart_cotrain_v8_reanchor_all\schupfen.pt
+    tichu_call_path: C:\workbench\tichu\data\export\bc_v8_warmstart_cotrain_v8_reanchor_all\tichu_call.pt
+    grand_call_path: C:\workbench\tichu\data\export\bc_v8_warmstart_cotrain_v8_reanchor_all\grand_tichu_call.pt
+    skill_decile: 9
+
+pool_seed: 0
+n_deals: 20000
+workers: 10
+n_boot: 2000
+floor: 200
+output_dir: C:\workbench\tichu\data\runs\behavioral_drift_v8_iter12160

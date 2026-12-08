@@ -5,7 +5,7 @@ import re
 import numpy as np
 import pandas as pd
 
-from tichu_eval.drift_report import render_report
+from tichu_eval.drift_report import DriftRun, render_comparison, render_report
 
 
 def _rows(metric, family, cell, *, bc, subject, delta, lo, hi, bh=False, suppressed=False,
@@ -131,3 +131,62 @@ def test_numeric_headers_align_with_their_right_aligned_values():
             continue
         for (th_attrs, label), td_attrs in zip(ths, first_row):
             assert ("num" in th_attrs) == ("num" in td_attrs), (label, th_attrs, td_attrs)
+
+
+# --- Comparison report: several Subject-vs-BC runs side by side -----------------
+
+V8 = pd.DataFrame(
+    _rows("dog_lead", "D. Play — leading", "partner called",
+          bc=0.70, subject=0.55, delta=-0.15, lo=-0.18, hi=-0.12, bh=True)
+    + _rows("pass_despite_beat", "E. Play — following", "opponent",
+            bc=0.33, subject=0.21, delta=-0.12, lo=-0.14, hi=-0.10, bh=True)
+    + _rows("phoenix_combination_when_legal", "E. Play — following", "all",
+            bc=0.40, subject=0.30, delta=-0.10, lo=-0.12, hi=-0.08)
+)
+RUNS = [DriftRun("v7 iter-15360", WITH_HUMANS, {"subject": "v7 <champ>", "git": "aaa"}),
+        DriftRun("v8 iter-12160", V8, {"subject": "v8 champ", "git": "bbb"})]
+
+
+def _table(html, metric):
+    return html.split(f'id="m-{metric}"')[1].split("</table>")[0]
+
+
+def test_comparison_lists_each_runs_provenance_escaped():
+    html = render_comparison(RUNS, title="Drift v7 + v8")
+    assert "v7 &lt;champ&gt;" in html and "v8 champ" in html
+    assert html.index("v7 iter-15360") < html.index("v8 iter-12160")
+
+
+def test_comparison_has_one_drift_summary_per_run_with_its_own_survivors():
+    html = render_comparison(RUNS)
+    v7 = html.split('id="drift-summary-v7-iter-15360"')[1].split("</section>")[0]
+    v8 = html.split('id="drift-summary-v8-iter-12160"')[1].split("</section>")[0]
+    assert "partner</td>" in v7 and "partner</td>" not in v8   # v7-only survivor
+    assert "opponent" in v8 and "opponent" not in v7
+    # Each survivor row also shows the other run's Δ for the same cell.
+    assert "-15.0pt" in v7
+    assert "-23.0pt" in v8
+
+
+def test_comparison_tables_carry_every_run_and_the_humans():
+    html = render_comparison(RUNS)
+    dog = _table(html, "dog_lead")
+    group, labels = dog.split("</thead>")[0].split("</tr>")[:2]
+    assert group.index("humans") < group.index("v7 iter-15360") < group.index("v8 iter-12160")
+    assert labels.index("humans (all)") < labels.index("humans (top 10%)") < labels.index(">BC<")
+    for value in ("62.0%", "71.0%", "48.0%", "70.0%", "55.0%", "-23.0pt", "-15.0pt"):
+        assert value in dog
+
+
+def test_comparison_shows_a_dash_where_a_run_lacks_the_cell():
+    html = render_comparison(RUNS)
+    phx = _table(html, "phoenix_combination_when_legal")       # only the v8 run has it
+    assert "40.0%" in phx and "–" in phx
+    wish = _table(html, "wish_fulfilled")                      # only the v7 run has it
+    assert "n too small" in wish
+
+
+def test_comparison_stars_are_per_run():
+    html = render_comparison(RUNS)
+    opp = [r for r in _table(html, "pass_despite_beat").split("<tr>") if "opponent" in r][0]
+    assert opp.count("★") == 1                               # v8 survives, v7 does not

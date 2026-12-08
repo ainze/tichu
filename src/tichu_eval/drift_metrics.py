@@ -314,8 +314,14 @@ def _bomb_when_legal(log) -> pd.DataFrame:
     return _tally(p, "holder", p.action == "bomb")
 
 
+def _subject_bomb_chances(log) -> pd.DataFrame:
+    """The Subject's Play Decisions plus its out-of-turn Bomb Windows (ADR-0045) —
+    every Decision at which it could play a Bomb."""
+    return pd.concat([_subject(log, "play"), _subject(log, "bomb_window")])
+
+
 def _bombs_per_round(log) -> pd.DataFrame:
-    p = _subject(log, "play")
+    p = _subject_bomb_chances(log)
     bombs = p.assign(b=p.action == "bomb").groupby(["arm", "deal", "half"]).b.sum()
     r = log.rounds.set_index(["arm", "deal", "half"])
     r = r.assign(bombs=bombs.reindex(r.index, fill_value=0)).reset_index()
@@ -325,13 +331,23 @@ def _bombs_per_round(log) -> pd.DataFrame:
 
 
 def _bomb_unplayed(log) -> pd.DataFrame:
-    """Seat-Rounds where the Subject held a Bomb at some Play Decision but never
-    played one."""
-    p = _subject(log, "play")
+    """Seat-Rounds where the Subject held a Bomb at some Play Decision or Bomb
+    Window but never played one, in turn or out of turn."""
+    p = _subject_bomb_chances(log)
     g = (p.assign(held=_flag(p, "holds_bomb"), bombed=p.action == "bomb")
          .groupby(["arm", "deal", "half", "seat"], as_index=False)[["held", "bombed"]].any())
     g = g[g.held]
     return _tally(g, _const(g, "all"), ~g.bombed)
+
+
+def _bomb_window_taken(log) -> pd.DataFrame:
+    """Of the Subject's out-of-turn Bomb Windows, the fraction it bombed, by who
+    holds the Trick."""
+    w = _subject(log, "bomb_window")
+    if "action" not in w:                  # a log recorded before windows carried it
+        return _empty()
+    w = w[w.action.notna()]
+    return _tally(w, "holder", w.action == "bomb")
 
 
 def _phoenix_use(log) -> pd.DataFrame:
@@ -449,9 +465,13 @@ METRICS: list[Metric] = [
            _caller_overtake_then_fail),
     Metric("caller_passivity", _E, "As a caller following an opponent with a beat, the Pass rate.",
            _caller_passivity),
-    Metric("bomb_when_legal", _E, "Bombs when a Bomb is legal, by who holds the Trick.",
+    Metric("bomb_when_legal", _E, "Bombs in turn when a Bomb is legal, by who holds the Trick.",
            _bomb_when_legal),
-    Metric("bombs_per_round", _E, "Bombs played per Subject seat-Round.", _bombs_per_round,
+    Metric("bomb_window_taken", _E,
+           "Bombs out of turn when offered a Bomb Window, by who holds the Trick.",
+           _bomb_window_taken),
+    Metric("bombs_per_round", _E, "Bombs played per Subject seat-Round, in turn or out of turn.",
+           _bombs_per_round,
            conditional=False),
     Metric("bomb_unplayed", _E, "Seat-Rounds holding a Bomb that never play one.", _bomb_unplayed),
     Metric("phoenix_use", _E, "How the Phoenix is played.", _phoenix_use),

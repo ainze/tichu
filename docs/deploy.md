@@ -1,0 +1,55 @@
+# Deploy the inference service
+
+`tichu-inference` runs on the usolan VM, in the same compose project as usolan
+(`~/usolan/docker-compose.yml`), next to the Nuxt backend `tichu_production`
+that calls it at `http://tichu-inference:8000`. Images live in ECR repository
+`tichu`. `scripts/deploy.py` (a port of usolan's `scripts/deploy.mjs`) builds,
+pushes and points the service at a new tag. Stdlib Python only, no venv needed.
+
+```powershell
+python scripts/deploy.py --model cotrain_v8_reanchor_all_iter12160            # build HEAD + that export, push, then ask
+python scripts/deploy.py --model cotrain_v8_reanchor_all_iter12160 --deploy   # build, push, deploy
+python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter12160   # promote / roll back, no build
+```
+
+- **The image is code + weights.** Code is `HEAD` (a dirty tree is refused;
+  a branch other than `main` or behind `origin/main` asks first). Weights are
+  an export dir under `C:\workbench\tichu\data\export` (override with
+  `--export-root`), passed as a BuildKit named context like `docker/build.ps1`.
+  The dir must hold `policy.pt`, `schupfen.pt`, `tichu_call.pt` and
+  `grand_tichu_call.pt` — the names `configs/serve_docker.yaml` loads.
+- **Tags** are `yyyyMMdd-<git short sha>-<model>`. No `:latest`; the VM pins exact tags.
+- Built for `linux/amd64` with `docker buildx build --push`.
+- **Every question comes first** (branch warning, deploy menu, retyping the
+  tag); after that, build and deploy run unattended.
+- On the VM the script prints the current `/health`, pulls the image *before*
+  editing anything, changes `TICHU_INFERENCE_TAG` in `~/usolan/.env` (keeping
+  `.env.bak`), restarts only `tichu-inference`, waits up to 90s for `/health`,
+  and checks the running container uses the new image. It prints the tag it
+  replaced, so a rollback is `--tag <previous>`.
+- **Check the client contract.** `/health` reports `featurizer_version` and
+  `requires_v7` / `requires_v8`. A model that needs a newer featurizer than
+  tichu-nuxt sends answers `/act` with 400s, and the backend then falls back
+  to the rule bot. Healthy is not enough; compare these before and after.
+
+## One-time setup
+
+Steps 1–3 are the same as usolan's README → Deploy (ssh alias `uso`, AWS SSO
+profile `admin`, Docker + the ECR credential helper on Windows). Override the
+ssh alias with `TICHU_SSH_HOST` and the AWS profile with `AWS_PROFILE`.
+
+**4. VM: inference tag in `.env`.** In `~/usolan/docker-compose.yml` the
+`tichu-inference` image line must read
+
+```yaml
+  tichu-inference:
+    image: 746783052363.dkr.ecr.eu-west-1.amazonaws.com/tichu:${TICHU_INFERENCE_TAG}
+```
+
+with the currently running tag in `~/usolan/.env`:
+
+```
+TICHU_INFERENCE_TAG=cotrain-v7-iter15360
+```
+
+The deploy script refuses to run until both are in place.

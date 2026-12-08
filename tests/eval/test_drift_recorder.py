@@ -325,3 +325,24 @@ def test_play_row_flags_a_legal_phoenix_combination():
     # Following a lone King: only singles (and Pass) can be played.
     row = _first_play_row(_mid_trick(holder=1, current=2, current_hand={PHOENIX, _c(9)}))
     assert not row["phoenix_combo_legal"]
+
+
+def test_bomb_window_rows_carry_the_answer_and_the_trick_holder():
+    # ADR-0045: an out-of-turn Bomb Window is its own Decision. Its row must say
+    # whether the seat bombed, or bomb metrics silently miss out-of-turn Bombs.
+    from tests.eval.test_play_full import AlwaysBombsInWindows
+
+    rows = []
+    for pos in _positions(30):
+        rows += [r for r in _record(tuple(AlwaysBombsInWindows() for _ in range(4)), pos).decisions
+                 if r["kind"] == "bomb_window"]
+    assert rows, "no Bomb Window in 30 rounds"
+    assert {r["action"] for r in rows} == {"bomb"}              # this agent always bombs
+    assert all(r["holder"] in ("partner", "opponent") for r in rows)
+    assert all(r["holds_bomb"] for r in rows)
+
+    declined = []
+    for pos in _positions(30):
+        declined += [r for r in _record(tuple(RuleAgent() for _ in range(4)), pos).decisions
+                     if r["kind"] == "bomb_window"]
+    assert declined and {r["action"] for r in declined} == {"pass"}
