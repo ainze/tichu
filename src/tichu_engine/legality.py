@@ -187,19 +187,21 @@ def legal_bomb_interrupts(state: GameState, player: int) -> frozenset[Bomb]:
     """Bombs that `player` may play out-of-turn to interrupt the current trick.
 
     Returns empty when `player` is the current player (their bombs are part
-    of legal_actions instead) or when no bomb in their hand beats the current
-    top. When the trick is empty (previous trick just resolved, current
-    player hasn't led yet), any bomb in the player's hand is a legal preempt
-    — BSW logs treat preempt-bombs by non-current players as bomb interrupts
-    that seize the lead.
+    of legal_actions instead), while a decision is pending (a Wish, Dragon give
+    or Schupfen is owed first; a bomb would overwrite it), when the trick is
+    empty, or when no bomb in
+    their hand beats the current top. The rulebook allows a bomb only "on a
+    card combination on the table"; the BSW bombs that once looked like
+    empty-trick pre-empts are final-pass bombs, played on the closing state
+    (`engine.final_pass_window`, ADR-0047).
     """
-    if player == state.public.current_player:
+    if player == state.public.current_player or state.public.pending_decision is not None:
+        return frozenset()
+    top = state.public.trick.top_combination
+    if top is None:
         return frozenset()
     hand = state.hands[player]
     bombs: set[Bomb] = set(enumerate_four_of_a_kind_bombs(hand)) | set(enumerate_straight_flush_bombs(hand))
-    top = state.public.trick.top_combination
-    if top is None:
-        return frozenset(bombs)
     return frozenset(b for b in bombs if _beats(b, top))  # type: ignore[arg-type]
 
 

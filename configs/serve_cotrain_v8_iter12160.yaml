@@ -11,18 +11,21 @@
 # has no A/B, so this is the bundle with evidence behind it.
 #
 # CLIENT REQUIREMENTS. A v8 service needs a client that
-#   - expects `featurizer_version: "v8"` on GET /health (tichu-nuxt pins "v7"),
+#   - expects `featurizer_version: "v8"` on GET /health (tichu-nuxt main pins "v8"),
 #   - sends `private_state.schupfen_given` [to_next, to_partner, to_previous],
 #   - sends `public.scores` as the game score at the START of the round.
 # Contract: docs/handoffs/2026-11-15-featurizer-v8-client-and-adapter.md.
 #
-# --require-v8 : NOT YET, for the same reason --require-v7 started off. Order:
-#   1. ship the client change (schupfen_given),
-#   2. confirm it is arriving,
-#   3. THEN restart with --require-v8 (or `require_v8: true` below).
-# Until step 3 a client that omits the field is served with the 168
-# schupfen_given dims at zero, below strength, and no metric says so.
-# GET /health reports `requires_v8`.
+# STRICT INPUT (review note 2026-12-05, S5): ON. The tichu-nuxt client on main
+# (c69982e) expects featurizer v8 and sends `schupfen_given`, `rich_history` and
+# every v6 accumulator, so a payload missing any of them is a broken client:
+#   require_v7 -> 400 without `rich_history` or any of round_points_by_player,
+#                 played_cards_by_player, declined_top_by_player,
+#                 lead_summary_by_player, pass_stats_by_player;
+#   require_v8 -> 400 on a post-exchange payload without full `schupfen_given`.
+# Deploy order: the website build that sends these fields must be live BEFORE
+# this service restarts with this file, or every bot request fails with a 400.
+# GET /health reports `requires_v7` / `requires_v8`.
 #
 # Single checkpoint serves all ML tiers; Difficulty = the Skill Decile fed to the
 # Skill Embedding (ADR-0027). `easy` is the RuleAgent baseline (ADR-0003).
@@ -56,5 +59,8 @@ agents:
     checkpoint: C:\workbench\tichu\data\export\cotrain_v8_reanchor_all_iter12160\policy.pt
     skill_decile: 9
     <<: *shared_nets
+
+require_v7: true
+require_v8: true
 
 port: 8000

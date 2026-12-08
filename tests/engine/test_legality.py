@@ -376,13 +376,14 @@ def _state_with_per_player_hands(
     return GameState(hands=tuple(hands), public=public)
 
 
-def test_bomb_interrupts_on_empty_trick_returns_all_holder_bombs():
-    # BSW allows a non-current player to preempt-bomb when the previous trick
-    # has resolved and the trick winner has not yet led. The bomb seizes the
-    # lead. Default current_player is 0; the bomb-holder is player 1.
+def test_no_bomb_interrupt_on_an_empty_trick():
+    # Rulebook: a bomb is played "on a card combination on the table" — not onto
+    # an empty trick (ADR-0047). The BSW bombs that looked like empty-trick
+    # pre-empts are final-pass bombs, which the replay now steps on the closing
+    # state. Default current_player is 0; the bomb-holder is player 1.
     bomb_cards = (_c(Suit.JADE, 7), _c(Suit.SWORD, 7), _c(Suit.PAGODA, 7), _c(Suit.STAR, 7))
     state = _state_with_per_player_hands({1: frozenset(bomb_cards)})
-    assert legal_bomb_interrupts(state, player=1) == frozenset({FourOfAKindBomb(*bomb_cards)})
+    assert legal_bomb_interrupts(state, player=1) == frozenset()
     # The current player (player 0) gets their bombs via legal_actions, not interrupts.
     assert legal_bomb_interrupts(state, player=0) == frozenset()
 
@@ -501,13 +502,13 @@ def test_out_of_turn_following_offers_pass_and_bomb_interrupts():
     assert legal == frozenset({PASS, BombInterrupt(player=3, bomb=FourOfAKindBomb(*bomb_cards))})
 
 
-def test_out_of_turn_on_empty_trick_still_offers_pass():
-    from tichu_engine.legality import BombInterrupt, legal_actions_for
+def test_out_of_turn_on_empty_trick_offers_only_pass():
+    # A client may still poll an idle seat on an empty trick; the answer is Pass.
+    from tichu_engine.legality import legal_actions_for
 
     bomb_cards = (_c(Suit.JADE, 7), _c(Suit.SWORD, 7), _c(Suit.PAGODA, 7), _c(Suit.STAR, 7))
     state = _state_with_per_player_hands({1: frozenset(bomb_cards)}, current_player=0)
-    legal = legal_actions_for(_private(state, 1))
-    assert legal == frozenset({PASS, BombInterrupt(player=1, bomb=FourOfAKindBomb(*bomb_cards))})
+    assert legal_actions_for(_private(state, 1)) == frozenset({PASS})
 
 
 def test_out_of_turn_without_a_bomb_is_pass_only():

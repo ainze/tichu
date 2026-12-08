@@ -292,7 +292,25 @@ def _rich_history_from_json(blob: dict) -> RichHistory:
     )
 
 
+# Wire fields the policy reads that the lenient decode zero-fills when absent.
+# `round_points_by_player` also feeds `team_scores` (the round-start scores are
+# rebuilt from it). Strict mode (`require_v7`) requires them all: a client new
+# enough to send `rich_history` sends every one (review note 2026-12-05, S5).
+_V6_FEATURE_KEYS = (
+    "round_points_by_player", "played_cards_by_player", "declined_top_by_player",
+    "lead_summary_by_player", "pass_stats_by_player",
+)
+
+
 def public_state_from_json(blob: dict, *, require_v7: bool = False) -> PublicState:
+    if require_v7:
+        missing = [k for k in _V6_FEATURE_KEYS if k not in blob]
+        if missing:
+            raise ValueError(
+                f"wire PublicState is missing {missing}: strict mode (require_v7) "
+                "refuses to zero-fill feature fields that training saw populated. "
+                "Send them, or unset require_v7 to accept the degraded input."
+            )
     round_points = tuple(int(x) for x in blob.get("round_points_by_player", (0, 0, 0, 0)))
     return PublicState(
         current_player=int(blob["current_player"]),

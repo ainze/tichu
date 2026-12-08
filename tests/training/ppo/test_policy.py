@@ -290,3 +290,65 @@ def test_the_real_policy_answers_bomb_windows_with_pass_or_a_bomb():
             assert bool(s.legal_mask[pass_idx])
             assert int(s.legal_mask.sum()) >= 2  # Pass + at least one bomb
     assert windows > 0, "the learner was never offered a Bomb Window in 40 rounds"
+
+
+def test_rollout_trunk_mask_matches_serving_at_every_play_decision(monkeypatch):
+    """Review 2026-12-05 S2: the play trunk must see the SERVED mask.
+
+    BC, the promotion gate (MLAgent) and serving feed the trunk the bombs-only
+    mask at a Bomb Window; the rollout used to feed {bombs + Pass}, so the
+    learner's window steps used an input the shipped model never meets. Sampling
+    still ranges over Pass + bombs; only the trunk input must match serving.
+    """
+    import tichu_training.ppo.policy as pol
+    from tichu_inference.ml_agent import _trunk_legal_mask
+
+    torch.manual_seed(0)
+    policy = _tiny_policy_with_mask()
+    real_fwd, real_act = pol.forward_play_model, pol.BatchedPolicy.act_play_batch
+    forwarded: list = []
+    pairs: list = []
+
+    def recording_fwd(model, features, skill, legal_masks=None):
+        forwarded.append(legal_masks.clone())
+        return real_fwd(model, features, skill, legal_masks)
+
+    def recording_act(self, decisions):
+        out = real_act(self, decisions)
+        pairs.extend(zip(decisions, forwarded.pop()))
+        return out
+
+    monkeypatch.setattr(pol, "forward_play_model", recording_fwd)
+    monkeypatch.setattr(pol.BatchedPolicy, "act_play_batch", recording_act)
+    for pos in generate_full_position_pool(seed=0, n=40):
+        collect_rollout([pos], policy, opponent_policy=policy, learner_team=0)
+
+    windows = closing = 0
+    for (seat, private_state, _gs), trunk in pairs:
+        if seat != private_state.public.current_player:
+            windows += 1
+            # ADR-0047 closing-Pass window: the turn is back with the trick's owner.
+            closing += private_state.public.current_player == private_state.public.trick.leader
+        served = _trunk_legal_mask(private_state, is_play_decision=True)[0].bool()
+        assert torch.equal(trunk.bool(), served), (seat, private_state.public.trick)
+    assert windows > 0, "no Bomb Window decision in 40 rounds"
+    assert closing > 0, "no closing-Pass Bomb Window in 40 rounds"
+
+
+def test_build_batch_feeds_the_trunk_the_served_mask_at_bomb_windows():
+    from tichu_engine.legality import PASS
+    from tichu_training.action_space import play_intent_index
+
+    torch.manual_seed(0)
+    policy = _tiny_policy_with_mask()
+    pass_idx = play_intent_index(PASS)
+    trajs = []
+    for pos in generate_full_position_pool(seed=0, n=40):
+        trajs += collect_rollout([pos], policy, opponent_policy=policy, learner_team=0)
+    batch = build_batch(trajs, skill_decile=9, gamma=1.0, lam=1.0)
+    window = torch.tensor([s.bomb_window for t in trajs for s in t.steps])
+    assert window.any()
+    # Sampling (and so the ratio / KL / entropy) keeps Pass; the trunk input drops it.
+    assert batch.legal_masks[window, pass_idx].all()
+    assert not batch.trunk_masks[window, pass_idx].any()
+    assert torch.equal(batch.trunk_masks[~window], batch.legal_masks[~window])

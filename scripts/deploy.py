@@ -167,7 +167,7 @@ def deploy(tag: str) -> tuple[int, dict]:
     # Bytes with LF endings: a CRLF script breaks `bash -s` on the VM.
     script = (ROOT / "scripts" / "deploy-remote.sh").read_bytes().replace(b"\r\n", b"\n")
     remote_cmd = " ".join(["bash", "-s", "--", TAG_KEY, SERVICE, IMAGE, tag, REGISTRY, REGION])
-    state: dict = {"previous_tag": None, "missing_key": False, "not_interpolated": False}
+    state: dict = {"previous_tag": None, "missing_key": False, "not_interpolated": False, "healthy": False}
     proc = subprocess.Popen(["ssh", SSH_HOST, remote_cmd], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert proc.stdin and proc.stdout
     proc.stdin.write(script)
@@ -180,7 +180,9 @@ def deploy(tag: str) -> tuple[int, dict]:
             state["missing_key"] = True
         elif line == "@@NOT_INTERPOLATED":
             state["not_interpolated"] = True
-        elif line != "@@HEALTHY":
+        elif line == "@@HEALTHY":
+            state["healthy"] = True
+        else:
             print(line, flush=True)
     return proc.wait(), state
 
@@ -269,6 +271,10 @@ def main() -> None:
              "Do the one-time VM setup in docs/deploy.md. Nothing was changed.")
     if code != 0:
         fail(f"Deploy failed (exit {code}).\n{rollback}")
+    if not state["healthy"]:
+        # Exit 0 without the marker = the remote script ended early (it once
+        # did: a stdin-reading command swallowed the rest of `bash -s`).
+        fail(f"The remote script exited 0 but never reported {SERVICE} healthy; the deploy did not complete.\n{rollback}")
 
     print(f"\n✔ {SERVICE}: {prev or '?'} → {tag} (healthy)")
     if prev and prev != tag:

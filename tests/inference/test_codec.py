@@ -236,6 +236,35 @@ def test_strict_mode_rejects_a_payload_without_the_v7_block():
         public_state_from_json(blob, require_v7=True)
 
 
+_V6_FEATURE_KEYS = (
+    "round_points_by_player", "played_cards_by_player", "declined_top_by_player",
+    "lead_summary_by_player", "pass_stats_by_player",
+)
+
+
+@pytest.mark.parametrize("key", _V6_FEATURE_KEYS)
+def test_strict_mode_rejects_a_payload_missing_a_v6_feature_field(key):
+    """Review note 2026-12-05, S5: strict mode covered only `rich_history`; the
+    v6 fields the policy still reads (round points feed `team_scores`, the
+    others whole feature sections) decoded to zeros with nothing said. A client
+    new enough to send `rich_history` sends all of these, so strict mode now
+    requires them too. The lenient default is unchanged."""
+    ps = deal_initial_state(seed=0).private_view(0)
+    blob = public_state_to_json(ps.public)
+    del blob[key]
+
+    public_state_from_json(blob)  # lenient: still decodes
+
+    with pytest.raises(ValueError, match=key):
+        public_state_from_json(blob, require_v7=True)
+
+
+def test_strict_mode_accepts_a_complete_payload():
+    ps = deal_initial_state(seed=0).private_view(0)
+    blob = public_state_to_json(ps.public)
+    assert public_state_from_json(blob, require_v7=True) == ps.public
+
+
 def test_v8_schupfen_given_round_trips_next_to_schupfen_received():
     """v8 (ADR-0046, #102): self-only schupfen_given [to_next, to_partner,
     to_previous] survives the wire round-trip with the same card encoding as
