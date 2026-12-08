@@ -48,10 +48,13 @@ echo "@@PREVIOUS_TAG=${OLD_TAG}"
 
 # The /health JSON carries featurizer_version / requires_v7 / requires_v8 —
 # the client contract the Nuxt backend must speak. Show it before and after.
+# `</dev/null` is load-bearing: this script arrives on stdin (`bash -s`), and
+# `docker compose exec` reads stdin, so without it the first health() call
+# swallowed the rest of the script and bash exited 0 having changed nothing.
 health() {
   "${DC[@]}" exec -T "$SERVICE" python -c \
     "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read().decode())" \
-    2>/dev/null
+    2>/dev/null </dev/null
 }
 echo "==> Current ${SERVICE} /health: $(health || echo '(not answering)')"
 
@@ -77,7 +80,7 @@ if [ -n "$RESOLVED" ] && [ "$RESOLVED" != "$REF" ]; then
 fi
 
 echo "==> Restarting ${SERVICE} only"
-"${DC[@]}" up -d --no-deps "$SERVICE"
+"${DC[@]}" up -d --no-deps "$SERVICE" </dev/null
 
 # Model load takes a few seconds; the image's own healthcheck allows 20s start.
 echo "==> Waiting for ${SERVICE} /health (up to 90s)"
