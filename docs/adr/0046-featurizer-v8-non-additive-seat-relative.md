@@ -1,6 +1,6 @@
 # ADR-0046: Featurizer v8 — non-additive, Seat-Relative Encoding
 
-- **Status:** Proposed. Scope agreed in the grilling session of 2026-11-14; the layout is frozen at 965 dims (the #102 gate in §7 closed on 2026-11-15). Built on `claude/featurizer-v8-integration`; not yet materialised or trained.
+- **Status:** Accepted (2026-12-08). Layout frozen at 965 dims on 2026-11-15 (#102 gate, §7); built in PR #116; the corpus re-materialised and the stack retrained on the rules fixes of PR #125. Served in production since 2026-12-08 as `cotrain_v8_rulesfix_iter9728` (§10 bar met: +4.1 [+2.9, +5.2] per Round against the served v7 export iter-15360 in the promotion gate, and +1.28 [−1.00, +3.53] against the first v8 champion iter-12160 in a 40,000-game seat-swapped A/B).
 - **Date:** 2026-11-15
 - **Overturns** the additive rule of [ADR-0044](0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md) §1 (`featurize(...)[:591]` byte-identical to v6) for v8 and later.
 - **Related:** [ADR-0038](0038-featurizer-v6-played-by-and-schupfen-received.md) (relative-seat planes, `schupfen_received`), [ADR-0045](0045-interrupt-cotrain-bomb-windows-always-on.md) (Bomb Windows, kept on), [ADR-0018](0018-tichu-call-featurises-at-first-non-pass-play.md) (Tichu call timing), [ADR-0025](0025-full-strength-tournament-is-the-only-variant-and-includes-calls.md) (Grand Tichu asked in seat order). Issues: #101, #102, #103, #104, #105.
