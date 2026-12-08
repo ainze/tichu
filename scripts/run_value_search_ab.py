@@ -71,6 +71,9 @@ def main(argv=None) -> int:
     p.add_argument("--t", type=float, default=2.5)
     p.add_argument("--tau", type=float, default=None,
                    help="points per nat; switches to the policy+value rule")
+    p.add_argument("--sampler", default="legacy", choices=("legacy", "uniform", "oracle"),
+                   help="world source: legacy (biased), uniform (fair deal + hard facts), "
+                        "oracle (the true deal; a cheating ceiling, 1 world)")
     args = p.parse_args(argv)
 
     from tichu_eval.full_position_pool import load_full_position_pool
@@ -97,7 +100,7 @@ def main(argv=None) -> int:
             build_value_search_agent, export_dir=args.export_dir,
             value_path=None if depth is None else args.value,
             worlds=args.worlds, top_k=args.top_k, depth=depth,
-            delta_threshold=args.delta, t_threshold=args.t, mix_tau=args.tau, seed=k,
+            delta_threshold=args.delta, t_threshold=args.t, mix_tau=args.tau, seed=k, sampler=args.sampler,
             stats_dir=str(out_dir / "stats"))
         max_chunk = max(1, len(positions) // (args.workers * 3))
         totals, bonuses = collect_pair_deltas(

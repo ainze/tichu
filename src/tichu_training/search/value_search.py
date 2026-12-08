@@ -32,7 +32,11 @@ from tichu_engine.legality import legal_actions_for
 from tichu_ml.agent import Agent
 from tichu_training.search.belief_chooser import asked_tichu_from_public
 from tichu_training.search.blunder_miner import candidate_alternatives
-from tichu_training.search.determinize import sample_determinized_world
+from tichu_training.search.determinize import (
+    sample_determinized_world,
+    sample_uniform_world,
+)
+from tichu_engine.state import GameState
 from tichu_training.search.full_state_value import (
     leaf_features,
     resume_round,
@@ -78,6 +82,9 @@ def pick_action_mixed(values: np.ndarray, log_probs, *, tau: float) -> int:
     return int(np.argmax(score))
 
 
+SAMPLERS = ("legacy", "uniform", "oracle")
+
+
 class ValueSearchAgent(Agent):
     """The policy, with its Play Decisions re-checked by Value Search. Schupfen,
     calls, Wish and Dragon give stay the policy's.
@@ -89,9 +96,14 @@ class ValueSearchAgent(Agent):
     def __init__(self, policy, value, *, field=None, worlds: int = 20, top_k: int = 4,
                  depth: int | None = 0, delta_threshold: float = 10.0,
                  t_threshold: float = 2.5, mix_tau: float | None = None, seed: int = 0,
-                 round_start_scores=(0, 0), stats_dir=None) -> None:
+                 round_start_scores=(0, 0), stats_dir=None,
+                 sampler: str = "legacy") -> None:
         if value is None and depth is not None:
             raise ValueError("a value net is required unless depth is None")
+        if sampler not in SAMPLERS:
+            raise ValueError(f"sampler must be one of {SAMPLERS}, got {sampler!r}")
+        self._sampler = sampler
+        self._true_start = None  # oracle: (start hands, schupfen_received)
         self._policy = policy
         self._value = value
         self._field = field if field is not None else [policy] * 4
@@ -152,8 +164,7 @@ class ValueSearchAgent(Agent):
         played in each of the shared worlds."""
         seat = private_state.player
         asked = asked_tichu_from_public(private_state.public)
-        worlds = [sample_determinized_world(private_state, None, self._rng)
-                  for _ in range(self._worlds)]
+        worlds = self._sample_worlds(private_state)
         values = np.zeros((len(candidates), len(worlds)), dtype=np.float64)
         leaves: list[np.ndarray] = []
         where: list[tuple[int, int, int]] = []  # (candidate, world, sign)
@@ -174,6 +185,41 @@ class ValueSearchAgent(Agent):
             for (c, w, sign), pred in zip(where, preds):
                 values[c, w] = sign * float(pred)
         return values
+
+    def on_round_start_oracle(self, state: GameState) -> None:
+        """Tournament hook (`play_full_round`): the true GameState at this seat's
+        first Play Decision. Only the oracle sampler uses it. Hands then are
+        start hands minus cards already played, so the start hands are
+        recovered by adding the played cards back; later decisions subtract
+        whatever has been played since."""
+        if self._sampler != "oracle":
+            return
+        played = state.public.played_cards_by_player
+        start = tuple(frozenset(state.hands[s] | played[s]) for s in range(4))
+        self._true_start = (start, state.schupfen_received)
+
+    def _sample_worlds(self, private_state) -> list:
+        if self._sampler == "legacy":
+            return [sample_determinized_world(private_state, None, self._rng)
+                    for _ in range(self._worlds)]
+        if self._sampler == "uniform":
+            return [sample_uniform_world(private_state, self._rng)
+                    for _ in range(self._worlds)]
+        return [self._true_world(private_state)]
+
+    def _true_world(self, private_state) -> GameState:
+        """The real deal (oracle arm: a cheating ceiling, never servable)."""
+        if self._true_start is None:
+            raise RuntimeError("oracle sampler needs on_round_start_oracle first")
+        start, received = self._true_start
+        public = private_state.public
+        played = public.played_cards_by_player
+        hands = tuple(frozenset(start[s] - played[s]) for s in range(4))
+        if hands[private_state.player] != private_state.hand or any(
+                len(hands[s]) != public.hand_sizes[s] for s in range(4)):
+            raise RuntimeError("oracle world disagrees with the observation "
+                               "(stale round start?)")
+        return GameState(hands=hands, public=public, schupfen_received=received)
 
     def _write_stats(self) -> None:
         self._stats_path.parent.mkdir(parents=True, exist_ok=True)
