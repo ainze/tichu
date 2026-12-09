@@ -59,6 +59,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--export-dir", required=True)
     p.add_argument("--value", default=None)
+    p.add_argument("--opponent-export", default=None,
+                   help="plain opponent export (default: --export-dir, i.e. self-play copies)")
     p.add_argument("--pool", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--n-deals", type=int, required=True)
@@ -87,7 +89,8 @@ def main(argv=None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     pool = load_full_position_pool(Path(args.pool))[args.deal_offset: args.deal_offset + args.n_deals]
     depth = None if args.depth < 0 else args.depth
-    builder_b = partial(build_export_agent, export_dir=args.export_dir)
+    builder_b = partial(build_export_agent,
+                        export_dir=args.opponent_export or args.export_dir)
     t0 = time.monotonic()
     for k in range(args.n_shards):
         out_path = out_dir / f"shard_{k:04d}.npz"
