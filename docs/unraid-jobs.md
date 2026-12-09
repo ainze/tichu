@@ -18,23 +18,30 @@ server with `docker save | ssh docker load`, only when its content changes.
 
 ## One-time setup
 
-1. **Unraid SSH.** SSH is on by default for `root` (Settings → Management
-   Access). Put the desktop's public key in Unraid's root
-   authorized keys so it survives a reboot: Users → root → SSH authorized
-   keys (Unraid 6.10+), or append it to
-   `/boot/config/ssh/root/authorized_keys` on older versions.
-2. **SSH alias on the desktop.** In `C:\Users\<you>\.ssh\config`:
+1. **A key for the desktop.** In PowerShell on the desktop:
+
+   ```powershell
+   ssh-keygen -t ed25519 -N '""' -C tichu-jobs -f $HOME\.ssh\tichu_tower
+   Get-Content $HOME\.ssh\tichu_tower.pub
+   ```
+
+   Paste the printed line into Unraid: Users → root → **SSH authorized keys**
+   → Apply. Unraid keeps it on the flash drive, so it survives reboots.
+   SSH itself is on by default (Settings → Management Access → Use SSH).
+2. **SSH alias on the desktop.** Append to `C:\Users\<you>\.ssh\config`:
 
    ```
-   Host unraid
-       HostName <server IP or hostname>
+   Host tower
+       HostName tower
        User root
-       IdentityFile ~/.ssh/id_ed25519
+       IdentityFile ~/.ssh/tichu_tower
+       IdentitiesOnly yes
        ServerAliveInterval 30
    ```
 
-   Check with `ssh -o BatchMode=yes unraid docker version`. The launcher
-   uses BatchMode, so it fails rather than hanging on a password prompt.
+   Then connect once interactively (`ssh tower`) to accept the host key, and
+   check `ssh -o BatchMode=yes tower docker version`. The launcher uses
+   BatchMode, so it fails rather than hanging on a password prompt.
 3. **A share.** Create a share named `tichu` (Shares → Add Share). The default
    root is `/mnt/user/tichu`. Set `TICHU_JOBS_ROOT` if you use another path.
    The cache pool is the better home if you have one, because jobs read exports
@@ -47,7 +54,7 @@ Defaults can be overridden with environment variables on the desktop:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TICHU_JOBS_HOST` | `unraid` | ssh host or alias; `local` = this machine's Docker (testing) |
+| `TICHU_JOBS_HOST` | `tower` | ssh host or alias; `local` = this machine's Docker (testing) |
 | `TICHU_JOBS_ROOT` | `/mnt/user/tichu` | root dir on the server |
 | `TICHU_JOBS_USER` | `99:100` | uid:gid the container runs as (Unraid `nobody:users`), `""` = root |
 | `TICHU_DATA` | main checkout's `data/` | local data dir |
