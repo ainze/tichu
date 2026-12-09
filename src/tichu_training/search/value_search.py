@@ -88,7 +88,8 @@ SAMPLERS = ("legacy", "uniform", "partial", "oracle")
 
 def _revealed_by_partial_oracle(card) -> bool:
     """Dragon, Phoenix and the four Aces: the cards a strong player tracks.
-    Bombs are deliberately left hidden (nothing public gives them away)."""
+    Bombs are deliberately left hidden (nothing public gives them away).
+    Aces are revealed at rank level only (count per seat, not suit)."""
     return card in (DRAGON, PHOENIX) or (isinstance(card, Card) and card.rank == 14)
 
 
@@ -215,10 +216,23 @@ class ValueSearchAgent(Agent):
         if self._sampler == "partial":
             true = self._true_world(private_state)
             root = private_state.player
+            # Dragon and Phoenix: their true holder. Aces: only how many each
+            # seat holds (rank-level, as a human reads it); which suit goes
+            # where is re-dealt in every world.
             pins = {c: s for s in range(4) if s != root
-                    for c in true.hands[s] if _revealed_by_partial_oracle(c)}
-            return [sample_uniform_world(private_state, self._rng, pins=pins)
-                    for _ in range(self._worlds)]
+                    for c in true.hands[s] if c in (DRAGON, PHOENIX)}
+            ace_seats = [s for s in range(4) if s != root for c in true.hands[s]
+                         if isinstance(c, Card) and c.rank == 14]
+            aces = [c for s in range(4) if s != root for c in true.hands[s]
+                    if isinstance(c, Card) and c.rank == 14]
+            worlds = []
+            for _ in range(self._worlds):
+                self._rng.shuffle(aces)
+                world_pins = dict(pins)
+                world_pins.update(zip(aces, ace_seats))
+                worlds.append(sample_uniform_world(private_state, self._rng,
+                                                   pins=world_pins))
+            return worlds
         return [self._true_world(private_state)]
 
     def _true_world(self, private_state) -> GameState:

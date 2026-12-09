@@ -240,7 +240,7 @@ def test_resume_reproduces_rounds_played_by_the_v8_champion():
                                 position.state.public.scores) == result.total
 
 
-def test_partial_oracle_reveals_only_dragon_phoenix_and_aces():
+def test_partial_oracle_reveals_dragon_phoenix_and_ace_counts_only():
     from tichu_engine.cards import DRAGON, PHOENIX, Card
 
     policy = RuleAgent()
@@ -248,9 +248,17 @@ def test_partial_oracle_reveals_only_dragon_phoenix_and_aces():
     position = generate_full_position_pool(seed=8, n=1)[0]
     _result, seen = _record([policy] * 4, position)
     agent.on_round_start_oracle(seen[0][1])
-    revealed = lambda c: c in (DRAGON, PHOENIX) or (isinstance(c, Card) and c.rank == 14)
+    special = lambda c: c in (DRAGON, PHOENIX)
+    ace = lambda c: isinstance(c, Card) and c.rank == 14
+    suits_vary = False
     for seat, gs, _action in seen[::5]:
+        layouts = set()
         for world in agent._sample_worlds(gs.private_view(seat)):
             for s in range(4):
-                assert {c for c in world.hands[s] if revealed(c)} == \
-                    {c for c in gs.hands[s] if revealed(c)}
+                assert {c for c in world.hands[s] if special(c)} == \
+                    {c for c in gs.hands[s] if special(c)}
+                assert sum(map(ace, world.hands[s])) == sum(map(ace, gs.hands[s]))
+            layouts.add(tuple(frozenset(c for c in world.hands[s] if ace(c))
+                              for s in range(4)))
+        suits_vary |= len(layouts) > 1
+    assert suits_vary  # which Ace sits where is not revealed
