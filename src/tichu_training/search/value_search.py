@@ -36,6 +36,7 @@ from tichu_training.search.determinize import (
     sample_determinized_world,
     sample_uniform_world,
 )
+from tichu_engine.cards import DRAGON, PHOENIX, Card
 from tichu_engine.state import GameState
 from tichu_training.search.full_state_value import (
     leaf_features,
@@ -82,7 +83,13 @@ def pick_action_mixed(values: np.ndarray, log_probs, *, tau: float) -> int:
     return int(np.argmax(score))
 
 
-SAMPLERS = ("legacy", "uniform", "oracle")
+SAMPLERS = ("legacy", "uniform", "partial", "oracle")
+
+
+def _revealed_by_partial_oracle(card) -> bool:
+    """Dragon, Phoenix and the four Aces: the cards a strong player tracks.
+    Bombs are deliberately left hidden (nothing public gives them away)."""
+    return card in (DRAGON, PHOENIX) or (isinstance(card, Card) and card.rank == 14)
 
 
 class ValueSearchAgent(Agent):
@@ -192,7 +199,7 @@ class ValueSearchAgent(Agent):
         start hands minus cards already played, so the start hands are
         recovered by adding the played cards back; later decisions subtract
         whatever has been played since."""
-        if self._sampler != "oracle":
+        if self._sampler not in ("oracle", "partial"):
             return
         played = state.public.played_cards_by_player
         start = tuple(frozenset(state.hands[s] | played[s]) for s in range(4))
@@ -204,6 +211,13 @@ class ValueSearchAgent(Agent):
                     for _ in range(self._worlds)]
         if self._sampler == "uniform":
             return [sample_uniform_world(private_state, self._rng)
+                    for _ in range(self._worlds)]
+        if self._sampler == "partial":
+            true = self._true_world(private_state)
+            root = private_state.player
+            pins = {c: s for s in range(4) if s != root
+                    for c in true.hands[s] if _revealed_by_partial_oracle(c)}
+            return [sample_uniform_world(private_state, self._rng, pins=pins)
                     for _ in range(self._worlds)]
         return [self._true_world(private_state)]
 

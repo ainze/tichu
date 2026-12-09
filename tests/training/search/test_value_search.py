@@ -238,3 +238,19 @@ def test_resume_reproduces_rounds_played_by_the_v8_champion():
             assert done
             assert round_totals(state.public.scores,
                                 position.state.public.scores) == result.total
+
+
+def test_partial_oracle_reveals_only_dragon_phoenix_and_aces():
+    from tichu_engine.cards import DRAGON, PHOENIX, Card
+
+    policy = RuleAgent()
+    agent = ValueSearchAgent(policy, None, depth=None, worlds=6, sampler="partial")
+    position = generate_full_position_pool(seed=8, n=1)[0]
+    _result, seen = _record([policy] * 4, position)
+    agent.on_round_start_oracle(seen[0][1])
+    revealed = lambda c: c in (DRAGON, PHOENIX) or (isinstance(c, Card) and c.rank == 14)
+    for seat, gs, _action in seen[::5]:
+        for world in agent._sample_worlds(gs.private_view(seat)):
+            for s in range(4):
+                assert {c for c in world.hands[s] if revealed(c)} == \
+                    {c for c in gs.hands[s] if revealed(c)}

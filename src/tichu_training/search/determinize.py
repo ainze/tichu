@@ -59,7 +59,8 @@ def sample_determinized_world(
 _MAX_REJECTIONS = 2000
 
 
-def sample_uniform_world(own_view: PrivateState, rng: random.Random) -> GameState:
+def sample_uniform_world(own_view: PrivateState, rng: random.Random,
+                         pins: dict | None = None) -> GameState:
     """Sample a Determinized World as a fair deal of the unseen cards.
 
     Unlike `sample_determinized_world(..., belief=None)`, which walks the deck in
@@ -72,6 +73,9 @@ def sample_uniform_world(own_view: PrivateState, rng: random.Random) -> GameStat
     * the rest is shuffled and sliced by remaining hand size (rejection-sampled
       against the voids, which is exact; a capacity-weighted fallback covers
       the rare case where rejection keeps failing).
+
+    `pins` maps unseen cards to the opponent seat that must hold them (the
+    partial oracle's revealed holders); cards the root can see are ignored.
 
     The world also carries the exchange facts the root knows (its own received
     cards, and its gifts in the recipients' received slots), so rollout seats
@@ -87,6 +91,11 @@ def sample_uniform_world(own_view: PrivateState, rng: random.Random) -> GameStat
     for offset, card in zip((1, 2, 3), own_view.schupfen_given):
         if card is not None and card not in played:
             pinned[(root + offset) % 4].add(card)
+    for card, seat in (pins or {}).items():
+        if card not in seen and seat in pinned:
+            for s in opp_seats:
+                pinned[s].discard(card)
+            pinned[seat].add(card)
     free = [c for c in fresh_deck()
             if c not in seen and not any(c in p for p in pinned.values())]
     capacity = {s: public.hand_sizes[s] - len(pinned[s]) for s in opp_seats}

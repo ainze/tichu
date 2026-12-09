@@ -132,3 +132,16 @@ def test_hard_facts_map_to_the_right_seats_for_a_non_zero_root():
         assert given[2] in world.hands[1]
         assert not any(isinstance(c, Card) and c.rank == rank for c in world.hands[1])
     assert world.private_view(2).schupfen_given == given
+
+
+def test_extra_pins_place_revealed_cards_with_their_true_holder():
+    # The partial oracle reveals a few true holders; the rest stays a fair deal.
+    from tichu_engine.cards import PHOENIX
+
+    view, unseen = _view((5, 10, 12))
+    assert DRAGON in unseen and PHOENIX in unseen
+    pins = {DRAGON: 1, PHOENIX: 3}
+    for seed in range(100):
+        world = sample_uniform_world(view, random.Random(seed), pins=pins)
+        assert DRAGON in world.hands[1] and PHOENIX in world.hands[3]
+        assert [len(world.hands[s]) for s in (1, 2, 3)] == [5, 10, 12]
