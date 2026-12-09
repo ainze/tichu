@@ -134,6 +134,19 @@ job. Run `wait` again or `fetch` it later.
 * Two jobs at once means splitting: e.g. `--cpus 8 --workers 8` each.
 * `--memory 24g` caps a job if the box also runs other services.
 
+Measured on tower (2026-12-09, `run_export_ab`, v8 exports):
+
+| Run | Wall time | Deals/s |
+|---|---|---|
+| 200 deals, `--workers 8` | 31 s | ~6.5 |
+| 2,000 deals, `--workers 15` | 4m44s | ~7.0 |
+| desktop, native CPU-only, 200 deals, 8 workers (for reference) | 2m27s | ~1.4 |
+
+The 200-deal result was bit-identical to the desktop's. Going from 8 to 15
+workers barely helps (hyperthreads on 8 physical cores), so two 8-worker
+jobs side by side are likely the better use of the box. A 5,000-deal A/B
+takes about 12 minutes.
+
 ## Testing without the server
 
 `TICHU_JOBS_HOST=local` runs the identical flow against Docker Desktop
@@ -141,10 +154,9 @@ job. Run `wait` again or `fetch` it later.
 folder such as `C:/tmp/unraid`. The launcher was checked this way. A 200-deal
 `run_export_ab` gave a bit-identical result in the container and natively on the
 desktop. A run as `--user 99:100`, `kill`, `rm`, `pull`, an incremental `push`,
-and loading the `docker save` output into a clean daemon also worked. On
-Docker Desktop the container ran the job in 6m55s against 2m27s natively
-(CPU-only). That is most likely Docker Desktop's VM and Windows bind mounts,
-but it is unverified, so time the first real job on the server.
+and loading the `docker save` output into a clean daemon also worked. Docker
+Desktop is slow for this (6m55s for the 200-deal job), so use it only to
+test the launcher, not to time jobs.
 
 ## Limits and gotchas
 
