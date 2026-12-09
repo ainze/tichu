@@ -38,7 +38,7 @@ Server layout under TICHU_JOBS_ROOT (default /mnt/user/tichu):
     jobs/<job>/out/          mounted at /work/out: log.txt, exit_code, results
 
 Environment:
-    TICHU_JOBS_HOST   ssh host or alias (default "unraid"); "local" runs the
+    TICHU_JOBS_HOST   ssh host or alias (default "tower"); "local" runs the
                       same commands on this machine's Docker (for testing).
     TICHU_JOBS_ROOT   root dir on the host (default /mnt/user/tichu).
     TICHU_JOBS_USER   uid:gid the container runs as and owns files as
@@ -610,7 +610,7 @@ def cmd_rm(host: Host, args) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--host", default=os.environ.get("TICHU_JOBS_HOST", "unraid"))
+    p.add_argument("--host", default=os.environ.get("TICHU_JOBS_HOST", "tower"))
     p.add_argument("--root", default=os.environ.get("TICHU_JOBS_ROOT", "/mnt/user/tichu"))
     p.add_argument("--user", default=None,
                    help="uid:gid for the container (default TICHU_JOBS_USER, else 99:100; local: root)")
