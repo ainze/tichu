@@ -194,6 +194,21 @@ def rewrite_text(text: str, rx: re.Pattern) -> tuple[str, list[str]]:
     return rx.sub(sub, text), seen
 
 
+def config_inputs(text: str, rx: re.Pattern) -> list[str]:
+    """Data paths a config refers to, ignoring `#` comments (configs often
+    note the command that produced an export, naming big runs/ dirs)."""
+    found: list[str] = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0]
+        _, seen = rewrite_text(line, rx)
+        found += seen
+        for tok in line.split():
+            r = rel_data_arg(tok.strip("'\","))
+            if r:
+                found.append(r)
+    return found
+
+
 def rel_data_arg(arg: str) -> str | None:
     """`data/x/y` (repo-relative, as a job would see it from /work) -> `x/y`."""
     a = arg.replace("\\", "/")
@@ -256,7 +271,8 @@ def send_tar(host: Host, dest: str, files: list[tuple[Path, str]], *, owner_path
         fail(f"upload to {host.name}:{dest} failed (exit {proc.returncode})")
 
 
-def sync_data(host: Host, data_root: Path, rels: list[str]) -> None:
+def sync_data(host: Host, data_root: Path, rels: list[str], *, max_gib: float = 5.0,
+              dry_run: bool = False) -> None:
     rels = sorted({r for r in rels if (data_root / r).exists()})
     if not rels:
         return
@@ -268,7 +284,20 @@ def sync_data(host: Host, data_root: Path, rels: list[str]) -> None:
     if not todo:
         info(f"data: {len(local)} file(s) already on {host.name}")
         return
-    mb = sum(local[k][0] for k in todo) / 2**20
+    size = sum(local[k][0] for k in todo)
+    mb = size / 2**20
+    for r in rels:
+        r_mb = sum(local[k][0] for k in todo if k == r or k.startswith(r + "/")) / 2**20
+        if r_mb:
+            info(f"  data/{r}: {r_mb:,.1f} MiB to upload")
+    if dry_run:
+        info(f"data: would upload {len(todo)}/{len(local)} file(s), {mb:,.1f} MiB")
+        return
+    # A config that names a whole runs/ dir or a materialised corpus would
+    # otherwise stream tens of GB unattended.
+    if size > max_gib * 2**30:
+        fail(f"refusing to upload {mb / 1024:,.1f} GiB (limit {max_gib} GiB). Check the paths "
+             f"above; raise --max-upload-gib if this is intended.")
     info(f"data: uploading {len(todo)}/{len(local)} file(s), {mb:,.1f} MiB")
     send_tar(host, host.data, [(data_root / k, k) for k in todo],
              owner_paths=[host.data + "/" + r.split("/")[0] for r in rels])
@@ -390,15 +419,11 @@ def cmd_submit(host: Host, data_root: Path, args) -> None:
         # A repo file (config) named on the command line: scan it for data paths too.
         cand = ROOT / a
         if cand.is_file() and cand.suffix.lower() in TEXT_SUFFIXES:
-            _, seen_cfg = rewrite_text(cand.read_text("utf-8", errors="replace"), rx)
-            inputs += seen_cfg
-            for line in cand.read_text("utf-8", errors="replace").split():
-                r = rel_data_arg(line.strip("'\","))
-                if r:
-                    inputs.append(r)
+            inputs += config_inputs(cand.read_text("utf-8", errors="replace"), rx)
     missing = sorted({r for r in inputs if not (data_root / r).exists()})
     for r in missing:
         info(f"note: data/{r} is not on this machine; assuming the job writes it")
+    info("command: " + " ".join(shlex.quote(x) for x in new_cmd))
 
     # 2. code snapshot
     tar_bytes, meta, n_rewritten = snapshot(rx)
@@ -408,7 +433,10 @@ def cmd_submit(host: Host, data_root: Path, args) -> None:
 
     # 3. data + image
     if not args.no_sync:
-        sync_data(host, data_root, inputs)
+        sync_data(host, data_root, inputs, max_gib=args.max_upload_gib, dry_run=args.dry_run)
+    if args.dry_run:
+        info("dry run: nothing uploaded or started")
+        return
     tag = ensure_image(host)
 
     # 4. job dir
@@ -434,7 +462,7 @@ def cmd_submit(host: Host, data_root: Path, args) -> None:
         docker += ["--cpus", str(args.cpus)]
     if args.memory:
         docker += ["--memory", args.memory]
-    if host.user and not host.local:
+    if host.user:
         docker += ["--user", host.user]
     docker += [tag, *new_cmd]
     host.out(" ".join(shlex.quote(x) for x in docker))
@@ -448,14 +476,17 @@ def job_state(host: Host, jobs: list[str]) -> list[dict]:
         return []
     root = shlex.quote(host.root + "/jobs")
     script = (f"cd {root} 2>/dev/null || exit 0; for j in {' '.join(shlex.quote(j) for j in jobs)}; do "
-              f"s=$(docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {CONTAINER_PREFIX}$j 2>/dev/null || echo gone -); "
+              f"s=$(docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {CONTAINER_PREFIX}$j 2>/dev/null) || s='gone -'; "
               f"e=$(cat $j/out/exit_code 2>/dev/null || echo -); "
               f"a=$(cat $j/out/started_at 2>/dev/null || echo -); "
               f"b=$(cat $j/out/finished_at 2>/dev/null || echo -); "
               f"printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$j\" \"$s\" \"$e\" \"$a\" \"$b\"; done")
     rows = []
     for line in host.out(script).splitlines():
-        j, s, e, a, b = (x.strip() or "-" for x in line.split("\t"))
+        fields = [x.strip() or "-" for x in line.split("\t")]
+        if len(fields) != 5:
+            continue
+        j, s, e, a, b = fields
         status, _, cexit = s.partition(" ")
         if e != "-":
             state = "done" if e == "0" else f"failed({e})"
@@ -558,7 +589,7 @@ def cmd_push(host: Host, data_root: Path, args) -> None:
         if not (data_root / rel).exists():
             fail(f"{data_root / rel} does not exist")
         rels.append(rel)
-    sync_data(host, data_root, rels)
+    sync_data(host, data_root, rels, max_gib=float("inf"))  # explicit: no ceiling
 
 
 def cmd_kill(host: Host, args) -> None:
@@ -581,7 +612,8 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", default=os.environ.get("TICHU_JOBS_HOST", "unraid"))
     p.add_argument("--root", default=os.environ.get("TICHU_JOBS_ROOT", "/mnt/user/tichu"))
-    p.add_argument("--user", default=os.environ.get("TICHU_JOBS_USER", "99:100"))
+    p.add_argument("--user", default=None,
+                   help="uid:gid for the container (default TICHU_JOBS_USER, else 99:100; local: root)")
     p.add_argument("--data", default=os.environ.get("TICHU_DATA"), help="local data dir")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -591,6 +623,10 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--memory", default=None, help="docker --memory limit, e.g. 24g")
     s.add_argument("--input", action="append", help="extra data path to upload (repeatable)")
     s.add_argument("--no-sync", action="store_true", help="skip data uploads")
+    s.add_argument("--max-upload-gib", type=float, default=5.0,
+                   help="refuse to upload more than this per submit (default 5)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="show the rewritten command and upload plan; start nothing")
     s.add_argument("command", nargs=argparse.REMAINDER)
 
     s = sub.add_parser("list", help="jobs and their state")
@@ -624,7 +660,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("jobs", nargs="+")
 
     args = p.parse_args(argv)
-    host = Host(args.host, args.root, "" if args.host == "local" else args.user)
+    user = args.user if args.user is not None else os.environ.get(
+        "TICHU_JOBS_USER", "" if args.host == "local" else "99:100")
+    host = Host(args.host, args.root, user)
     data_root = Path(args.data) if args.data else main_checkout_data()
 
     if args.cmd == "submit":
