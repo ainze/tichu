@@ -234,3 +234,30 @@ saved per window: gate ~205 s → ~137 s.
 | This morning | 128 × 6.68 s | 273 s | 1,128 s | 1.00x |
 | Today's fixes (committed) | 128 × 6.08 s | 205 s | 983 s | 1.15x |
 | + GPU rollout + GPU gate (probed) | 128 × ~4.4 s | ~137 s | ~700 s | **~1.6x** |
+
+## Built and measured end to end (2026-12-10, `scripts/profiling/e2e_speed_run.py`)
+
+New config options, all default off: `rollout_device`, `promotion_gate.greedy_device` and
+`promotion_gate.greedy_observe_every`. I ran a real co-train on a scratch copy of the config
+for 16–17 iterations with `greedy_every: 4`, so windows 1–3 play only {champion, bc} and
+window 4 plays all four opponents.
+
+| | Rollout GPU + gate GPU | Rollout GPU + gate CPU |
+|---|---|---|
+| Iteration (no gate) | 4.8–5.5 s | 4.9–5.2 s |
+| Gate window, 2 opponents | 439 s (first), 91 s, 79 s | 109, 107, 105 s |
+| Gate window, 4 opponents | not captured | 201 s |
+| Peak VRAM (12.3 GB card, ~1.8 GB desktop) | **11.85 GB** | 10.8 GB |
+
+- The GPU rollout works: 6.08 s → ~5.0 s per iteration. That's less than the probe's 4.4 s,
+  because the real loop also loads weights, converts to numpy and runs alongside the update.
+- The GPU gate is **not worth it yet**. Each opponent still spawns a fresh 10-worker pool, so
+  every pool pays CUDA start-up and TorchScript warm-up. The first window cost ~330 s extra,
+  and steady state saved only ~15 s per opponent. It also pushed VRAM to 97% of the card.
+  To make it pay, the gate would need one persistent pool reused across opponents.
+- Thinning the observe-only opponents works as designed. On 3 of 4 windows they're skipped
+  (their stream shows n=0), and the promote decision only uses champion and bc.
+
+Recommended settings: `rollout_device: cuda`, `greedy_observe_every: 4`,
+`greedy_device: cpu`. Per 128-iteration window, that's 128 × ~5.0 s + (3 × 107 + 201) / 4 ≈
+**770 s** vs 983 s with only the earlier fixes, and 1,128 s this morning (**≈1.46x**).
