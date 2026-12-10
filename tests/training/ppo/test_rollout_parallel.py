@@ -6,6 +6,7 @@ out its chunk with the current weights and returning whole trajectories. This is
 additive: `rollout_workers=1` keeps the validated single-process path.
 """
 
+import pytest
 import torch
 
 from tichu_eval.full_position_pool import generate_full_position_pool
@@ -235,3 +236,26 @@ def test_trajectories_round_trip_through_numpy_exactly():
     assert out.steps[0].legal_mask.dtype == torch.bool
     assert isinstance(out.steps[3].legal_mask, tuple)
     assert all(torch.equal(a, b) for a, b in zip(out.steps[3].legal_mask, pair))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_parallel_rollout_on_gpu_returns_cpu_trajectories(tmp_path):
+    # rollout_device: the workers' nets sit on the GPU behind OnDevice; the
+    # trajectories that come back look exactly like CPU ones (CPU tensors, all types).
+    torch.manual_seed(0)
+    models = _build_models(_ARCH)
+    critic = ValueBaseline(PERFECT_INFO_DIM, hidden=16)
+    weights = tmp_path / "w.pt"
+    save_rollout_weights(str(weights), models, critic)
+    positions = generate_full_position_pool(seed=0, n=4)
+    pr = ParallelRollout(_ARCH, critic_hidden=16, skill_decile=9, perfect_info=True,
+                         workers=2, device="cuda")
+    try:
+        trajs = pr.collect(positions, str(weights), learner_team=0, base_seed=0)
+    finally:
+        pr.close()
+    assert len(trajs) == 8
+    steps = [s for t in trajs for s in t.steps]
+    assert {"play", "schupfen"} <= {s.decision_type for s in steps}
+    assert all(s.features.device.type == "cpu" for s in steps)
+    assert all(isinstance(s.value, float) and isinstance(s.logprob, float) for s in steps)

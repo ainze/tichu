@@ -41,7 +41,8 @@ def save_rollout_weights(path: str, models: dict, critic) -> None:
     )
 
 
-def _init_worker(arch_cfg: dict, critic_hidden: int, critic_depth: int, perfect_info: bool) -> None:
+def _init_worker(arch_cfg: dict, critic_hidden: int, critic_depth: int, perfect_info: bool,
+                 device: str = "cpu") -> None:
     from tichu_training.awr.value_baseline import ValueBaseline
     from tichu_training.cli.train_cotrain import _build_models
     from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM
@@ -51,13 +52,29 @@ def _init_worker(arch_cfg: dict, critic_hidden: int, critic_depth: int, perfect_
     # BLAS threads would oversubscribe (W workers x N threads). One thread each.
     torch.set_num_threads(1)
     critic_dim = PERFECT_INFO_DIM if perfect_info else FEATURIZER_OUTPUT_DIM
+    # `device` != "cpu" (rollout_device): the nets live on the GPU, shared by all
+    # workers, and the policy calls them through `OnDevice` (CPU tensors in and out),
+    # so the game loop is unchanged. load_state_dict copies the CPU weights file in.
     _WORKER.update(
         arch_cfg=arch_cfg,
-        models=_build_models(arch_cfg),
-        critic=ValueBaseline(critic_dim, hidden=int(critic_hidden), depth=int(critic_depth)),
+        models={k: m.to(device) for k, m in _build_models(arch_cfg).items()},
+        critic=ValueBaseline(critic_dim, hidden=int(critic_hidden),
+                             depth=int(critic_depth)).to(device),
         perfect_info=bool(perfect_info),
+        device=str(device),
         opp_models=None,  # built lazily on the first league task
     )
+
+
+def _policy_nets(models: dict, critic):
+    """The nets as the rollout policy should call them: wrapped by `OnDevice` when the
+    worker runs on a GPU, else the modules themselves."""
+    device = _WORKER.get("device", "cpu")
+    if device == "cpu":
+        return models, critic
+    from tichu_training.ppo.on_device import OnDevice
+
+    return {k: OnDevice(m, device) for k, m in models.items()}, OnDevice(critic, device)
 
 
 def _opponent_models():
@@ -65,7 +82,8 @@ def _opponent_models():
     learner and the frozen opponent can hold different weights simultaneously."""
     from tichu_training.cli.train_cotrain import _build_models
     if _WORKER.get("opp_models") is None:
-        _WORKER["opp_models"] = _build_models(_WORKER["arch_cfg"])
+        _WORKER["opp_models"] = {k: m.to(_WORKER.get("device", "cpu"))
+                                 for k, m in _build_models(_WORKER["arch_cfg"]).items()}
     return _WORKER["opp_models"]
 
 
@@ -84,8 +102,9 @@ def _league_opponent(opp_weights_path: str, *, skill_decile, seed: int, train_wi
     opp_state = load_opponent_weights(opp_weights_path)
     for key, module in opp.items():
         module.load_state_dict(opp_state["models"][key])
+    opp, critic = _policy_nets(opp, _WORKER["critic"])
     return BatchedCoTrainPolicy(
-        opp["play"], opp["schupfen"], opp["tichu"], opp["grand"], _WORKER["critic"],
+        opp["play"], opp["schupfen"], opp["tichu"], opp["grand"], critic,
         skill_decile=skill_decile, perfect_info=_WORKER["perfect_info"],
         generator=torch.Generator().manual_seed(int(seed) + 7919),
         train_wish=bool(train_wish), train_dragon=bool(train_dragon),
@@ -103,6 +122,8 @@ def _vine_chunk(task):
 
     (positions, weights_path, decisions_per_game, branches, skill_decile, seed,
      emit_branches, min_abs_advantage, ref_weights_path, stratify) = task
+    if _WORKER.get("device", "cpu") != "cpu":
+        raise ValueError("vine collection runs on CPU nets; set rollout_device: cpu")
     state = torch.load(weights_path, map_location="cpu", weights_only=False)
     models = _WORKER["models"]
     for key, module in models.items():
@@ -148,6 +169,7 @@ def _rollout_chunk(task: "RolloutTask"):
     for key, module in models.items():
         module.load_state_dict(state["models"][key])
     critic.load_state_dict(state["critic"])
+    models, critic = _policy_nets(models, critic)
 
     gen = torch.Generator().manual_seed(int(seed))
     learner = BatchedCoTrainPolicy(
@@ -216,11 +238,12 @@ class ParallelRollout:
     def __init__(self, arch_cfg: dict, *, critic_hidden: int, critic_depth: int = 1,
                  skill_decile: int, perfect_info: bool, workers: int,
                  train_wish: bool = False, skip_forced_play: bool = True,
-                 train_dragon: bool = False) -> None:
+                 train_dragon: bool = False, device: str = "cpu") -> None:
         ctx = mp.get_context("spawn")
         self._pool = ctx.Pool(
             int(workers), initializer=_init_worker,
-            initargs=(arch_cfg, int(critic_hidden), int(critic_depth), bool(perfect_info)),
+            initargs=(arch_cfg, int(critic_hidden), int(critic_depth), bool(perfect_info),
+                      str(device)),
         )
         self._workers = int(workers)
         self._skill_decile = int(skill_decile)

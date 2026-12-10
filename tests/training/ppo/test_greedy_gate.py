@@ -12,6 +12,7 @@ faithfulness-by-construction (identical greedy policies tie every seat-swapped d
 from functools import partial
 
 import numpy as np
+import pytest
 import torch
 
 from tichu_eval.full_position_pool import generate_full_position_pool
@@ -24,6 +25,7 @@ from tichu_training.ppo.greedy_gate import (
     export_opponent,
     greedy_pair_margins,
     record_greedy_window,
+    window_cycle,
 )
 from tichu_training.ppo.promotion_gate import PromotionGate
 from tichu_training.ppo.rollout_parallel import save_rollout_weights
@@ -133,3 +135,38 @@ def test_record_greedy_window_fills_every_opponents_window_in_one_eval(tmp_path)
     assert gate.n("champion") == 2 * n_deals
     assert gate.n("bc") == 2 * n_deals
     assert gate.ready()  # both windows full after a single eval
+
+
+def test_window_cycle_thins_only_the_observe_only_opponents():
+    cycle = [("champion", "c.pt"), ("bc", "b.pt"), ("iter12160", "x.pt"), ("iter15360", "y.pt")]
+    observe = ("iter12160", "iter15360")
+    assert window_cycle(cycle, observe, eval_idx=8, observe_every=4) == cycle
+    for idx in (5, 6, 7):
+        assert window_cycle(cycle, observe, eval_idx=idx, observe_every=4) == cycle[:2]
+    # Default (and <=1): everyone, every window.
+    assert window_cycle(cycle, observe, eval_idx=5) == cycle
+    assert window_cycle(cycle, observe, eval_idx=5, observe_every=0) == cycle
+
+
+def test_skipped_observe_only_window_still_lets_the_gate_decide(tmp_path):
+    # A window without the observe-only opponent must still be ready / promotable:
+    # ready() and the promote decision look at required opponents only.
+    gate = PromotionGate(opponents=("champion", "bc", "obs"), window_games=4,
+                         observe_only=("obs",), seed=0)
+    gate.record("champion", [5.0, 6.0, 5.0, 6.0])
+    gate.record("bc", [5.0, 6.0, 5.0, 6.0])
+    assert gate.ready()
+    v = gate.verdict()
+    assert v["promote"] and v["opponents"]["obs"]["n"] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_gpu_gate_agents_give_the_same_margins_as_cpu(tmp_path):
+    learner_kw = export_live_models(_tiny_models(seed=11), tmp_path / "l")
+    opp_kw = export_live_models(_tiny_models(seed=12), tmp_path / "o")
+    positions = generate_full_position_pool(seed=13, n=6)
+    cpu = greedy_pair_margins(learner_kw, opp_kw, positions, skill_decile=9, workers=1,
+                              lockstep=True)
+    gpu = greedy_pair_margins(learner_kw, opp_kw, positions, skill_decile=9, workers=1,
+                              lockstep=True, device="cuda")
+    assert np.array_equal(cpu[0], gpu[0]) and np.array_equal(cpu[1], gpu[1])
