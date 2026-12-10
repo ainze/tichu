@@ -712,22 +712,24 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     # every file (old behaviour). The latest promotion is re-read from the gate log
     # so a resumed run prunes against the right iteration.
     from tichu_training.ppo.snapshot_retention import (
-        MODES as _RETENTION_MODES, last_promotion_from_log, prune_snapshots)
+        MODES as _RETENTION_MODES, promotions_from_log, prune_snapshots)
     snapshot_retention = str(config.get("snapshot_retention", "since_promotion"))
     if snapshot_retention not in _RETENTION_MODES:
         raise ValueError(f"snapshot_retention must be one of {_RETENTION_MODES}, "
                          f"got {snapshot_retention!r}")
     snapshot_keep_last = int(config.get("snapshot_keep_last", 20))
-    retention = {"last_promotion": None}
+    retention = {"promotions": set()}
     if gate is not None:
-        retention["last_promotion"] = last_promotion_from_log(gate_log_path)
+        retention["promotions"] = promotions_from_log(gate_log_path)
 
     def _prune_snapshots() -> None:
-        deleted = prune_snapshots(snapshots_dir, retention["last_promotion"],
-                                  mode=snapshot_retention, keep_last=snapshot_keep_last)
+        last = max(retention["promotions"], default=None)
+        deleted = prune_snapshots(snapshots_dir, last, mode=snapshot_retention,
+                                  keep_last=snapshot_keep_last,
+                                  promotions=retention["promotions"])
         if deleted and progress:
             print(f"  snapshots: pruned {len(deleted)} iteration(s) "
-                  f"(keeping >= {retention['last_promotion']}, last {snapshot_keep_last})",
+                  f"(keeping every promotion + the last {snapshot_keep_last} after {last})",
                   flush=True)
     log_state = {"writer": None, "fh": None, "last_t": time.perf_counter()}
 
@@ -792,7 +794,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             for dt in _NET_TYPES:
                 save_checkpoint(models[dt], optimizer, step=boundary,
                                 path=str(snapshots_dir / f"iter_{boundary:05d}_{dt}.bin"))
-            retention["last_promotion"] = boundary
+            retention["promotions"].add(boundary)
             _prune_snapshots()
             # Validated escape: each listed KL anchor follows the new champion, so
             # that net can move further from the original BC next window.

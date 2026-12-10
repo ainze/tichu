@@ -82,9 +82,9 @@ def _snapshot_iters(run_dir):
     return sorted(snapshot_iters(run_dir / "snapshots"))
 
 
-def test_snapshots_older_than_the_latest_promotion_are_pruned(tmp_path):
+def test_promotion_snapshots_are_all_kept_and_older_learner_snapshots_pruned(tmp_path):
     # Every window promotes (iters 1..3); periodic saves every iter. The default
-    # since_promotion retention keeps only the latest promotion's snapshot onwards.
+    # since_promotion retention keeps every promotion's snapshot.
     torch.manual_seed(0)
     config = _config(tmp_path, threshold=-1e9)
     config["snapshot_every"] = 1
@@ -93,8 +93,25 @@ def test_snapshots_older_than_the_latest_promotion_are_pruned(tmp_path):
 
     run_cotrain_training(config, progress=False)
 
-    promoted = [int(r["iter"]) for r in _gate_rows(run_dir) if r["promoted"] == "1"]
-    assert promoted and _snapshot_iters(run_dir) == [max(promoted)]
+    promoted = sorted({int(r["iter"]) for r in _gate_rows(run_dir) if r["promoted"] == "1"})
+    assert promoted and _snapshot_iters(run_dir) == promoted
+
+
+def test_learner_snapshots_before_the_latest_promotion_are_pruned(tmp_path):
+    # A pre-existing learner snapshot older than the latest promotion is deleted;
+    # every promotion snapshot survives.
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)
+    config["snapshot_every"] = 1
+    config["ppo"]["iterations"] = 2
+    run_dir = Path(config["run_dir"])
+    (run_dir / "snapshots").mkdir(parents=True, exist_ok=True)
+    stale = run_dir / "snapshots" / "iter_00000_play.bin"
+    stale.write_bytes(b"x")
+
+    run_cotrain_training(config, progress=False)
+
+    assert not stale.exists()
 
 
 def test_snapshot_cap_bounds_a_run_without_promotions(tmp_path):

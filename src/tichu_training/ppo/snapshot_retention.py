@@ -7,8 +7,9 @@ gate uses `_champion.pt`, so nothing in training depends on them. Over a multi-d
 run they grow by hundreds of GB a day.
 
 Policy (`snapshot_retention`):
-  - "since_promotion" (default): keep the latest promotion's snapshot and the
-    snapshots after it; delete everything older. Of the snapshots after the
+  - "since_promotion" (default): keep every promotion's snapshot (the champion
+    history) and the snapshots after the latest promotion; delete the other
+    (learner) snapshots older than it. Of the snapshots after the
     promotion, keep only the newest `snapshot_keep_last` (0 = no cap) so a long
     stretch without a promotion cannot fill the disk.
   - "all": keep everything (the old behaviour).
@@ -33,34 +34,41 @@ def snapshot_iters(snapshots_dir: Path) -> dict[int, list[Path]]:
     return out
 
 
-def last_promotion_from_log(gate_log_path: Path) -> int | None:
-    """Latest promoted iteration in `promotion_gate.csv`, or None (no gate / none yet)."""
+def promotions_from_log(gate_log_path: Path) -> set[int]:
+    """Every promoted iteration in `promotion_gate.csv` (empty: no gate / none yet)."""
     path = Path(gate_log_path)
     if not path.exists():
-        return None
-    best = None
+        return set()
     with path.open(newline="") as fh:
-        for row in csv.DictReader(fh):
-            if str(row.get("promoted", "")).strip() == "1":
-                it = int(row["iter"])
-                best = it if best is None else max(best, it)
-    return best
+        return {int(row["iter"]) for row in csv.DictReader(fh)
+                if str(row.get("promoted", "")).strip() == "1"}
 
 
-def iters_to_delete(iters: list[int], last_promotion: int | None, keep_last: int) -> list[int]:
+def last_promotion_from_log(gate_log_path: Path) -> int | None:
+    """Latest promoted iteration in `promotion_gate.csv`, or None (no gate / none yet)."""
+    return max(promotions_from_log(gate_log_path), default=None)
+
+
+def iters_to_delete(iters: list[int], last_promotion: int | None, keep_last: int,
+                    promotions: set[int] | frozenset[int] = frozenset()) -> list[int]:
     """Which snapshot iterations the since_promotion policy drops.
 
-    Kept: the promotion iteration itself, plus the newest `keep_last` (0 = all) of
-    the iterations after it. Before any promotion, everything counts as "after"."""
-    after = sorted(i for i in iters if last_promotion is None or i > last_promotion)
-    drop = [i for i in iters if last_promotion is not None and i < last_promotion]
+    Kept: every promotion iteration (the champion history; promotions are rare),
+    plus the newest `keep_last` (0 = all) of the iterations after the latest
+    promotion. Before any promotion, everything counts as "after"."""
+    keep = set(promotions) | ({last_promotion} if last_promotion is not None else set())
+    after = sorted(i for i in iters
+                   if i not in keep and (last_promotion is None or i > last_promotion))
+    drop = [i for i in iters
+            if i not in keep and last_promotion is not None and i < last_promotion]
     if keep_last > 0 and len(after) > keep_last:
         drop += after[:-keep_last]
     return sorted(drop)
 
 
 def prune_snapshots(snapshots_dir: Path, last_promotion: int | None, *,
-                    mode: str = "since_promotion", keep_last: int = 0) -> list[int]:
+                    mode: str = "since_promotion", keep_last: int = 0,
+                    promotions: set[int] | frozenset[int] = frozenset()) -> list[int]:
     """Apply the retention policy; returns the iterations whose files were deleted.
     A file that cannot be deleted (e.g. open in another process on Windows) is
     left for the next call."""
@@ -70,7 +78,7 @@ def prune_snapshots(snapshots_dir: Path, last_promotion: int | None, *,
         return []
     groups = snapshot_iters(snapshots_dir)
     deleted = []
-    for it in iters_to_delete(list(groups), last_promotion, keep_last):
+    for it in iters_to_delete(list(groups), last_promotion, keep_last, promotions):
         ok = True
         for p in groups[it]:
             try:

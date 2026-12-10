@@ -59,3 +59,16 @@ def test_last_promotion_is_read_from_the_gate_log(tmp_path):
 def test_iters_to_delete_is_pure():
     assert iters_to_delete([10, 20, 30, 40], 20, 0) == [10]
     assert iters_to_delete([10, 20, 30, 40], 20, 1) == [10, 30]
+
+
+def test_every_promotion_snapshot_is_kept(tmp_path):
+    _make(tmp_path, [25, 50, 75, 100, 125, 150])
+    prune_snapshots(tmp_path, 100, promotions={50, 100}, keep_last=1)
+    assert sorted(snapshot_iters(tmp_path)) == [50, 100, 150]
+
+
+def test_promotions_are_read_from_the_gate_log(tmp_path):
+    from tichu_training.ppo.snapshot_retention import promotions_from_log
+    log = tmp_path / "promotion_gate.csv"
+    log.write_text("iter,opponent,promoted\n128,champion,1\n128,bc,1\n256,bc,0\n384,bc,1\n")
+    assert promotions_from_log(log) == {128, 384}
