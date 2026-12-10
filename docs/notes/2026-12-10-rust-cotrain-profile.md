@@ -61,9 +61,7 @@ featurizer about 15%, policy glue about 15%.
 | Both | ~3.2 s | ~2.1x |
 | Both + batched GPU inference for the rollout | ~2 s | ~3x |
 
-The gate is not included; it plays lockstep games without trajectory transfer, so
-its engine share is probably larger than the rollout's. Profile it before
-counting on more.
+The gate is profiled in its own section below.
 
 Production's 8.4 s vs scratch 6.7 s is unexplained (1.7 s). Possible causes are
 background load during the production run, or later-run rounds that differ from
@@ -81,3 +79,34 @@ BC-start rounds.
 - In iterations per day, counting the gate as unchanged (mean 10.8 s/iteration, from
   the log): now about 8,000. Rust alone (−1.0 s) gives about 8,800. The transfer fix alone
   (−2.5 s) gives about 10,400. Both give about 11,700.
+
+## Promotion gate (profiled 2026-12-10, `scripts/profiling/gate_timer.py`)
+
+A gate worker plays lockstep, seat-swapped games with the deployed MLAgent. I measured
+iter9728 against iter12160, 100 deals (200 games) per worker.
+
+| | Solo (2 runs) | 10 at once (production load) |
+|---|---|---|
+| ms per game | 35.4–35.9 | 43.5–47.3 (mean 45.1) |
+| Net forward share | 41% | 43% |
+| Python game logic share | 59% | 57% |
+
+cProfile split (solo, inflates Python): engine 32%, torch 31%, builtins 17%, agent glue 15%,
+featurizer 5%.
+
+So the gate is **more Python-bound than the rollout**, and Rust would speed up its game
+play by up to about 2.3x (57% removed). But game play explains only part of a window. A window
+plays 4,096 deals × 2 × 4 opponents = 32,768 games, which is about 150 s at 45 ms/game on 10
+workers. The log shows about 335 s per window, so **about 185 s per window is not game play**.
+Likely causes are pool start-up (10 spawned workers loading torch and TorchScript), exporting
+the live nets, the v7 opponent's frozen featurizer, and the bootstrap. None of that was measured.
+
+### Overall, per 128-iteration window (1,075 s iterations + 335 s gate = 1,410 s)
+
+| Change | Saves | Window | Speedup |
+|---|---|---|---|
+| Rust (engine, featurizer, glue) in rollout and gate | 128 + 85 s | ~1,200 s | ~1.18x |
+| Compact trajectory transfer | 320 s | ~1,090 s | ~1.3x |
+| Both | ~535 s | ~875 s | ~1.6x |
+
+The ~185 s of unexplained gate overhead per window (13% of wall) is the next thing to measure.
