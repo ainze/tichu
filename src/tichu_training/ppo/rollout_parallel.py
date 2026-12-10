@@ -251,6 +251,13 @@ class ParallelRollout:
         self._train_dragon = bool(train_dragon)
         self._skip_forced_play = bool(skip_forced_play)
 
+    @property
+    def pool(self):
+        """The worker pool itself, for other work between rollouts (the greedy gate's
+        tournaments via `collect_pair_deltas(pool=...)`): no second set of processes,
+        and on a GPU no second set of CUDA contexts."""
+        return self._pool
+
     def collect(self, positions, weights_path: str, *, learner_team: int, base_seed: int,
                 opp_weights_path: str | None = None):
         """Split the positions across workers (round-robin for balance), roll each

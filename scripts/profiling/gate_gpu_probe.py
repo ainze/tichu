@@ -45,11 +45,19 @@ def main():
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 4096
     from tichu_eval.full_position_pool import generate_full_position_pool
     pos = generate_full_position_pool(seed=1_000_000_000, n=n)
+    cold = "--cold" in sys.argv
+    t0 = time.perf_counter()
     with mp.get_context("spawn").Pool(w, initializer=_init, initargs=(device,)) as pool:
-        pool.map(_chunk, [generate_full_position_pool(seed=7, n=2)] * w)  # warm
+        if not cold:
+            pool.map(_chunk, [generate_full_position_pool(seed=7, n=2)] * w)  # warm
         t = time.perf_counter()
         res = pool.map(_chunk, [pos[i::w] for i in range(w)])
         wall = time.perf_counter() - t
+        if cold:
+            t2 = time.perf_counter()
+            pool.map(_chunk, [pos[i::w] for i in range(w)])
+            print(f"cold: pool start->first map done {time.perf_counter() - t0 - (time.perf_counter() - t2):.1f}s, "
+                  f"first map {wall:.1f}s, second map {time.perf_counter() - t2:.1f}s", flush=True)
     totals = [x for _, tl in res for x in tl]
     print(f"{device} workers={w} deals={n}: {wall:.1f}s game play "
           f"({1000 * wall / (2 * n):.1f} ms/game wall), worker max {max(c for c, _ in res):.1f}s, "

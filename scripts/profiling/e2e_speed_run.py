@@ -18,6 +18,7 @@ def main():
     g["greedy_every"] = every
     g["greedy_device"] = sys.argv[5]
     g["greedy_observe_every"] = int(sys.argv[6])
+    g["greedy_shared_pool"] = len(sys.argv) > 7 and sys.argv[7] == "shared"
     cfg_path = out / "cfg.yaml"
     yaml.safe_dump(cfg, open(cfg_path, "w"))
     from tichu_training.cli import train_cotrain as cli

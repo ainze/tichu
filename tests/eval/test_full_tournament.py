@@ -179,3 +179,26 @@ def test_pool_start_payload_does_not_carry_the_positions(monkeypatch):
     # test_parallel_matches_serial_for_deterministic_agents. (On this larger pool
     # RuleAgent is not per-Position deterministic: 6/600 games differ serial vs
     # parallel, before and after this change.)
+
+
+def test_pair_deltas_on_a_caller_owned_pool_match_and_do_not_reuse_stale_agents():
+    """`pool=` runs the chunks on an existing pool (the co-train rollout pool, so the
+    gate starts no processes). Same deltas as the self-managed pool, and a second
+    call with a DIFFERENT pair is not served the first call's cached agents."""
+    import multiprocessing as mp
+
+    import numpy as np
+
+    from tichu_eval.tournament import collect_pair_deltas
+
+    pool_positions = generate_full_position_pool(seed=2, n=30)
+    own = collect_pair_deltas(GrandCaller, RuleAgent, pool_positions, workers=3)
+    flipped = collect_pair_deltas(RuleAgent, GrandCaller, pool_positions, workers=3)
+    with mp.get_context("spawn").Pool(3) as pool:
+        shared = collect_pair_deltas(GrandCaller, RuleAgent, pool_positions, workers=3,
+                                     pool=pool)
+        shared_flipped = collect_pair_deltas(RuleAgent, GrandCaller, pool_positions,
+                                             workers=3, pool=pool)
+    assert np.array_equal(shared[0], own[0]) and np.array_equal(shared[1], own[1])
+    assert np.array_equal(shared_flipped[0], flipped[0])
+    assert not np.array_equal(shared[0], shared_flipped[0])

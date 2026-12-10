@@ -119,7 +119,7 @@ def greedy_pair_margins(
     learner_kwargs: dict, opp_kwargs: dict, positions, *,
     skill_decile: int, workers: int = 1,
     opp_featurizer_version: str = FEATURIZER_VERSION, lockstep: bool = False,
-    device: str = "cpu",
+    device: str = "cpu", pool=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Seat-swapped greedy learner-minus-opponent margins over `positions` as
     `(totals, call_bonuses)` — 2*len(positions) values each, one per paired
@@ -149,6 +149,7 @@ def greedy_pair_margins(
         builder_opp = partial(agent_on_device, device, builder_opp)
     totals, call_bonus = collect_pair_deltas(
         builder_learner, builder_opp, positions, workers=workers, lockstep=lockstep,
+        pool=pool,
     )
     return totals, call_bonus
 
@@ -157,7 +158,7 @@ def record_greedy_window(
     gate, learner_models: dict, opp_cycle, *,
     arch_cfg: dict, positions, skill_decile: int, workers: int, export_root,
     featurizer_versions: dict[str, str] | None = None, lockstep: bool = False,
-    device: str = "cpu",
+    device: str = "cpu", pool=None,
 ) -> None:
     """Run ONE greedy mini-tournament of the live learner vs EACH pool opponent in
     `opp_cycle` (`[(name, weights_path), ...]`) and record the per-deal margins into
@@ -177,7 +178,7 @@ def record_greedy_window(
         totals, call_bonus = greedy_pair_margins(
             learner_kwargs, opp_kwargs, positions,
             skill_decile=skill_decile, workers=workers, opp_featurizer_version=version,
-            device=device,
+            device=device, pool=pool,
             lockstep=lockstep,
         )
         # The promote decision stays on `totals`; the split rides along as diagnostics
