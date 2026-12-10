@@ -110,3 +110,38 @@ the live nets, the v7 opponent's frozen featurizer, and the bootstrap. None of t
 | Both | ~535 s | ~875 s | ~1.6x |
 
 The ~185 s of unexplained gate overhead per window (13% of wall) is the next thing to measure.
+
+## Where the gate's extra time goes (measured 2026-12-10, `scripts/profiling/gate_window_timer.py`)
+
+In the production log, a gate window adds about 280 s, and that is flat across the whole run.
+(The earlier 335 s came from the mean minus the median, which overstated it.) I timed one
+full-size window from the real CLI in scratch: **273 s**.
+
+| Step | Time per window |
+|---|---|
+| Exporting learner + 4 opponents to TorchScript | ~4 s |
+| Verdict (pooled bootstrap) | 0.1 s |
+| 4 tournaments, one per opponent | 270 s (65–69 s each) |
+| ... of which `Pool()` start-up | **81 s (20.3 s each)** |
+| ... of which worker init + game play | ~190 s |
+
+Each opponent gets a brand-new 10-process spawn pool from `collect_pair_deltas`. The
+`Pool()` constructor alone takes 20 s (the rollout pool's takes 0.1 s). The likely cause is
+that the 4,096 gate positions and agent builders go in `initargs`, which spawn pickles
+once per worker, synchronously. The game play itself is ~37 s per opponent (8,192 games at
+45 ms over 10 workers). That leaves ~10 s per opponent for worker init (imports, TorchScript
+load) and tail imbalance.
+
+**Fix (plain Python, no Rust):** create one pool per window (or a persistent gate pool),
+and send positions as a seed or file instead of `initargs`. That saves about 80–110 s of the
+273 s, which is ~7–8% of total wall time.
+
+Updated per-128-iteration window (1,075 s iterations + 273 s gate ≈ 1,350 s):
+
+| Change | Saves | Speedup |
+|---|---|---|
+| Gate pool fix | ~100 s | ~1.08x |
+| Compact trajectory transfer | ~320 s | ~1.3x |
+| Rust (engine, featurizer, glue) in rollout + gate | ~210 s | ~1.18x |
+| Pool fix + transfer fix (pure Python) | ~420 s | ~1.45x |
+| All three | ~630 s | ~1.9x |
