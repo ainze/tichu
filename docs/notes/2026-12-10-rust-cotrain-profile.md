@@ -211,3 +211,26 @@ the GPU update step in a real run. Per 128-iteration window: 128 × ~4.4 + 205 �
 Not built into training yet: it needs a `rollout_device` option in `ParallelRollout`
 (nets to cuda in `_init_worker`, inputs/outputs moved around each forward, the way the
 probe's `OnDevice` wrapper does it).
+
+## Gate games on the GPU (measured 2026-12-10, `scripts/profiling/gate_gpu_probe.py`)
+
+One gate opponent's tournament: 4,096 deals × 2, iter9728 vs iter12160, lockstep MLAgent,
+pool start-up excluded. Each worker's TorchScript nets are wrapped to run on the shared GPU.
+
+| Workers / device | Game play | Mean delta |
+|---|---|---|
+| 10 / CPU (today) | 47.9 s | +1.17 |
+| 6 / GPU | 43.0 s | +1.17 |
+| **10 / GPU** | **30.9 s** | +1.17 |
+| 12 / GPU | 29.7 s | +1.17 |
+
+The mean delta is the same on CPU and GPU (greedy agents). With 4 opponents, that's ~68 s
+saved per window: gate ~205 s → ~137 s.
+
+### All together, per 128-iteration window
+
+| State | Iterations | Gate | Window | vs this morning |
+|---|---|---|---|---|
+| This morning | 128 × 6.68 s | 273 s | 1,128 s | 1.00x |
+| Today's fixes (committed) | 128 × 6.08 s | 205 s | 983 s | 1.15x |
+| + GPU rollout + GPU gate (probed) | 128 × ~4.4 s | ~137 s | ~700 s | **~1.6x** |
