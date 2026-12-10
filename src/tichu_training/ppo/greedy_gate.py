@@ -119,6 +119,7 @@ def greedy_pair_margins(
     learner_kwargs: dict, opp_kwargs: dict, positions, *,
     skill_decile: int, workers: int = 1,
     opp_featurizer_version: str = FEATURIZER_VERSION, lockstep: bool = False,
+    device: str = "cpu", pool=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Seat-swapped greedy learner-minus-opponent margins over `positions` as
     `(totals, call_bonuses)` — 2*len(positions) values each, one per paired
@@ -133,14 +134,22 @@ def greedy_pair_margins(
     on calls — a trade invisible to a total-only gate for 27k iterations.
 
     `opp_featurizer_version` is the generation the opponent's export was built for;
-    an older opponent's agent is built with its frozen featurizer injected (ADR-0046 point 9)."""
+    an older opponent's agent is built with its frozen featurizer injected (ADR-0046 point 9).
+
+    `device` != "cpu" (greedy_device) puts each worker's agent nets on that GPU via
+    `OnDevice`; the agents' decisions are unchanged (same greedy argmax)."""
+    from tichu_training.ppo.on_device import agent_on_device
     from tichu_training.ppo.opponent_files import build_ml_agent_for
 
     builder_learner = partial(_build_agent, "ml", skill_decile=skill_decile, **learner_kwargs)
     builder_opp = partial(build_ml_agent_for, opp_featurizer_version,
                           skill_decile=skill_decile, **opp_kwargs)
+    if device != "cpu":
+        builder_learner = partial(agent_on_device, device, builder_learner)
+        builder_opp = partial(agent_on_device, device, builder_opp)
     totals, call_bonus = collect_pair_deltas(
         builder_learner, builder_opp, positions, workers=workers, lockstep=lockstep,
+        pool=pool,
     )
     return totals, call_bonus
 
@@ -149,6 +158,7 @@ def record_greedy_window(
     gate, learner_models: dict, opp_cycle, *,
     arch_cfg: dict, positions, skill_decile: int, workers: int, export_root,
     featurizer_versions: dict[str, str] | None = None, lockstep: bool = False,
+    device: str = "cpu", pool=None,
 ) -> None:
     """Run ONE greedy mini-tournament of the live learner vs EACH pool opponent in
     `opp_cycle` (`[(name, weights_path), ...]`) and record the per-deal margins into
@@ -168,6 +178,7 @@ def record_greedy_window(
         totals, call_bonus = greedy_pair_margins(
             learner_kwargs, opp_kwargs, positions,
             skill_decile=skill_decile, workers=workers, opp_featurizer_version=version,
+            device=device, pool=pool,
             lockstep=lockstep,
         )
         # The promote decision stays on `totals`; the split rides along as diagnostics
@@ -177,3 +188,14 @@ def record_greedy_window(
             "card_play": totals - call_bonus,
             "call_bonus": call_bonus,
         })
+
+
+def window_cycle(cycle, observe_only, eval_idx: int, observe_every: int = 1) -> list:
+    """The opponents one greedy window plays: every required opponent always, the
+    observe-only ones only on every `observe_every`-th window (`eval_idx` = boundary //
+    greedy_every). Observe-only streams never gate a promotion (`PromotionGate.ready`
+    / `verdict` skip them), so thinning them leaves the ratchet untouched; they only
+    resolve more slowly. `observe_every <= 1` plays everyone every window."""
+    every = max(1, int(observe_every))
+    skip = set(observe_only) if eval_idx % every else set()
+    return [(name, path) for name, path in cycle if name not in skip]

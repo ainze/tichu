@@ -340,6 +340,8 @@ def test_extra_opponent_require_false_is_scored_but_never_required(tmp_path):
     # PromotionGate unit tests.
     torch.manual_seed(0)
     config = _greedy_config(tmp_path, threshold=-1e9, also_beat_bc=True)
+    # Score the watch stream every window (the default thins it to every 4th).
+    config["promotion_gate"]["greedy_observe_every"] = 1
     opp_path = tmp_path / "watch_opponent.pt"
     _write_rollout_opponent(opp_path)
     config["promotion_gate"]["extra_opponents"] = [

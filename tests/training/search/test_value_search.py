@@ -173,3 +173,92 @@ def test_mixed_rule_lets_value_break_policy_ties_but_not_overrule_a_strong_prefe
     values = np.stack([np.zeros(20), np.full(20, 30.0)])
     assert pick_action_mixed(values, np.log([0.5, 0.4]), tau=50.0) == 1
     assert pick_action_mixed(values, np.log([0.9, 0.05]), tau=50.0) == 0
+
+
+def _first_decisions(seen):
+    first = {}
+    for seat, gs, _action in seen:
+        first.setdefault(seat, gs)
+    return first
+
+
+def test_oracle_world_is_the_true_deal_at_every_later_decision():
+    policy = RuleAgent()
+    agent = ValueSearchAgent(policy, None, depth=None, sampler="oracle")
+    position = generate_full_position_pool(seed=8, n=1)[0]
+    _result, seen = _record([policy] * 4, position)
+    first = _first_decisions(seen)
+    agent.on_round_start_oracle(first[3])  # any seat's first decision works
+    for seat, gs, _action in seen:
+        world = agent._true_world(gs.private_view(seat))
+        assert world.hands == gs.hands
+        assert world.schupfen_received == gs.schupfen_received
+
+
+def test_oracle_and_uniform_search_play_a_full_round():
+    policy = RuleAgent()
+    position = generate_full_position_pool(seed=9, n=1)[0]
+    for sampler, worlds in (("oracle", 1), ("uniform", 2), ("legacy", 2)):
+        agent = ValueSearchAgent(policy, None, depth=None, worlds=worlds, top_k=2,
+                                 mix_tau=None, sampler=sampler)
+        result = play_full_round([agent, policy, agent, policy], position.state,
+                                 position.grand_prefixes)
+        assert agent.decisions > 0, sampler
+        assert result.total is not None
+
+
+def test_unknown_sampler_is_rejected():
+    import pytest
+
+    with pytest.raises(ValueError):
+        ValueSearchAgent(RuleAgent(), None, depth=None, sampler="belief")
+
+
+def test_resume_reproduces_rounds_played_by_the_v8_champion():
+    """`resume_round` must be the real game for the served net too (out-of-turn
+    bombs, the closing-pass window, Dragon give, Tichu calls), not just for
+    RuleAgent, or every exact-playout search value is about another game."""
+    import pathlib
+
+    import pytest
+
+    export = pathlib.Path(r"C:\workbench\tichu\data\export\cotrain_v8_rulesfix_iter9728")
+    if not export.exists():
+        pytest.skip("v8 export not on disk")
+    from tichu_training.ppo.pmcpa import build_export_agent
+
+    agent = build_export_agent(export_dir=export)
+    agents = [agent] * 4
+    for position in generate_full_position_pool(seed=31, n=4):
+        result, seen = _record(agents, position)
+        for seat, gs, action in seen:
+            state, done = resume_round(
+                agents, gs, forced_action=action,
+                asked_tichu=asked_tichu_from_public(gs.public))
+            assert done
+            assert round_totals(state.public.scores,
+                                position.state.public.scores) == result.total
+
+
+def test_partial_oracle_reveals_dragon_phoenix_and_ace_counts_only():
+    from tichu_engine.cards import DRAGON, PHOENIX, Card
+
+    policy = RuleAgent()
+    agent = ValueSearchAgent(policy, None, depth=None, worlds=6, sampler="partial")
+    position = generate_full_position_pool(seed=8, n=1)[0]
+    _result, seen = _record([policy] * 4, position)
+    agent.on_round_start_oracle(seen[0][1])
+    special = lambda c: c in (DRAGON, PHOENIX)
+    ace = lambda c: isinstance(c, Card) and c.rank == 14
+    suits_vary = False
+    for seat, gs, _action in seen[::5]:
+        layouts = set()
+        for world in agent._sample_worlds(gs.private_view(seat)):
+            for s in range(4):
+                assert {c for c in world.hands[s] if special(c)} == \
+                    {c for c in gs.hands[s] if special(c)}
+                assert sum(map(ace, world.hands[s])) == sum(map(ace, gs.hands[s]))
+            layouts.add(tuple(frozenset(c for c in world.hands[s] if ace(c))
+                              for s in range(4)))
+        suits_vary |= len(layouts) > 1
+    assert suits_vary  # which Ace sits where is not revealed

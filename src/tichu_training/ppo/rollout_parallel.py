@@ -41,7 +41,8 @@ def save_rollout_weights(path: str, models: dict, critic) -> None:
     )
 
 
-def _init_worker(arch_cfg: dict, critic_hidden: int, critic_depth: int, perfect_info: bool) -> None:
+def _init_worker(arch_cfg: dict, critic_hidden: int, critic_depth: int, perfect_info: bool,
+                 device: str = "cpu") -> None:
     from tichu_training.awr.value_baseline import ValueBaseline
     from tichu_training.cli.train_cotrain import _build_models
     from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM
@@ -51,13 +52,29 @@ def _init_worker(arch_cfg: dict, critic_hidden: int, critic_depth: int, perfect_
     # BLAS threads would oversubscribe (W workers x N threads). One thread each.
     torch.set_num_threads(1)
     critic_dim = PERFECT_INFO_DIM if perfect_info else FEATURIZER_OUTPUT_DIM
+    # `device` != "cpu" (rollout_device): the nets live on the GPU, shared by all
+    # workers, and the policy calls them through `OnDevice` (CPU tensors in and out),
+    # so the game loop is unchanged. load_state_dict copies the CPU weights file in.
     _WORKER.update(
         arch_cfg=arch_cfg,
-        models=_build_models(arch_cfg),
-        critic=ValueBaseline(critic_dim, hidden=int(critic_hidden), depth=int(critic_depth)),
+        models={k: m.to(device) for k, m in _build_models(arch_cfg).items()},
+        critic=ValueBaseline(critic_dim, hidden=int(critic_hidden),
+                             depth=int(critic_depth)).to(device),
         perfect_info=bool(perfect_info),
+        device=str(device),
         opp_models=None,  # built lazily on the first league task
     )
+
+
+def _policy_nets(models: dict, critic):
+    """The nets as the rollout policy should call them: wrapped by `OnDevice` when the
+    worker runs on a GPU, else the modules themselves."""
+    device = _WORKER.get("device", "cpu")
+    if device == "cpu":
+        return models, critic
+    from tichu_training.ppo.on_device import OnDevice
+
+    return {k: OnDevice(m, device) for k, m in models.items()}, OnDevice(critic, device)
 
 
 def _opponent_models():
@@ -65,7 +82,8 @@ def _opponent_models():
     learner and the frozen opponent can hold different weights simultaneously."""
     from tichu_training.cli.train_cotrain import _build_models
     if _WORKER.get("opp_models") is None:
-        _WORKER["opp_models"] = _build_models(_WORKER["arch_cfg"])
+        _WORKER["opp_models"] = {k: m.to(_WORKER.get("device", "cpu"))
+                                 for k, m in _build_models(_WORKER["arch_cfg"]).items()}
     return _WORKER["opp_models"]
 
 
@@ -84,8 +102,9 @@ def _league_opponent(opp_weights_path: str, *, skill_decile, seed: int, train_wi
     opp_state = load_opponent_weights(opp_weights_path)
     for key, module in opp.items():
         module.load_state_dict(opp_state["models"][key])
+    opp, critic = _policy_nets(opp, _WORKER["critic"])
     return BatchedCoTrainPolicy(
-        opp["play"], opp["schupfen"], opp["tichu"], opp["grand"], _WORKER["critic"],
+        opp["play"], opp["schupfen"], opp["tichu"], opp["grand"], critic,
         skill_decile=skill_decile, perfect_info=_WORKER["perfect_info"],
         generator=torch.Generator().manual_seed(int(seed) + 7919),
         train_wish=bool(train_wish), train_dragon=bool(train_dragon),
@@ -103,6 +122,8 @@ def _vine_chunk(task):
 
     (positions, weights_path, decisions_per_game, branches, skill_decile, seed,
      emit_branches, min_abs_advantage, ref_weights_path, stratify) = task
+    if _WORKER.get("device", "cpu") != "cpu":
+        raise ValueError("vine collection runs on CPU nets; set rollout_device: cpu")
     state = torch.load(weights_path, map_location="cpu", weights_only=False)
     models = _WORKER["models"]
     for key, module in models.items():
@@ -143,11 +164,16 @@ def _rollout_chunk(task: "RolloutTask"):
 
     (positions, weights_path, opp_weights_path, learner_team, skill_decile, seed,
      train_wish, skip_forced_play, train_dragon) = task
+    # A greedy gate may have played on this worker since the last rollout
+    # (greedy_shared_pool): free its agents and their GPU reserve first.
+    from tichu_eval.tournament import release_shared_agents
+    release_shared_agents()
     state = torch.load(weights_path, map_location="cpu", weights_only=False)
     models, critic = _WORKER["models"], _WORKER["critic"]
     for key, module in models.items():
         module.load_state_dict(state["models"][key])
     critic.load_state_dict(state["critic"])
+    models, critic = _policy_nets(models, critic)
 
     gen = torch.Generator().manual_seed(int(seed))
     learner = BatchedCoTrainPolicy(
@@ -162,10 +188,49 @@ def _rollout_chunk(task: "RolloutTask"):
             opp_weights_path, skill_decile=skill_decile, seed=int(seed),
             train_wish=bool(train_wish), train_dragon=bool(train_dragon),
         )
-    return collect_rollout(
+    return trajectories_to_numpy(collect_rollout(
         positions, learner, opponent_policy=opponent, learner_team=learner_team,
         skip_forced_play=bool(skip_forced_play),
-    )
+    ))
+
+
+_STEP_TENSOR_FIELDS = ("features", "legal_mask", "critic_features")
+
+
+def _convert(value, fn, kind):
+    if isinstance(value, kind):
+        return fn(value)
+    if isinstance(value, (tuple, list)) and any(isinstance(v, kind) for v in value):
+        return type(value)(_convert(v, fn, kind) for v in value)
+    return value
+
+
+def _map_step_tensors(trajectories: list, fn, kind) -> list:
+    for traj in trajectories:
+        traj.steps = [
+            step._replace(**{f: _convert(getattr(step, f), fn, kind) for f in _STEP_TENSOR_FIELDS})
+            for step in traj.steps
+        ]
+    return trajectories
+
+
+def trajectories_to_numpy(trajectories: list) -> list:
+    """Worker side: turn each step's tensors into numpy copies before they cross the
+    process boundary.
+
+    Torch registers a shared-memory reducer for tensors, so a returned tensor is
+    copied into a fresh shared-memory segment per storage and re-mapped by the
+    trainer. With tens of thousands of small per-step tensors that handshake is
+    most of the rollout's transfer cost; numpy arrays go through the result pipe by
+    value instead (~9 KB a step). `trajectories_from_numpy` undoes it, exactly."""
+    return _map_step_tensors(trajectories, lambda t: t.detach().numpy().copy(), torch.Tensor)
+
+
+def trajectories_from_numpy(trajectories: list) -> list:
+    """Trainer side: numpy arrays back to (zero-copy) tensors; values and dtypes unchanged."""
+    import numpy as np
+
+    return _map_step_tensors(trajectories, torch.from_numpy, np.ndarray)
 
 
 class ParallelRollout:
@@ -177,17 +242,25 @@ class ParallelRollout:
     def __init__(self, arch_cfg: dict, *, critic_hidden: int, critic_depth: int = 1,
                  skill_decile: int, perfect_info: bool, workers: int,
                  train_wish: bool = False, skip_forced_play: bool = True,
-                 train_dragon: bool = False) -> None:
+                 train_dragon: bool = False, device: str = "cpu") -> None:
         ctx = mp.get_context("spawn")
         self._pool = ctx.Pool(
             int(workers), initializer=_init_worker,
-            initargs=(arch_cfg, int(critic_hidden), int(critic_depth), bool(perfect_info)),
+            initargs=(arch_cfg, int(critic_hidden), int(critic_depth), bool(perfect_info),
+                      str(device)),
         )
         self._workers = int(workers)
         self._skill_decile = int(skill_decile)
         self._train_wish = bool(train_wish)
         self._train_dragon = bool(train_dragon)
         self._skip_forced_play = bool(skip_forced_play)
+
+    @property
+    def pool(self):
+        """The worker pool itself, for other work between rollouts (the greedy gate's
+        tournaments via `collect_pair_deltas(pool=...)`): no second set of processes,
+        and on a GPU no second set of CUDA contexts."""
+        return self._pool
 
     def collect(self, positions, weights_path: str, *, learner_team: int, base_seed: int,
                 opp_weights_path: str | None = None):
@@ -210,7 +283,7 @@ class ParallelRollout:
             for i, chunk in enumerate(chunks) if chunk
         ]
         results = self._pool.map(_rollout_chunk, tasks)
-        return [traj for chunk_trajs in results for traj in chunk_trajs]
+        return trajectories_from_numpy([traj for chunk_trajs in results for traj in chunk_trajs])
 
     def collect_vine(self, positions, weights_path: str, *, decisions_per_game: int,
                      branches: int, base_seed: int, emit_branches: bool = False,

@@ -59,9 +59,13 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--export-dir", required=True)
     p.add_argument("--value", default=None)
+    p.add_argument("--opponent-export", default=None,
+                   help="plain opponent export (default: --export-dir, i.e. self-play copies)")
     p.add_argument("--pool", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--n-deals", type=int, required=True)
+    p.add_argument("--deal-offset", type=int, default=0,
+                   help="skip this many pool deals first (fresh deals for a confirmation run)")
     p.add_argument("--n-shards", type=int, default=10)
     p.add_argument("--workers", type=int, default=10)
     p.add_argument("--worlds", type=int, default=20)
@@ -71,6 +75,9 @@ def main(argv=None) -> int:
     p.add_argument("--t", type=float, default=2.5)
     p.add_argument("--tau", type=float, default=None,
                    help="points per nat; switches to the policy+value rule")
+    p.add_argument("--sampler", default="legacy", choices=("legacy", "uniform", "partial", "oracle"),
+                   help="world source: legacy (biased), uniform (fair deal + hard facts), "
+                        "oracle (the true deal; a cheating ceiling, 1 world)")
     args = p.parse_args(argv)
 
     from tichu_eval.full_position_pool import load_full_position_pool
@@ -80,9 +87,10 @@ def main(argv=None) -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pool = load_full_position_pool(Path(args.pool))[: args.n_deals]
+    pool = load_full_position_pool(Path(args.pool))[args.deal_offset: args.deal_offset + args.n_deals]
     depth = None if args.depth < 0 else args.depth
-    builder_b = partial(build_export_agent, export_dir=args.export_dir)
+    builder_b = partial(build_export_agent,
+                        export_dir=args.opponent_export or args.export_dir)
     t0 = time.monotonic()
     for k in range(args.n_shards):
         out_path = out_dir / f"shard_{k:04d}.npz"
@@ -97,7 +105,7 @@ def main(argv=None) -> int:
             build_value_search_agent, export_dir=args.export_dir,
             value_path=None if depth is None else args.value,
             worlds=args.worlds, top_k=args.top_k, depth=depth,
-            delta_threshold=args.delta, t_threshold=args.t, mix_tau=args.tau, seed=k,
+            delta_threshold=args.delta, t_threshold=args.t, mix_tau=args.tau, seed=k, sampler=args.sampler,
             stats_dir=str(out_dir / "stats"))
         max_chunk = max(1, len(positions) // (args.workers * 3))
         totals, bonuses = collect_pair_deltas(

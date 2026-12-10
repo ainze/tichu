@@ -378,6 +378,14 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             print(f"  update_device={update_device} requested but CUDA unavailable -> CPU", flush=True)
         update_device = "cpu"
     rollout_workers = int(config.get("rollout_workers", 1))
+    # rollout_device: the pool workers run their nets on this device (shared GPU)
+    # behind CPU-tensor wrappers — 512-game rollout 4.4 s -> 2.6 s on 10 workers
+    # (docs/notes/2026-12-10-rust-cotrain-profile.md). Pool path only; vine needs cpu.
+    # Default: cuda (falls back to cpu without CUDA), cpu when vine is on.
+    from tichu_training.ppo.on_device import resolve_device
+    _vine_on = bool(config.get("vine", {}).get("enabled", False))
+    rollout_device = resolve_device(config.get("rollout_device",
+                                               "cpu" if _vine_on else "cuda"))
     # Opt-in opponent league (default off = pure self-play). Parallel-only: opponents
     # run in rollout workers that load frozen weight files (ADR-0034 league lever).
     league_cfg = config.get("league", {})
@@ -566,6 +574,17 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             # Lockstep batched gate play (tichu_eval.lockstep): identical margins,
             # one batched forward per tick instead of one per Decision.
             greedy_lockstep = bool(gate_cfg.get("greedy_lockstep", False))
+            # Speed knobs (measured 2026-12-10, docs/notes/2026-12-10-rust-cotrain-profile.md):
+            # greedy_device runs the gate workers' nets on the GPU (same margins);
+            # greedy_observe_every plays the observe-only opponents only every N-th
+            # window (they never gate a promotion, so the ratchet is unchanged).
+            from tichu_training.ppo.on_device import resolve_device
+            greedy_device = resolve_device(gate_cfg.get("greedy_device", "cpu"))
+            greedy_observe_every = int(gate_cfg.get("greedy_observe_every", 4))
+            # greedy_shared_pool: play the gate on the rollout workers (no gate pool
+            # per opponent; with rollout_device on a GPU, no second set of CUDA
+            # contexts). Chunks = rollout_workers; greedy_workers is then unused.
+            greedy_shared_pool = bool(gate_cfg.get("greedy_shared_pool", False))
             gate_arch_cfg = _arch_cfg(config)
             from tichu_training.ppo.promotion_gate import PromotionGate
             from tichu_training.ppo.rollout_parallel import save_rollout_weights as _save_champion
@@ -690,24 +709,34 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     snapshot_every = int(config.get("snapshot_every", 5))
     log_state = {"writer": None, "fh": None, "last_t": time.perf_counter()}
 
+    # The rollout pool, once built below; the gate plays on it when greedy_shared_pool
+    # is on (a window run before it exists — the resume catch-up — uses its own pool).
+    shared_pool = {"pool": None}
+
     def _run_greedy_window(boundary: int) -> None:
         """One greedy-gate mini-tournament for the window ending at iter `boundary`
         (deals seeded by the boundary, so a re-run reproduces the same window)."""
-        from tichu_training.ppo.greedy_gate import record_greedy_window
+        from tichu_training.ppo.greedy_gate import record_greedy_window, window_cycle
         eval_idx = boundary // greedy_every
         eval_positions = generate_full_position_pool(
             seed=1_000_000_000 + eval_idx * greedy_n_deals, n=greedy_n_deals
         )
+        cycle = window_cycle(gate_eval_cycle, gate_observe_only, eval_idx,
+                             greedy_observe_every)
+        shared = shared_pool["pool"] if greedy_shared_pool else None
+        n_workers = rollout_workers if shared is not None else greedy_workers
         if progress:
             print(f"  greedy gate eval @ iter {boundary}: starting {greedy_n_deals} "
-                  f"deals x2 vs {[o for o, _ in gate_eval_cycle]} ({greedy_workers}w)...",
+                  f"deals x2 vs {[o for o, _ in cycle]} ({n_workers}w"
+                  f"{', ' + greedy_device if greedy_device != 'cpu' else ''}"
+                  f"{', rollout pool' if shared is not None else ''})...",
                   flush=True)
         record_greedy_window(
-            gate, models, gate_eval_cycle, arch_cfg=gate_arch_cfg,
+            gate, models, cycle, arch_cfg=gate_arch_cfg,
             positions=eval_positions, skill_decile=skill_decile,
-            workers=greedy_workers, export_root=run_dir / "_gate_export",
+            workers=n_workers, export_root=run_dir / "_gate_export",
             featurizer_versions=gate_featurizer_versions,
-            lockstep=greedy_lockstep,
+            lockstep=greedy_lockstep, device=greedy_device, pool=shared,
         )
         if progress:
             # Report the POOL DEPTH each opponent now carries, not just "done". Under
@@ -860,7 +889,8 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             f"Co-training: target {total_iters} iters x M={positions_per_iter} "
             f"({'resumed at ' + str(start_iter) if resumed else 'fresh'}; running {remaining})\n"
             f"  run_dir: {run_dir}  (perfect_info={perfect_info}, "
-            f"update_device={update_device}, rollout_workers={rollout_workers}, "
+            f"update_device={update_device}, rollout_workers={rollout_workers}"
+            f"{'@' + rollout_device if rollout_device != 'cpu' else ''}, "
             f"league={'on/' + str(len(league.members())) + ' members' if league is not None else 'off'})",
             flush=True,
         )
@@ -879,8 +909,9 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             critic_depth=int(config.get("critic", {}).get("depth", 1)),
             skill_decile=skill_decile, perfect_info=perfect_info, workers=rollout_workers,
             train_wish=cotrain_wish, skip_forced_play=skip_forced_play,
-            train_dragon=cotrain_dragon,
+            train_dragon=cotrain_dragon, device=rollout_device,
         )
+        shared_pool["pool"] = parallel.pool
         weights_path = str(run_dir / "_rollout_weights.pt")
 
         def rollout_collect(iteration: int, positions):

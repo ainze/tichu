@@ -8,9 +8,13 @@ The output is a paired-difference matrix: mean A-minus-B score delta per pair,
 with a percentile bootstrap 95% CI computed from the per-deal deltas.
 """
 
+import contextlib
 import itertools
 import logging
 import multiprocessing as mp
+import os
+import pickle
+import tempfile
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -189,10 +193,10 @@ def _run_full_tournament_parallel(
         max_chunk=_PROGRESS_CHUNK if progress is not None else None,
     )
     ctx = mp.get_context("spawn")  # spawn on every platform; workers must rebuild.
-    with ctx.Pool(
+    with _positions_file(positions) as positions_path, ctx.Pool(
         processes=workers,
         initializer=_worker_init,
-        initargs=(agent_builders, positions),
+        initargs=(agent_builders, positions_path),
     ) as pool:
         def pair_fn(a: str, b: str):
             log.debug("  [%s vs %s] dispatching %d chunks x2 (seat-swap)", a, b, len(bounds))
@@ -228,7 +232,7 @@ def _run_full_tournament_parallel(
 def collect_pair_deltas(
     builder_a: Callable[[], Agent], builder_b: Callable[[], Agent], positions: list,
     *, workers: int = 1, progress: Callable[[int], None] | None = None,
-    max_chunk: int | None = None, lockstep: bool = False,
+    max_chunk: int | None = None, lockstep: bool = False, pool=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Raw seat-swap A-minus-B deltas for ONE agent pair over `positions` —
     `(total_deltas, call_bonus_deltas)`, 2*len(positions) entries each, in Position
@@ -243,7 +247,15 @@ def collect_pair_deltas(
     the spawn workers cannot unpickle them.
 
     `lockstep=True` plays each chunk's Positions concurrently with their network
-    forwards batched (`tichu_eval.lockstep`) — same deltas, far fewer forwards."""
+    forwards batched (`tichu_eval.lockstep`) — same deltas, far fewer forwards.
+
+    `pool` runs the chunks on an EXISTING spawn pool (e.g. the co-train rollout
+    pool) instead of starting one: no process start-up, and on a GPU no second set
+    of CUDA contexts. Its workers build the pair's agents on their first chunk of
+    this call and drop them on the next call. `workers` still sets the chunk count."""
+    if pool is not None:
+        return _pair_deltas_on_pool(pool, builder_a, builder_b, positions, workers=workers,
+                                    progress=progress, max_chunk=max_chunk, lockstep=lockstep)
     if workers <= 1:
         if lockstep:
             from tichu_eval.lockstep import play_positions_lockstep
@@ -259,8 +271,9 @@ def collect_pair_deltas(
     bounds = _chunk_bounds(len(positions), workers,
                            max_chunk=(max_chunk or (None if lockstep else _PROGRESS_CHUNK)))
     ctx = mp.get_context("spawn")
-    with ctx.Pool(processes=workers, initializer=_worker_init,
-                  initargs=(builders, positions)) as pool:
+    with _positions_file(positions) as positions_path, ctx.Pool(
+            processes=workers, initializer=_worker_init,
+            initargs=(builders, positions_path)) as pool:
         pending = [
             pool.apply_async(
                 _worker_play_chunk, ("a", "b", s, e, lockstep),
@@ -275,6 +288,76 @@ def collect_pair_deltas(
             totals.extend(ct)
             bonuses.extend(cb)
     return np.array(totals, dtype=np.float64), np.array(bonuses, dtype=np.float64)
+
+
+def _pair_deltas_on_pool(pool, builder_a, builder_b, positions, *, workers, progress,
+                         max_chunk, lockstep) -> tuple[np.ndarray, np.ndarray]:
+    """`collect_pair_deltas` on a caller-owned pool (see its `pool` argument)."""
+    import uuid
+
+    builder_a(); builder_b()  # fail-fast on the main process
+    builders = {"a": builder_a, "b": builder_b}
+    # Rollout-sized chunks even under lockstep: a shared (possibly GPU) worker already
+    # holds the rollout nets, and a 400-deal lockstep batch's activations on top of
+    # them overflowed a 12 GB card with 10 workers (measured 2026-12-10).
+    bounds = _chunk_bounds(len(positions), max(1, workers),
+                           max_chunk=(max_chunk or _PROGRESS_CHUNK))
+    token = uuid.uuid4().hex
+    with _positions_file(positions) as positions_path:
+        pending = [
+            pool.apply_async(
+                _shared_pool_chunk, (token, positions_path, builders, s, e, lockstep),
+                callback=(None if progress is None else (lambda _r, n=e - s: progress(n))),
+            )
+            for s, e in bounds
+        ]
+        totals: list[float] = []
+        bonuses: list[float] = []
+        for ar in pending:  # submission order == Position order
+            ct, cb = ar.get()
+            totals.extend(ct)
+            bonuses.extend(cb)
+    return np.array(totals, dtype=np.float64), np.array(bonuses, dtype=np.float64)
+
+
+# Per-worker cache for `_shared_pool_chunk`: the agents and Positions of the CURRENT
+# call (token) only, so a worker never plays a stale export from an earlier call.
+_SHARED: dict = {"token": None, "agents": {}, "positions": []}
+
+
+def _shared_pool_chunk(token: str, positions_path: str, builders: dict, start: int,
+                       end: int, lockstep: bool) -> tuple[list[float], list[float]]:
+    global _WORKER_AGENTS, _WORKER_POSITIONS
+    if _SHARED["token"] != token:
+        release_shared_agents()  # drop the previous call's agents first
+        with open(positions_path, "rb") as fh:
+            _SHARED["positions"] = pickle.load(fh)
+        _SHARED["agents"] = {name: build() for name, build in builders.items()}
+        _SHARED["token"] = token
+    _WORKER_AGENTS, _WORKER_POSITIONS = _SHARED["agents"], _SHARED["positions"]
+    return _worker_play_chunk("a", "b", start, end, lockstep)
+
+
+def release_shared_agents() -> None:
+    """Drop this worker's cached shared-pool agents and hand the GPU memory they and
+    their batches reserved back to the driver. Called when a new pair arrives, and by
+    the owner of the pool before its own work (the co-train rollout), so gate memory
+    never sits on top of the rollout's."""
+    global _WORKER_AGENTS, _WORKER_POSITIONS
+    if not _SHARED["agents"] and _SHARED["token"] is None:
+        return
+    _SHARED.update(token=None, agents={}, positions=[])
+    _WORKER_AGENTS, _WORKER_POSITIONS = {}, []
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+    except Exception:  # pragma: no cover - torch always present in the real eval
+        pass
 
 
 def _chunk_bounds(
@@ -310,7 +393,26 @@ _WORKER_AGENTS: dict[str, Agent] = {}
 _WORKER_POSITIONS: list = []
 
 
-def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions: list) -> None:
+@contextlib.contextmanager
+def _positions_file(positions: list):
+    """Pickle positions to a temp file for the pool's workers to load, and yield
+    its path; removed when the pool is done.
+
+    Spawn writes each worker's initargs into that worker's start pipe one worker
+    at a time, and the write blocks until the child has booted and read it, so a
+    Position list there serializes pool start-up: ~20 s for 4,096 gate deals on 10
+    workers, every gate opponent. A path is a few bytes; workers read in parallel."""
+    fd, path = tempfile.mkstemp(prefix="tichu_positions_", suffix=".pkl")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            pickle.dump(positions, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions_path: str) -> None:
     global _WORKER_AGENTS, _WORKER_POSITIONS
     # Pin torch (if present) to one thread per worker so W processes don't each
     # spin up W intra-op threads and oversubscribe the cores. Guarded: the
@@ -322,7 +424,8 @@ def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions: list
     except Exception:  # pragma: no cover - torch always present in the real eval
         pass
     _WORKER_AGENTS = {name: build() for name, build in agent_builders.items()}
-    _WORKER_POSITIONS = positions
+    with open(positions_path, "rb") as fh:
+        _WORKER_POSITIONS = pickle.load(fh)
 
 
 def _worker_play_chunk(

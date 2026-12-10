@@ -44,6 +44,8 @@ promotion_gate:
   greedy_every:        128
   greedy_workers:      10
   greedy_lockstep:     true
+  greedy_observe_every: 4     # observe-only opponents play every 4th window only
+  greedy_device: cpu          # GPU gate overflowed 12 GB next to the GPU rollout
   threshold:           0.0
   bootstrap_iters:     1000
   reanchor_on_promote: true
@@ -78,6 +80,7 @@ perfect_info: true
 
 update_device: cuda
 rollout_workers: 10
+rollout_device: cuda          # rollout workers run their nets on the GPU (2026-12-10 speed work)
 
 league:
   enabled:        false

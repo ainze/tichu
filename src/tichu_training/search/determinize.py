@@ -56,6 +56,122 @@ def sample_determinized_world(
     return GameState(hands=hands, public=own_view.public)
 
 
+_MAX_REJECTIONS = 2000
+
+
+def sample_uniform_world(own_view: PrivateState, rng: random.Random,
+                         pins: dict | None = None) -> GameState:
+    """Sample a Determinized World as a fair deal of the unseen cards.
+
+    Unlike `sample_determinized_world(..., belief=None)`, which walks the deck in
+    a fixed order and is biased against short hands (see the 2026-12-08 handoff
+    note), every assignment consistent with the hard facts is equally likely:
+
+    * cards the root passed stay with their recipient until played;
+    * a proven wish void (`rich_history.is_wish_void`) keeps that rank's natural
+      cards away from the seat;
+    * the rest is shuffled and sliced by remaining hand size (rejection-sampled
+      against the voids, which is exact; a capacity-weighted fallback covers
+      the rare case where rejection keeps failing).
+
+    `pins` maps unseen cards to the opponent seat that must hold them (the
+    partial oracle's revealed holders); cards the root can see are ignored.
+
+    The world also carries the exchange facts the root knows (its own received
+    cards, and its gifts in the recipients' received slots), so rollout seats
+    featurize them as they would in the real deal.
+    """
+    root = own_view.player
+    public = own_view.public
+    played = public.played_cards_this_round
+    seen = set(own_view.hand) | set(played)
+    opp_seats = [(root + 1) % 4, (root + 2) % 4, (root + 3) % 4]
+
+    pinned: dict[int, set] = {s: set() for s in opp_seats}
+    for offset, card in zip((1, 2, 3), own_view.schupfen_given):
+        if card is not None and card not in played:
+            pinned[(root + offset) % 4].add(card)
+    for card, seat in (pins or {}).items():
+        if card not in seen and seat in pinned:
+            for s in opp_seats:
+                pinned[s].discard(card)
+            pinned[seat].add(card)
+    free = [c for c in fresh_deck()
+            if c not in seen and not any(c in p for p in pinned.values())]
+    capacity = {s: public.hand_sizes[s] - len(pinned[s]) for s in opp_seats}
+    if sum(capacity.values()) != len(free) or min(capacity.values()) < 0:
+        raise ValueError(
+            f"opponent capacities {capacity} do not fit {len(free)} free unseen "
+            "cards — inconsistent Observation")
+
+    history = public.rich_history
+
+    def forbidden(card, seat) -> bool:
+        rank = getattr(card, "rank", None)
+        return (isinstance(rank, int) and 2 <= rank <= 14
+                and history.is_wish_void(seat, rank))
+
+    constrained = any(forbidden(c, s) for c in free for s in opp_seats)
+    buckets = None
+    for _ in range(_MAX_REJECTIONS if constrained else 1):
+        deal = free[:]
+        rng.shuffle(deal)
+        cut, trial = 0, {}
+        for s in opp_seats:
+            trial[s] = set(deal[cut:cut + capacity[s]])
+            cut += capacity[s]
+        if not constrained or not any(
+                forbidden(c, s) for s in opp_seats for c in trial[s]):
+            buckets = trial
+            break
+    if buckets is None:
+        buckets = _capacity_weighted_deal(free, capacity, opp_seats, forbidden, rng)
+
+    hands = tuple(
+        own_view.hand if s == root else frozenset(buckets[s] | pinned[s])
+        for s in range(4))
+    return GameState(hands=hands, public=public,
+                     schupfen_received=_known_exchange(own_view))
+
+
+def _capacity_weighted_deal(free, capacity, opp_seats, forbidden, rng):
+    """Fallback when rejection keeps failing: place the most constrained cards
+    first, each on an allowed seat weighted by its remaining capacity."""
+    cap = dict(capacity)
+    buckets: dict[int, set] = {s: set() for s in opp_seats}
+    order = sorted(free, key=lambda c: -sum(forbidden(c, s) for s in opp_seats))
+    for card in order:
+        allowed = [s for s in opp_seats if cap[s] > 0 and not forbidden(card, s)]
+        if not allowed:
+            allowed = [s for s in opp_seats if cap[s] > 0]
+        seat = rng.choices(allowed, weights=[cap[s] for s in allowed], k=1)[0]
+        buckets[seat].add(card)
+        cap[seat] -= 1
+    return buckets
+
+
+def _known_exchange(own_view: PrivateState) -> tuple:
+    """`GameState.schupfen_received` with what the root knows filled in: its own
+    received cards, and each card it passed in the recipient's slot (to_next
+    lands as the next seat's from_previous = index 2, to_partner as the
+    partner's from_partner = 1, to_previous as the previous seat's from_next =
+    0). Everything else stays unknown (None)."""
+    root = own_view.player
+    if all(c is None for c in own_view.schupfen_received) and all(
+            c is None for c in own_view.schupfen_given):
+        return (None, None, None, None)
+    received: list = [None] * 4
+    received[root] = tuple(own_view.schupfen_received)
+    for offset, slot, card in zip((1, 2, 3), (2, 1, 0), own_view.schupfen_given):
+        seat = (root + offset) % 4
+        row = [None, None, None]
+        if received[seat] is not None:
+            row = list(received[seat])
+        row[slot] = card
+        received[seat] = tuple(row)
+    return tuple(received)
+
+
 def _draw_holder(card, eligible, opp_seats, belief, rng):
     """Pick one capacity-eligible opponent seat for ``card``, weighted by the
     Belief marginals. Falls back to uniform when belief is absent or assigns the
