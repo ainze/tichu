@@ -381,8 +381,11 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     # rollout_device: the pool workers run their nets on this device (shared GPU)
     # behind CPU-tensor wrappers — 512-game rollout 4.4 s -> 2.6 s on 10 workers
     # (docs/notes/2026-12-10-rust-cotrain-profile.md). Pool path only; vine needs cpu.
+    # Default: cuda (falls back to cpu without CUDA), cpu when vine is on.
     from tichu_training.ppo.on_device import resolve_device
-    rollout_device = resolve_device(config.get("rollout_device", "cpu"))
+    _vine_on = bool(config.get("vine", {}).get("enabled", False))
+    rollout_device = resolve_device(config.get("rollout_device",
+                                               "cpu" if _vine_on else "cuda"))
     # Opt-in opponent league (default off = pure self-play). Parallel-only: opponents
     # run in rollout workers that load frozen weight files (ADR-0034 league lever).
     league_cfg = config.get("league", {})
@@ -577,7 +580,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             # window (they never gate a promotion, so the ratchet is unchanged).
             from tichu_training.ppo.on_device import resolve_device
             greedy_device = resolve_device(gate_cfg.get("greedy_device", "cpu"))
-            greedy_observe_every = int(gate_cfg.get("greedy_observe_every", 1))
+            greedy_observe_every = int(gate_cfg.get("greedy_observe_every", 4))
             # greedy_shared_pool: play the gate on the rollout workers (no gate pool
             # per opponent; with rollout_device on a GPU, no second set of CUDA
             # contexts). Chunks = rollout_workers; greedy_workers is then unused.
