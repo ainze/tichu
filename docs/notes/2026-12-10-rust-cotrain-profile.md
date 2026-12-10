@@ -181,3 +181,33 @@ slice. Untested and cheap: whether 6 or 8 rollout workers beat 10 on this 6-core
 Also seen: `drift_arms.py` passes positions through `initargs` the same way (not changed).
 On a 300-deal pool, `RuleAgent` serial vs parallel deltas differ in 6/600 games, before and
 after this change (pre-existing; the 30-deal parity test still holds).
+
+## Worker count and GPU batching (measured 2026-12-10)
+
+**Rollout workers** (512 games, numpy transfer, `collect` wall, 4 iterations each):
+6 → 5.6–6.1 s, 8 → 4.7–4.8 s, **10 → 4.7 s**, 12 → 4.7–4.9 s. The current 10 is already best.
+
+**One process, all 512 games, nets on the GPU** (`scripts/profiling/gpu_rollout_probe.py`):
+11.4–12.0 s per rollout. The nets take 3.4–3.9 s and the Python game loop 8 s,
+single-threaded. Bigger batches don't help when the Python half can't be parallelised, so
+this is the design that would need Rust.
+
+**The pool, each worker's nets on the shared GPU** (`scripts/profiling/gpu_pool_probe.py`,
+same lockstep collector, 3 timed reps each after warm-up):
+
+| Workers / device | 512-game rollout |
+|---|---|
+| 10 / CPU (today) | 4.26–4.53 s |
+| 6 / GPU | 3.21–3.33 s |
+| **10 / GPU** | **2.63–2.65 s** |
+| 12 / GPU | 2.83–2.92 s |
+
+So a GPU-backed pool cuts the rollout by ~1.7 s (~40%). Peak extra VRAM for 10 workers is
+~3.2 GB (6.95 GB in use at peak vs 3.8 GB idle, RTX 4070 12 GB). That needs checking alongside
+the GPU update step in a real run. Per 128-iteration window: 128 × ~4.4 + 205 ≈ 770 s vs
+983 s now (≈1.28x more), or ≈1.47x vs before today's fixes. The gate's MLAgent games
+(43% forward) could get the same treatment, but that wasn't tested.
+
+Not built into training yet: it needs a `rollout_device` option in `ParallelRollout`
+(nets to cuda in `_init_worker`, inputs/outputs moved around each forward, the way the
+probe's `OnDevice` wrapper does it).
