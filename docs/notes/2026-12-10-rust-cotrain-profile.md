@@ -275,3 +275,31 @@ the desktop and the update. I stopped the run.
 Verdict: on this 12 GB card the gate stays on CPU (`greedy_device: cpu`, own pool). The
 shared-pool code is kept (tested, default off). It would only pay off with a larger GPU or
 fewer, bigger gate workers.
+
+## Shared-pool gate with rollout-sized chunks + cache release (2026-12-10)
+
+It fits now (peak 11.92 / 12.28 GB, so still 97%). 2-opponent windows take ~85 s (vs ~107 s CPU gate),
+and the 4-opponent window 177 s (vs 201 s). But the 2–3 iterations after each gate run slow from ~5 s
+to 7–13 s, which eats about half the gain. Net ≈ 10–15 s per 2-opponent window. Not worth the VRAM risk.
+
+## Inference server benchmark (`scripts/profiling/inference_server_bench.py`)
+
+One GPU process holds the play net and the critic. W CPU workers send one request per lockstep step
+(51 rows, play + perfect-info critic features) through shared memory, and the pipe carries only counts.
+The server merges every request that is ready at the same moment into one GPU batch.
+
+| Setup | Round trip | Worker wall vs pure game logic | Server batches |
+|---|---|---|---|
+| 1 worker, no logic | 1.59 ms | — | 51 rows |
+| 10 workers, no logic | 2.78 ms | — | 287 rows |
+| 10 workers, 9 ms logic/step, blocking | 2.82 ms | 2.38 s vs 1.80 s (+32%) | 82 rows |
+| 10 workers, 9 ms logic/step, **2 groups pipelined** | **0.37 ms effective** | **1.99 s vs 1.80 s (+10%)** | 98 rows |
+| 10 workers, 4 ms logic/step, blocking | 2.82 ms | 1.37 s vs 0.80 s (+71%) | 131 rows |
+
+- The round trip is ~1.6 ms even with no load. Most of it is Python on both sides: the pipe, the
+  `torch.cat`, the host-to-device copies and syncing the result back. The GPU math is a small part.
+- Pipelining hides most of it: only +10% over pure game logic.
+- **The server is the next ceiling.** It was busy 88% of the wall time in the pipelined run, at ~1.7 ms of
+  Python+copy per batch. The real co-train makes ~4 net calls per step (play, schupfen/calls, critic, opponent
+  nets). Unless those are merged into one request per step, a single Python server would saturate.
+- Memory: one process with one copy of the nets instead of ten.
