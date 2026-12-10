@@ -145,3 +145,39 @@ Updated per-128-iteration window (1,075 s iterations + 273 s gate ≈ 1,350 s):
 | Rust (engine, featurizer, glue) in rollout + gate | ~210 s | ~1.18x |
 | Pool fix + transfer fix (pure Python) | ~420 s | ~1.45x |
 | All three | ~630 s | ~1.9x |
+
+## Fixes made and measured (2026-12-10, later)
+
+Andries asked for the two pure-Python fixes. Results on the same scratch setup:
+
+| | Before | After |
+|---|---|---|
+| Gate window (4 opponents, 4,096 deals x2) | 273 s | **205 s** |
+| `Pool()` start-up per gate opponent | 20.3 s | 0.05 s |
+| Rollout `collect` per iteration | 5.07 s | **4.61 s** |
+| Whole iteration (no gate) | 6.68 s | **6.08 s** |
+
+Per 128-iteration window: 128 × 6.68 + 273 = 1,128 s before, 128 × 6.08 + 205 = 983 s after,
+so **~1.15x** (about 1,000 more iterations a day at production speed).
+
+**Correction to the transfer analysis above.** The "~400 MB per worker" was measured with
+plain `pickle`, which writes the whole batch storage for every row view. The pool
+doesn't use plain pickle: torch registers a shared-memory reducer, so the real transfer was
+much cheaper than estimated. My first fix (clone every step tensor) made it *worse* (rollout
+10.9 s), because every small tensor then got its own shared-memory segment. The shipped fix
+sends numpy copies by value (`trajectories_to_numpy` / `trajectories_from_numpy`). Instrumented
+`collect`: the last worker finishing → `collect` returning is now 0.15–0.29 s.
+
+**And the real cost:** in the real pool, workers *compute* for 4.3–4.7 s per 51-round chunk.
+My "10 at once" standalone timings (2.1–2.8 s) were not truly concurrent, because Start-Job
+launches were staggered by import time. So with 10 workers on 6 physical cores, the rollout is
+compute-bound under SMT contention, and there is no large hidden overhead left.
+
+That raises the Rust ceiling: about 40% of worker compute is engine, featurizer and glue
+(~1.8 s of a 6.1 s iteration), plus ~85 s of gate play per window. A Rust ceiling is about
+**1.35x** on top of these fixes, and moving the CPU forward passes to the GPU is the other big
+slice. Untested and cheap: whether 6 or 8 rollout workers beat 10 on this 6-core CPU.
+
+Also seen: `drift_arms.py` passes positions through `initargs` the same way (not changed).
+On a 300-deal pool, `RuleAgent` serial vs parallel deltas differ in 6/600 games, before and
+after this change (pre-existing; the 30-deal parity test still holds).

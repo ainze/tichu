@@ -162,38 +162,49 @@ def _rollout_chunk(task: "RolloutTask"):
             opp_weights_path, skill_decile=skill_decile, seed=int(seed),
             train_wish=bool(train_wish), train_dragon=bool(train_dragon),
         )
-    return compact_trajectories(collect_rollout(
+    return trajectories_to_numpy(collect_rollout(
         positions, learner, opponent_policy=opponent, learner_team=learner_team,
         skip_forced_play=bool(skip_forced_play),
     ))
 
 
-def _own_storage(value):
-    """`value` with every tensor copied into its own storage (tuples/lists mapped)."""
-    if isinstance(value, torch.Tensor):
-        return value.clone()
-    if isinstance(value, (tuple, list)) and any(isinstance(v, torch.Tensor) for v in value):
-        return type(value)(_own_storage(v) for v in value)
+_STEP_TENSOR_FIELDS = ("features", "legal_mask", "critic_features")
+
+
+def _convert(value, fn, kind):
+    if isinstance(value, kind):
+        return fn(value)
+    if isinstance(value, (tuple, list)) and any(isinstance(v, kind) for v in value):
+        return type(value)(_convert(v, fn, kind) for v in value)
     return value
 
 
-def compact_trajectories(trajectories: list) -> list:
-    """Give each step's tensors their own storage before they cross the process boundary.
-
-    A step's `features` / `critic_features` / `legal_mask` are row views of the
-    batched forward's input, and pickling a view ships the WHOLE underlying batch
-    storage: about 20x the step's own bytes, ~400 MB per worker per iteration.
-    Cloning is value-identical, so training sees exactly the same numbers."""
+def _map_step_tensors(trajectories: list, fn, kind) -> list:
     for traj in trajectories:
         traj.steps = [
-            step._replace(
-                features=_own_storage(step.features),
-                legal_mask=_own_storage(step.legal_mask),
-                critic_features=_own_storage(step.critic_features),
-            )
+            step._replace(**{f: _convert(getattr(step, f), fn, kind) for f in _STEP_TENSOR_FIELDS})
             for step in traj.steps
         ]
     return trajectories
+
+
+def trajectories_to_numpy(trajectories: list) -> list:
+    """Worker side: turn each step's tensors into numpy copies before they cross the
+    process boundary.
+
+    Torch registers a shared-memory reducer for tensors, so a returned tensor is
+    copied into a fresh shared-memory segment per storage and re-mapped by the
+    trainer. With tens of thousands of small per-step tensors that handshake is
+    most of the rollout's transfer cost; numpy arrays go through the result pipe by
+    value instead (~9 KB a step). `trajectories_from_numpy` undoes it, exactly."""
+    return _map_step_tensors(trajectories, lambda t: t.detach().numpy().copy(), torch.Tensor)
+
+
+def trajectories_from_numpy(trajectories: list) -> list:
+    """Trainer side: numpy arrays back to (zero-copy) tensors; values and dtypes unchanged."""
+    import numpy as np
+
+    return _map_step_tensors(trajectories, torch.from_numpy, np.ndarray)
 
 
 class ParallelRollout:
@@ -238,7 +249,7 @@ class ParallelRollout:
             for i, chunk in enumerate(chunks) if chunk
         ]
         results = self._pool.map(_rollout_chunk, tasks)
-        return [traj for chunk_trajs in results for traj in chunk_trajs]
+        return trajectories_from_numpy([traj for chunk_trajs in results for traj in chunk_trajs])
 
     def collect_vine(self, positions, weights_path: str, *, decisions_per_game: int,
                      branches: int, base_seed: int, emit_branches: bool = False,
