@@ -143,3 +143,39 @@ def test_chunk_bounds_max_chunk_yields_more_smaller_chunks():
     assert _chunk_bounds(30, 4, max_chunk=64) == _chunk_bounds(30, 4)
     # max_chunk=None preserves the original worker-sized behaviour exactly.
     assert _chunk_bounds(100, 7, max_chunk=None) == _chunk_bounds(100, 7)
+
+
+def test_pool_start_payload_does_not_carry_the_positions(monkeypatch):
+    """Spawn pickles `initargs` into every worker's start pipe one worker at a
+    time, so a Position list there serialized the gate's pool start-up (~20 s for
+    4,096 deals x 10 workers). Positions must reach workers by file instead."""
+    import pickle
+
+    from tichu_eval import tournament
+
+    real_get_context = tournament.mp.get_context
+    seen = []
+
+    class _Ctx:
+        def __init__(self, ctx):
+            self._ctx = ctx
+
+        def Pool(self, *a, **k):  # noqa: N802 - mirrors multiprocessing
+            seen.append(len(pickle.dumps(k.get("initargs", ()))))
+            return self._ctx.Pool(*a, **k)
+
+    monkeypatch.setattr(tournament.mp, "get_context", lambda m: _Ctx(real_get_context(m)))
+    pool = generate_full_position_pool(seed=3, n=300)
+    assert len(pickle.dumps(pool)) > 200_000
+
+    builders = {"caller": GrandCaller, "rule": RuleAgent}
+    parallel = tournament.collect_pair_deltas(GrandCaller, RuleAgent, pool, workers=3)
+    full = run_full_tournament(builders, pool, bootstrap_iters=20, seed=0, workers=3)
+
+    assert len(seen) == 2 and max(seen) < 20_000
+    assert len(parallel[0]) == len(parallel[1]) == 2 * len(pool)
+    assert full.n("caller", "rule") == 2 * len(pool)
+    # Value parity with the serial run is pinned by
+    # test_parallel_matches_serial_for_deterministic_agents. (On this larger pool
+    # RuleAgent is not per-Position deterministic: 6/600 games differ serial vs
+    # parallel, before and after this change.)

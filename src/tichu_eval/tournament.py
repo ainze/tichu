@@ -8,9 +8,13 @@ The output is a paired-difference matrix: mean A-minus-B score delta per pair,
 with a percentile bootstrap 95% CI computed from the per-deal deltas.
 """
 
+import contextlib
 import itertools
 import logging
 import multiprocessing as mp
+import os
+import pickle
+import tempfile
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -189,10 +193,10 @@ def _run_full_tournament_parallel(
         max_chunk=_PROGRESS_CHUNK if progress is not None else None,
     )
     ctx = mp.get_context("spawn")  # spawn on every platform; workers must rebuild.
-    with ctx.Pool(
+    with _positions_file(positions) as positions_path, ctx.Pool(
         processes=workers,
         initializer=_worker_init,
-        initargs=(agent_builders, positions),
+        initargs=(agent_builders, positions_path),
     ) as pool:
         def pair_fn(a: str, b: str):
             log.debug("  [%s vs %s] dispatching %d chunks x2 (seat-swap)", a, b, len(bounds))
@@ -259,8 +263,9 @@ def collect_pair_deltas(
     bounds = _chunk_bounds(len(positions), workers,
                            max_chunk=(max_chunk or (None if lockstep else _PROGRESS_CHUNK)))
     ctx = mp.get_context("spawn")
-    with ctx.Pool(processes=workers, initializer=_worker_init,
-                  initargs=(builders, positions)) as pool:
+    with _positions_file(positions) as positions_path, ctx.Pool(
+            processes=workers, initializer=_worker_init,
+            initargs=(builders, positions_path)) as pool:
         pending = [
             pool.apply_async(
                 _worker_play_chunk, ("a", "b", s, e, lockstep),
@@ -310,7 +315,26 @@ _WORKER_AGENTS: dict[str, Agent] = {}
 _WORKER_POSITIONS: list = []
 
 
-def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions: list) -> None:
+@contextlib.contextmanager
+def _positions_file(positions: list):
+    """Pickle positions to a temp file for the pool's workers to load, and yield
+    its path; removed when the pool is done.
+
+    Spawn writes each worker's initargs into that worker's start pipe one worker
+    at a time, and the write blocks until the child has booted and read it, so a
+    Position list there serializes pool start-up: ~20 s for 4,096 gate deals on 10
+    workers, every gate opponent. A path is a few bytes; workers read in parallel."""
+    fd, path = tempfile.mkstemp(prefix="tichu_positions_", suffix=".pkl")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            pickle.dump(positions, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions_path: str) -> None:
     global _WORKER_AGENTS, _WORKER_POSITIONS
     # Pin torch (if present) to one thread per worker so W processes don't each
     # spin up W intra-op threads and oversubscribe the cores. Guarded: the
@@ -322,7 +346,8 @@ def _worker_init(agent_builders: dict[str, Callable[[], Agent]], positions: list
     except Exception:  # pragma: no cover - torch always present in the real eval
         pass
     _WORKER_AGENTS = {name: build() for name, build in agent_builders.items()}
-    _WORKER_POSITIONS = positions
+    with open(positions_path, "rb") as fh:
+        _WORKER_POSITIONS = pickle.load(fh)
 
 
 def _worker_play_chunk(

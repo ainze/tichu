@@ -162,10 +162,38 @@ def _rollout_chunk(task: "RolloutTask"):
             opp_weights_path, skill_decile=skill_decile, seed=int(seed),
             train_wish=bool(train_wish), train_dragon=bool(train_dragon),
         )
-    return collect_rollout(
+    return compact_trajectories(collect_rollout(
         positions, learner, opponent_policy=opponent, learner_team=learner_team,
         skip_forced_play=bool(skip_forced_play),
-    )
+    ))
+
+
+def _own_storage(value):
+    """`value` with every tensor copied into its own storage (tuples/lists mapped)."""
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, (tuple, list)) and any(isinstance(v, torch.Tensor) for v in value):
+        return type(value)(_own_storage(v) for v in value)
+    return value
+
+
+def compact_trajectories(trajectories: list) -> list:
+    """Give each step's tensors their own storage before they cross the process boundary.
+
+    A step's `features` / `critic_features` / `legal_mask` are row views of the
+    batched forward's input, and pickling a view ships the WHOLE underlying batch
+    storage: about 20x the step's own bytes, ~400 MB per worker per iteration.
+    Cloning is value-identical, so training sees exactly the same numbers."""
+    for traj in trajectories:
+        traj.steps = [
+            step._replace(
+                features=_own_storage(step.features),
+                legal_mask=_own_storage(step.legal_mask),
+                critic_features=_own_storage(step.critic_features),
+            )
+            for step in traj.steps
+        ]
+    return trajectories
 
 
 class ParallelRollout:

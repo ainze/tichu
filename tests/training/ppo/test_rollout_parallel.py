@@ -13,10 +13,12 @@ from tichu_training.awr.value_baseline import ValueBaseline
 from tichu_training.cli.train_cotrain import _build_models
 from tichu_training.perfect_info import PERFECT_INFO_DIM
 from tichu_training.ppo.rollout import _supports_wish
+from tichu_training.ppo.rollout import Trajectory, TrajectoryStep
 from tichu_training.ppo.rollout_parallel import (
     ParallelRollout,
     _init_worker,
     _league_opponent,
+    compact_trajectories,
     save_rollout_weights,
 )
 
@@ -195,3 +197,37 @@ def test_worker_task_carries_train_dragon_across_the_spawn_boundary(tmp_path):
 
     assert len(dragon_steps(True)) == 1
     assert dragon_steps(False) == []
+
+
+def test_compact_trajectories_drops_the_shared_batch_storage():
+    # A step's features are a row VIEW of the batched forward's input; pickling a
+    # view ships the whole batch storage. Compacting must give each tensor its own
+    # storage (pickle ~ its own bytes) and keep every value and dtype.
+    import pickle
+
+    batch = torch.randn(64, 965)
+    critic = torch.randn(64, 1133)
+    masks = torch.rand(64, 50) > 0.5
+    pair = (torch.randn(64, 15)[3], torch.randn(64, 15)[4])
+    steps = [TrajectoryStep(7, -0.5, 1.25, features=batch[i], legal_mask=masks[i],
+                            critic_features=critic[i]) for i in range(3)]
+    steps.append(TrajectoryStep((1, 2, 3), -0.1, 0.0, features=batch[9], legal_mask=pair,
+                                decision_type="schupfen"))
+    traj = Trajectory(seat=0, team=0, reward=12.0, steps=steps)
+
+    [out] = compact_trajectories([traj])
+
+    assert (out.seat, out.team, out.reward) == (0, 0, 12.0)
+    for before, after in zip(steps, out.steps):
+        assert after.intent_index == before.intent_index
+        assert after.decision_type == before.decision_type
+        assert torch.equal(after.features, before.features)
+        assert after.features.dtype == before.features.dtype
+    assert torch.equal(out.steps[0].critic_features, critic[0])
+    assert torch.equal(out.steps[0].legal_mask, masks[0])
+    assert all(torch.equal(a, b) for a, b in zip(out.steps[3].legal_mask, pair))
+    assert out.steps[3].critic_features is None
+    # Own storage: the pickled step is about its own payload, not the 64-row batch.
+    own = 4 * (965 + 1133) + 50
+    assert len(pickle.dumps(out.steps[0])) < 2 * own
+    assert len(pickle.dumps(steps[0])) > 20 * own  # the bug this guards against
