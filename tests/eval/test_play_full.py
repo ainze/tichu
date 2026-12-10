@@ -4,6 +4,7 @@ Drives the complete product stack through one Round and reports the team score
 deltas plus the Call-bonus component. See ADR-0025.
 """
 
+from tichu_engine.legality import is_bomb_window_seat
 from tichu_engine.state import deal_for_schupfen
 from tichu_eval.play_full import play_full_round
 from tichu_ml.rule_agent import RuleAgent
@@ -216,7 +217,7 @@ def test_a_seat_bombs_out_of_turn_in_its_bomb_window():
     assert events, "no Bomb Window bomb in 30 rounds"
     for _, seat, kind, state, action in events:
         assert kind == "bomb_window"
-        assert seat != state.public.current_player
+        assert is_bomb_window_seat(state.public, seat)
         assert action.player == seat
 
 
@@ -233,7 +234,8 @@ def test_every_decision_off_turn_is_reported_as_a_bomb_window_never_a_play():
         )
         for seat, kind, state in rows:
             if kind in ("play", "bomb_window"):
-                assert (kind == "bomb_window") == (seat != state.public.current_player)
+                # The Dragon's owner at the closing Pass holds the turn (ADR-0048).
+                assert (kind == "bomb_window") == is_bomb_window_seat(state.public, seat)
 
 
 class CountsBombWindows(RuleAgent):

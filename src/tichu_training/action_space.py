@@ -487,9 +487,10 @@ def legal_mask(
       dragon_assignment → 2      (left, right relative to winner)
 
     For `play`, the mask is the union of:
-      - When `player` is the current player: every action in
-        ``legal_actions(state)``, mapped through ``play_intent_index``.
-      - When `player` is NOT the current player: every bomb interrupt in
+      - On turn: every action in ``legal_actions(state)``, mapped through
+        ``play_intent_index``.
+      - At a Bomb Window (``is_bomb_window_seat``: any other seat, or the
+        Dragon's owner at the closing Pass, ADR-0048): every bomb interrupt in
         ``legal_bomb_interrupts(state, player)``. This is the small set
         the BSW logs record when a non-current player drops a bomb to
         seize the lead mid-trick.
@@ -510,7 +511,9 @@ def legal_mask(
     module import time.
     """
     import numpy as np
-    from tichu_engine.legality import legal_actions, legal_bomb_interrupts
+    from tichu_engine.legality import (
+        is_bomb_window_seat, legal_actions, legal_bomb_interrupts,
+    )
     from tichu_training.bc.heads import HEAD_LOGIT_DIMS
 
     if decision_type not in {"play", "wish", "dragon_assignment"}:
@@ -522,7 +525,7 @@ def legal_mask(
     mask = np.zeros(K, dtype=bool)
 
     if decision_type == "play":
-        if player == game_state.public.current_player:
+        if not is_bomb_window_seat(game_state.public, player):
             actions = cached_actions if cached_actions is not None else legal_actions(game_state)
             for action in actions:
                 try:

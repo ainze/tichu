@@ -17,7 +17,7 @@ import random
 
 import numpy as np
 
-from tichu_engine.legality import legal_actions_for
+from tichu_engine.legality import is_bomb_window_seat, legal_actions_for
 from tichu_eval.play_full import play_full_round
 from tichu_training.search.belief_chooser import asked_tichu_from_public
 from tichu_training.search.blunder_miner import candidate_alternatives
@@ -106,7 +106,7 @@ class OnTurnPlayOnly:
     def _pick(self, private_state):
         public = private_state.public
         on_turn = (public.pending_decision is None
-                   and public.current_player == private_state.player)
+                   and not is_bomb_window_seat(public, private_state.player))
         return self._tuned if on_turn else self._base
 
 

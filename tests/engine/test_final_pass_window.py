@@ -112,7 +112,7 @@ def test_a_final_pass_bomb_beats_a_dragon_before_it_is_given_away():
     assert isinstance(plain.public.pending_decision, DragonGivePending)
     closing, queue = final_pass_window(state)
     assert closing.public.pending_decision is None
-    assert queue == (2, 3)
+    assert queue == (0, 2, 3)  # the owner is asked first (ADR-0048)
 
 
 def test_bomb_windows_declined_closing_window_equals_the_plain_pass():
