@@ -297,8 +297,11 @@ def _pair_deltas_on_pool(pool, builder_a, builder_b, positions, *, workers, prog
 
     builder_a(); builder_b()  # fail-fast on the main process
     builders = {"a": builder_a, "b": builder_b}
+    # Rollout-sized chunks even under lockstep: a shared (possibly GPU) worker already
+    # holds the rollout nets, and a 400-deal lockstep batch's activations on top of
+    # them overflowed a 12 GB card with 10 workers (measured 2026-12-10).
     bounds = _chunk_bounds(len(positions), max(1, workers),
-                           max_chunk=(max_chunk or (None if lockstep else _PROGRESS_CHUNK)))
+                           max_chunk=(max_chunk or _PROGRESS_CHUNK))
     token = uuid.uuid4().hex
     with _positions_file(positions) as positions_path:
         pending = [
@@ -326,13 +329,35 @@ def _shared_pool_chunk(token: str, positions_path: str, builders: dict, start: i
                        end: int, lockstep: bool) -> tuple[list[float], list[float]]:
     global _WORKER_AGENTS, _WORKER_POSITIONS
     if _SHARED["token"] != token:
-        _SHARED["agents"] = {}  # drop the previous call's agents first (frees memory)
+        release_shared_agents()  # drop the previous call's agents first
         with open(positions_path, "rb") as fh:
             _SHARED["positions"] = pickle.load(fh)
         _SHARED["agents"] = {name: build() for name, build in builders.items()}
         _SHARED["token"] = token
     _WORKER_AGENTS, _WORKER_POSITIONS = _SHARED["agents"], _SHARED["positions"]
     return _worker_play_chunk("a", "b", start, end, lockstep)
+
+
+def release_shared_agents() -> None:
+    """Drop this worker's cached shared-pool agents and hand the GPU memory they and
+    their batches reserved back to the driver. Called when a new pair arrives, and by
+    the owner of the pool before its own work (the co-train rollout), so gate memory
+    never sits on top of the rollout's."""
+    global _WORKER_AGENTS, _WORKER_POSITIONS
+    if not _SHARED["agents"] and _SHARED["token"] is None:
+        return
+    _SHARED.update(token=None, agents={}, positions=[])
+    _WORKER_AGENTS, _WORKER_POSITIONS = {}, []
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+    except Exception:  # pragma: no cover - torch always present in the real eval
+        pass
 
 
 def _chunk_bounds(

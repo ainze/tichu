@@ -164,6 +164,10 @@ def _rollout_chunk(task: "RolloutTask"):
 
     (positions, weights_path, opp_weights_path, learner_team, skill_decile, seed,
      train_wish, skip_forced_play, train_dragon) = task
+    # A greedy gate may have played on this worker since the last rollout
+    # (greedy_shared_pool): free its agents and their GPU reserve first.
+    from tichu_eval.tournament import release_shared_agents
+    release_shared_agents()
     state = torch.load(weights_path, map_location="cpu", weights_only=False)
     models, critic = _WORKER["models"], _WORKER["critic"]
     for key, module in models.items():
