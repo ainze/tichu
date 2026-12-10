@@ -41,6 +41,7 @@ from tichu_engine.state import (
     GameState,
     MahjongWishPending,
     PrivateState,
+    PublicState,
     SchupfenPending,
 )
 
@@ -187,7 +188,8 @@ def legal_bomb_interrupts(state: GameState, player: int) -> frozenset[Bomb]:
     """Bombs that `player` may play out-of-turn to interrupt the current trick.
 
     Returns empty when `player` is the current player (their bombs are part
-    of legal_actions instead), while a decision is pending (a Wish, Dragon give
+    of legal_actions instead) unless it is the Dragon's owner at the closing
+    Pass (`is_bomb_window_seat`, ADR-0048), while a decision is pending (a Wish, Dragon give
     or Schupfen is owed first; a bomb would overwrite it), when the trick is
     empty, or when no bomb in
     their hand beats the current top. The rulebook allows a bomb only "on a
@@ -195,7 +197,7 @@ def legal_bomb_interrupts(state: GameState, player: int) -> frozenset[Bomb]:
     empty-trick pre-empts are final-pass bombs, played on the closing state
     (`engine.final_pass_window`, ADR-0047).
     """
-    if player == state.public.current_player or state.public.pending_decision is not None:
+    if state.public.pending_decision is not None or not is_bomb_window_seat(state.public, player):
         return frozenset()
     top = state.public.trick.top_combination
     if top is None:
@@ -203,6 +205,34 @@ def legal_bomb_interrupts(state: GameState, player: int) -> frozenset[Bomb]:
     hand = state.hands[player]
     bombs: set[Bomb] = set(enumerate_four_of_a_kind_bombs(hand)) | set(enumerate_straight_flush_bombs(hand))
     return frozenset(b for b in bombs if _beats(b, top))  # type: ignore[arg-type]
+
+
+def is_dragon_owner_at_closing_pass(public: PublicState, player: int) -> bool:
+    """True when `player` owns a trick topped by a single Dragon and holds the
+    turn with that trick still open (ADR-0048).
+
+    That only happens in `engine.final_pass_window`'s closing state: everywhere
+    else the turn has moved past the trick's owner, or the trick has resolved.
+    The owner may bomb its own Dragon there, so the trick is not given away."""
+    trick = public.trick
+    top = trick.top_combination
+    return (
+        public.pending_decision is None
+        and player == public.current_player
+        and trick.leader == player
+        and isinstance(top, Single)
+        and top.card is DRAGON
+    )
+
+
+def is_bomb_window_seat(public: PublicState, player: int) -> bool:
+    """True when a Play Decision for `player` is an out-of-turn bomb offer (Pass
+    or bomb) rather than an on-turn Play: any seat but `current_player`, plus the
+    Dragon's owner at the closing Pass (ADR-0048), who holds the turn there.
+
+    Use this, never `player != current_player`, wherever a caller tells a Bomb
+    Window from an on-turn Play."""
+    return player != public.current_player or is_dragon_owner_at_closing_pass(public, player)
 
 
 def bomb_window_queue(state: GameState, action: object, actor: int) -> tuple[int, ...]:
@@ -298,7 +328,7 @@ def legal_actions_for(private_state: PrivateState) -> frozenset[ConcreteAction]:
     hands[private_state.player] = private_state.hand
     synthetic = GameState(hands=tuple(hands), public=private_state.public)
     public = private_state.public
-    if public.pending_decision is None and private_state.player != public.current_player:
+    if public.pending_decision is None and is_bomb_window_seat(public, private_state.player):
         bombs = legal_bomb_interrupts(synthetic, private_state.player)
         return frozenset[ConcreteAction](
             {PASS} | {BombInterrupt(player=private_state.player, bomb=b) for b in bombs}

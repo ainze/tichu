@@ -10,7 +10,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from tichu_engine.legality import PASS, legal_actions_for
+from tichu_engine.legality import PASS, is_bomb_window_seat, legal_actions_for
 from tichu_training.action_space import play_intent_index
 from tichu_training.concrete_resolver import resolution_cost_fn
 from tichu_training.bc.heads import HEAD_LOGIT_DIMS
@@ -80,7 +80,7 @@ class BatchedPolicy:
         """
         masks = torch.zeros(len(decisions), _PLAY_DIM, dtype=torch.bool)
         in_window = torch.tensor(
-            [seat != ps.public.current_player for seat, ps, _gs in decisions],
+            [is_bomb_window_seat(ps.public, seat) for seat, ps, _gs in decisions],
             dtype=torch.bool,
         )
         feats: list[np.ndarray] = []

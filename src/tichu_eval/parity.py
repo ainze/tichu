@@ -40,7 +40,7 @@ import torch
 
 from tichu_engine.engine import final_pass_window, step
 from tichu_engine.legality import (
-    PASS, BombInterrupt, Pass, bomb_window_queue, legal_actions_for,
+    PASS, BombInterrupt, Pass, bomb_window_queue, is_bomb_window_seat, legal_actions_for,
 )
 from tichu_engine.state import (
     DragonGivePending,
@@ -390,7 +390,7 @@ class _RecordingPolicy:
         self._spy.take()
         choices = self._inner.act_play_batch(decisions)
         return self._record(
-            lambda seat, gs: "bomb_window" if seat != gs.public.current_player else "play",
+            lambda seat, gs: "bomb_window" if is_bomb_window_seat(gs.public, seat) else "play",
             "play", decisions, choices, lambda c: c.concrete_action)
 
     def act_schupfen_batch(self, decisions):

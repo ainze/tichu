@@ -28,7 +28,7 @@ import random
 
 import numpy as np
 
-from tichu_engine.legality import legal_actions_for
+from tichu_engine.legality import is_bomb_window_seat, legal_actions_for
 from tichu_ml.agent import Agent
 from tichu_training.search.belief_chooser import asked_tichu_from_public
 from tichu_training.search.blunder_miner import candidate_alternatives
@@ -141,7 +141,7 @@ class ValueSearchAgent(Agent):
         chosen = self._policy.act(private_state)
         if private_state.public.pending_decision is not None:
             return chosen
-        if private_state.public.current_player != private_state.player:
+        if is_bomb_window_seat(private_state.public, private_state.player):
             return chosen  # a Bomb Window offer, not an on-turn Play Decision
         if len(legal_actions_for(private_state)) <= 1:
             return chosen

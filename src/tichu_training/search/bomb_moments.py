@@ -23,6 +23,7 @@ from tichu_engine.legality import (
     PASS,
     Pass,
     bomb_window_queue,
+    is_bomb_window_seat,
     legal_bomb_interrupts,
 )
 
@@ -85,7 +86,7 @@ class ExtraWindows:
     def act(self, private_state):
         public = private_state.public
         off_turn = (public.pending_decision is None
-                    and public.current_player != private_state.player)
+                    and is_bomb_window_seat(public, private_state.player))
         if not (off_turn and _extra):
             return self._base.act(private_state)
         COUNTS[f"{_extra}_asked"] += 1

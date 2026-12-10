@@ -322,7 +322,9 @@ def final_pass_window(state: GameState) -> tuple[GameState, tuple[int, ...]] | N
     still open and the turn back with the trick's owner (`trick.leader`), and
     `seats` are the seats with a bomb that beats the top, asked in turn order from
     the passer's left (the passer last). The owner is not asked: it is the seat to
-    act in `closing`, and it would win the trick and can lead its bomb.
+    act in `closing`, and it would win the trick and can lead its bomb. The one
+    exception is a trick topped by a single Dragon (ADR-0048): winning it means
+    giving it away, so its owner is asked, first, and may bomb its own Dragon.
 
     A bomb is stepped on `closing` as a `BombInterrupt`. If every seat declines,
     the driver steps the Pass on `state` itself. Returns None when the Pass would
