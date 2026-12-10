@@ -1,0 +1,83 @@
+# 2026-12-10 — Where a co-train iteration spends its time (Rust question)
+
+Question (Andries): what would a Rust engine gain in co-training?
+
+**Answer: little on its own, at most about 1.15–1.2x more iterations per day.**
+The game logic a Rust port would replace is only about 15% of an iteration. The
+two bigger costs are shipping trajectories between processes (about 37%) and
+the networks' forward passes on CPU (about 23%). A Rust engine doesn't touch either.
+
+## Method
+
+All on the desktop (Ryzen 7600X, 6 cores / 12 threads), code at `be58dc2`
+(the `cotrain_v8_rulesfix` worktree), config `configs/cotrain_v8_rulesfix.yaml`.
+Scripts in `scripts/profiling/`:
+
+- `phase_timing.py`: runs the production CLI on a copy of the config (scratch
+  run dir, gate off, critic warm-up off) for 12 iterations and times every phase.
+- `worker_timer.py`: one rollout chunk exactly as a pool worker runs it, timing
+  the weights load, the net forward passes (`nn.Module.__call__`) and pickling the
+  result. Run alone and as 10 copies at once (production load).
+- `rollout_profile.py`: cProfile of one chunk, bucketed by source (only used to
+  split the non-forward part; cProfile inflates Python-heavy code).
+
+## Results
+
+Production run log (`runs/cotrain_v8_rulesfix/ppo_log.csv`, 10,944 iterations,
+32.8 h): median iteration 8.4 s, mean 10.8 s. The difference is the greedy promotion
+gate (about 335 s every 128 iterations), **about 22% of wall time**. Its split was not measured.
+
+Scratch iteration, mean of iterations 3–12 (fully accounted, 6.62 of 6.68 s):
+
+| Phase | Seconds | Share |
+|---|---|---|
+| Rollout `collect` (10 workers) | 5.07 | 76% |
+| Build batch | 0.44 | 7% |
+| PPO update (GPU) | 0.78 | 12% |
+| Resume bundle + weights save + positions | 0.33 | 5% |
+
+Inside the rollout, one worker's 51-round chunk under 10-worker load (10 runs):
+wall 2.1–2.8 s, of which net forward 1.25–1.73 s (**about 61%**), weights load 0.02 s,
+and then **pickling the trajectories takes 0.5–0.7 s for about 400 MB per worker**
+(about 4 GB per iteration). Solo, the chunk takes 2.0–2.2 s with forward at 59–60%.
+
+So the 5.07 s rollout splits roughly as:
+
+| Part | Seconds | Share of iteration | Rust helps? |
+|---|---|---|---|
+| Net forward on CPU (in workers) | ~1.5 | ~23% | no |
+| Engine, legality, featurizer, policy glue (in workers) | ~1.0 | ~15% | **yes** |
+| Trajectory transfer: pickle, pipe, unpickle in main | ~2.5 | ~37% | no (fixable in Python) |
+
+cProfile split of the non-forward worker time: engine about 50%, "other" builtins about 20%,
+featurizer about 15%, policy glue about 15%.
+
+## Ceilings (replaced cost set to zero)
+
+| Change | Iteration (6.7 s scratch) | Speedup |
+|---|---|---|
+| Rust engine + featurizer + glue, nothing else | ~5.7 s | ~1.17x |
+| Compact trajectory transfer (Python: arrays/float16/shared memory) | ~4.2 s | ~1.6x |
+| Both | ~3.2 s | ~2.1x |
+| Both + batched GPU inference for the rollout | ~2 s | ~3x |
+
+The gate is not included; it plays lockstep games without trajectory transfer, so
+its engine share is probably larger than the rollout's. Profile it before
+counting on more.
+
+Production's 8.4 s vs scratch 6.7 s is unexplained (1.7 s). Possible causes are
+background load during the production run, or later-run rounds that differ from
+BC-start rounds.
+
+## Reading
+
+- A Rust port is mainly worth it as an **enabler**. With a fast engine, one process
+  can play all 512 games in lockstep and batch every forward pass on the idle GPU,
+  which removes both the transfer cost and most of the CPU inference. On its own, it
+  buys about 15%.
+- The cheapest real win is the trajectory transfer: about 400 MB per worker per
+  iteration is far more than the game data needs, probably full float32 feature
+  vectors.
+- In iterations per day, counting the gate as unchanged (mean 10.8 s/iteration, from
+  the log): now about 8,000. Rust alone (−1.0 s) gives about 8,800. The transfer fix alone
+  (−2.5 s) gives about 10,400. Both give about 11,700.
