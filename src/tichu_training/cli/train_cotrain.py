@@ -707,6 +707,28 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         )
 
     snapshot_every = int(config.get("snapshot_every", 5))
+    # Snapshot retention (ppo/snapshot_retention.py): by default keep the latest
+    # promotion's snapshot and the newest `snapshot_keep_last` after it; "all" keeps
+    # every file (old behaviour). The latest promotion is re-read from the gate log
+    # so a resumed run prunes against the right iteration.
+    from tichu_training.ppo.snapshot_retention import (
+        MODES as _RETENTION_MODES, last_promotion_from_log, prune_snapshots)
+    snapshot_retention = str(config.get("snapshot_retention", "since_promotion"))
+    if snapshot_retention not in _RETENTION_MODES:
+        raise ValueError(f"snapshot_retention must be one of {_RETENTION_MODES}, "
+                         f"got {snapshot_retention!r}")
+    snapshot_keep_last = int(config.get("snapshot_keep_last", 20))
+    retention = {"last_promotion": None}
+    if gate is not None:
+        retention["last_promotion"] = last_promotion_from_log(gate_log_path)
+
+    def _prune_snapshots() -> None:
+        deleted = prune_snapshots(snapshots_dir, retention["last_promotion"],
+                                  mode=snapshot_retention, keep_last=snapshot_keep_last)
+        if deleted and progress:
+            print(f"  snapshots: pruned {len(deleted)} iteration(s) "
+                  f"(keeping >= {retention['last_promotion']}, last {snapshot_keep_last})",
+                  flush=True)
     log_state = {"writer": None, "fh": None, "last_t": time.perf_counter()}
 
     # The rollout pool, once built below; the gate plays on it when greedy_shared_pool
@@ -770,6 +792,8 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             for dt in _NET_TYPES:
                 save_checkpoint(models[dt], optimizer, step=boundary,
                                 path=str(snapshots_dir / f"iter_{boundary:05d}_{dt}.bin"))
+            retention["last_promotion"] = boundary
+            _prune_snapshots()
             # Validated escape: each listed KL anchor follows the new champion, so
             # that net can move further from the original BC next window.
             for dt in reanchor_nets:
@@ -855,6 +879,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             for dt in _NET_TYPES:
                 save_checkpoint(models[dt], optimizer, step=iteration + 1,
                                 path=str(snapshots_dir / f"iter_{iteration + 1:05d}_{dt}.bin"))
+            _prune_snapshots()
 
         # Greedy gate: every greedy_every iters, run ONE mini-tournament of the current
         # learner vs each pool opponent (the deployed greedy MLAgent), recording the
