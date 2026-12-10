@@ -261,3 +261,17 @@ window 4 plays all four opponents.
 Recommended settings: `rollout_device: cuda`, `greedy_observe_every: 4`,
 `greedy_device: cpu`. Per 128-iteration window, that's 128 × ~5.0 s + (3 × 107 + 201) / 4 ≈
 **770 s** vs 983 s with only the earlier fixes, and 1,128 s this morning (**≈1.46x**).
+
+## Shared pool for the gate (`greedy_shared_pool`), measured 2026-12-10
+
+The gate's tournaments run on the rollout workers (`collect_pair_deltas(pool=...)`), so no
+gate pool is started. With `rollout_device: cuda` + `greedy_device: cuda`, the first
+2-opponent window took **2,088 s** (vs ~107 s on CPU). The next iterations slowed from 4.8 s
+to 8–10 s, and VRAM sat at **11.66 / 12.28 GB at 100% utilisation**, so it was spilling into
+shared system memory. Each rollout worker then holds its CUDA context, the rollout nets,
+both gate agents and the caching allocator's reserve. Ten of those don't fit in 12 GB beside
+the desktop and the update. I stopped the run.
+
+Verdict: on this 12 GB card the gate stays on CPU (`greedy_device: cpu`, own pool). The
+shared-pool code is kept (tested, default off). It would only pay off with a larger GPU or
+fewer, bigger gate workers.
