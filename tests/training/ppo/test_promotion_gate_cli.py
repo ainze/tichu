@@ -61,6 +61,7 @@ def _gate_rows(run_dir):
 def test_gate_creates_champion_and_promotes_on_passing_verdict(tmp_path):
     torch.manual_seed(0)
     config = _config(tmp_path, threshold=-1e9)  # any margin clears -> always promote
+    config["snapshot_retention"] = "all"  # keep iter 1's promotion snapshot to inspect
     run_dir = Path(config["run_dir"])
 
     run_cotrain_training(config, progress=False)
@@ -74,6 +75,52 @@ def test_gate_creates_champion_and_promotes_on_passing_verdict(tmp_path):
     # snapshot at iter_00001 exists ONLY because promotion saves one — the champion
     # is directly check_cotrain-able.
     assert (run_dir / "snapshots" / "iter_00001_play.bin").exists()
+
+
+def _snapshot_iters(run_dir):
+    from tichu_training.ppo.snapshot_retention import snapshot_iters
+    return sorted(snapshot_iters(run_dir / "snapshots"))
+
+
+def test_snapshots_older_than_the_latest_promotion_are_pruned(tmp_path):
+    # Every window promotes (iters 1..3); periodic saves every iter. The default
+    # since_promotion retention keeps only the latest promotion's snapshot onwards.
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)
+    config["snapshot_every"] = 1
+    config["ppo"]["iterations"] = 3
+    run_dir = Path(config["run_dir"])
+
+    run_cotrain_training(config, progress=False)
+
+    promoted = [int(r["iter"]) for r in _gate_rows(run_dir) if r["promoted"] == "1"]
+    assert promoted and _snapshot_iters(run_dir) == [max(promoted)]
+
+
+def test_snapshot_cap_bounds_a_run_without_promotions(tmp_path):
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=1e9)  # never promotes
+    config["snapshot_every"] = 1
+    config["snapshot_keep_last"] = 2
+    config["ppo"]["iterations"] = 4
+    run_dir = Path(config["run_dir"])
+
+    run_cotrain_training(config, progress=False)
+
+    assert _snapshot_iters(run_dir) == [3, 4]
+
+
+def test_snapshot_retention_all_keeps_every_snapshot(tmp_path):
+    torch.manual_seed(0)
+    config = _config(tmp_path, threshold=-1e9)
+    config["snapshot_every"] = 1
+    config["snapshot_retention"] = "all"
+    config["ppo"]["iterations"] = 3
+    run_dir = Path(config["run_dir"])
+
+    run_cotrain_training(config, progress=False)
+
+    assert _snapshot_iters(run_dir) == [1, 2, 3]
 
 
 def test_gate_holds_when_threshold_unreachable(tmp_path):
