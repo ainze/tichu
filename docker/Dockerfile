@@ -46,6 +46,9 @@ COPY configs/serve_docker.yaml /app/configs/serve_docker.yaml
 # shipped policy, +8.37 vs master @ 20k). build.ps1 overrides via --build-arg.
 ARG MODEL=cotrain_wish_v5
 COPY --from=models ${MODEL}/ /app/models/
+# Name the bundled model so the service can report it (/health `model_id`, and
+# on every /act and /call answer): the website records it per bot decision.
+ENV TICHU_MODEL_ID=${MODEL}
 
 USER tichu
 EXPOSE 8000

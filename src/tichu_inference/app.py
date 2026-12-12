@@ -17,6 +17,7 @@ Prometheus-style metrics:
 import collections
 import json
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from http import HTTPStatus
@@ -50,6 +51,12 @@ def create_app(config: dict) -> FastAPI:
     missing = [d for d in _DIFFICULTIES if d not in agents]
     if missing:
         raise RuntimeError(f"missing agents for difficulties: {missing}")
+
+    # Which bot is behind each tier, so the client can record it per decision and
+    # tell results from one model apart from the next (/health, /act, /call).
+    model_id = _resolve_model_id(config)
+    agent_models = _agent_models(config["agents"], model_id)
+    log.info("serving model_id=%s agent_models=%s", model_id, agent_models)
 
     # Optional live decision tape: when `tape_log` is set (serve --tape-log),
     # every Play Decision served by an ML agent is appended to that file with its
@@ -123,6 +130,10 @@ def create_app(config: dict) -> FastAPI:
             "agents": sorted(state.agents.keys()),
             "featurizer_version": FEATURIZER_VERSION,
             "action_space_version": ACTION_SPACE_VERSION,
+            # The served model, and per tier what answers it ("rule" for the
+            # RuleAgent baseline). Null when nothing names the model.
+            "model_id": model_id,
+            "agent_models": agent_models,
             # So a client can negotiate here rather than discover the mismatch
             # as a 400 in the middle of a game.
             "requires_v7": require_v7,
@@ -166,6 +177,7 @@ def create_app(config: dict) -> FastAPI:
             "action": action_to_json(action),
             "action_index": None,
             "fallback_used": fallback_used,
+            "model_id": agent_models[difficulty],
         }
 
     @app.post("/call")
@@ -202,13 +214,50 @@ def create_app(config: dict) -> FastAPI:
         # ML agents expose `should_call`.
         decision = bool(agent.should_call(ps, kind)) if hasattr(agent, "should_call") else False
         request.state.access_outcome = f"call:{kind}={'true' if decision else 'false'}"
-        return {"call": decision}
+        return {"call": decision, "model_id": agent_models[difficulty]}
 
     @app.get("/metrics", response_class=PlainTextResponse)
     def metrics():
         return state.render_prometheus()
 
     return app
+
+
+_MODEL_ID_ENV = "TICHU_MODEL_ID"
+
+
+def _resolve_model_id(config: dict) -> str | None:
+    """Name of the served ML model: the config's `model_id`, else the
+    `TICHU_MODEL_ID` env var (the Docker build stamps the bundled export's dir
+    name there), else the policy checkpoint's parent dir name when the ML tiers
+    share one (native serve specs point straight into the export dir). The
+    Docker image's flattened `/app/models/` dir is not a name, so it is skipped."""
+    explicit = config.get("model_id") or os.environ.get(_MODEL_ID_ENV)
+    if explicit:
+        return str(explicit)
+    dirs = {
+        Path(sub["checkpoint"].replace("\\", "/")).parent.name
+        for sub in config["agents"].values()
+        if sub.get("factory") == "ml" and sub.get("checkpoint")
+    }
+    if len(dirs) == 1:
+        name = dirs.pop()
+        if name and name != "models":
+            return name
+    return None
+
+
+def _agent_models(spec: dict, model_id: str | None) -> dict[str, str | None]:
+    """Per tier, what answers it: "rule" for the RuleAgent baseline, else the
+    tier's own `model_id` override, else the served model id."""
+    out: dict[str, str | None] = {}
+    for difficulty in _DIFFICULTIES:
+        sub = spec.get(difficulty) or {}
+        if sub.get("factory") == "rule":
+            out[difficulty] = "rule"
+        else:
+            out[difficulty] = sub.get("model_id") or model_id
+    return out
 
 
 def _build_agents(spec: dict) -> dict[str, Agent]:
