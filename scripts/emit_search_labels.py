@@ -5,7 +5,7 @@ See `tichu_training.search.search_labels`.
   python scripts/emit_search_labels.py \
       --export-dir C:\workbench\tichu\data\export\cotrain_v8_rulesfix_iter26496 \
       --out-dir C:\workbench\tichu\data\runs\search_learnability_iter26496\shards \
-      --shards 200 --deals-per-shard 50 --worlds 32 --top-k 2 --workers 15
+      --shards 200 --deals-per-shard 50 --worlds 32 --top-k 2 --workers 8
 """
 
 import argparse
@@ -66,9 +66,9 @@ def main(argv=None) -> int:
     p.add_argument("--decisions", type=int, default=6)
     p.add_argument("--top-k", type=int, default=2)
     p.add_argument("--worlds", type=int, default=32)
-    p.add_argument("--concurrency", type=int, default=128)
+    p.add_argument("--concurrency", type=int, default=64)
     p.add_argument("--seed-base", type=int, default=SEED_BASE)
-    p.add_argument("--workers", type=int, default=15)
+    p.add_argument("--workers", type=int, default=8)
     args = p.parse_args(argv)
 
     out_dir = Path(args.out_dir)
@@ -80,8 +80,12 @@ def main(argv=None) -> int:
     print(f"{len(tasks)} of {args.shards} shards to emit", flush=True)
     t0 = time.monotonic()
     done = rows = 0
+    # A fresh process per shard: every thread that runs a forward leaves ~1 MB
+    # behind for the life of the process (~350 MB a shard), which ran the 2026-12-12
+    # job's host out of memory.
     with mp.get_context("spawn").Pool(
-            args.workers, initializer=_init, initargs=(args.export_dir,)) as pool:
+            args.workers, initializer=_init, initargs=(args.export_dir,),
+            maxtasksperchild=1) as pool:
         for shard, n in pool.imap_unordered(_emit_shard, tasks):
             done += 1
             rows += n
