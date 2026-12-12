@@ -62,6 +62,8 @@ def main(argv=None) -> int:
     p.add_argument("--export-dir", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--shards", type=int, required=True)
+    p.add_argument("--first-shard", type=int, default=0,
+                   help="skip shards below this one (already emitted elsewhere)")
     p.add_argument("--deals-per-shard", type=int, default=50)
     p.add_argument("--decisions", type=int, default=6)
     p.add_argument("--top-k", type=int, default=2)
@@ -75,7 +77,7 @@ def main(argv=None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     tasks = [(s, args.deals_per_shard, args.decisions, args.top_k, args.worlds,
               args.concurrency, args.seed_base, str(out_dir))
-             for s in range(args.shards)
+             for s in range(args.first_shard, args.shards)
              if not (out_dir / f"shard_{s:05d}.npz").exists()]
     print(f"{len(tasks)} of {args.shards} shards to emit", flush=True)
     t0 = time.monotonic()
