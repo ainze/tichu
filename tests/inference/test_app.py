@@ -157,6 +157,59 @@ def test_health_reports_action_space_version(tmp_path):
     assert body["action_space_version"] == ACTION_SPACE_VERSION
 
 
+def test_health_reports_model_id_from_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("TICHU_MODEL_ID", raising=False)
+    cfg = _make_config(tmp_path)
+    cfg["model_id"] = "cotrain_v8_iter12160"
+    body = TestClient(create_app(cfg)).get("/health").json()
+    assert body["model_id"] == "cotrain_v8_iter12160"
+    assert body["agent_models"] == {
+        "easy": "rule",
+        "medium": "cotrain_v8_iter12160",
+        "hard": "cotrain_v8_iter12160",
+        "master": "cotrain_v8_iter12160",
+    }
+
+
+def test_model_id_falls_back_to_env_then_shared_checkpoint_dir(tmp_path, monkeypatch):
+    def shared_in(dirname: str) -> dict:
+        export_dir = tmp_path / dirname
+        export_dir.mkdir()
+        policy = str(_dummy_policy_artifact(export_dir, "policy"))
+        return {"agents": {
+            "easy": {"factory": "rule"},
+            **{d: {"factory": "ml", "checkpoint": policy} for d in ("medium", "hard", "master")},
+        }}
+
+    monkeypatch.delenv("TICHU_MODEL_ID", raising=False)
+    # Native serve spec: the export dir names the model.
+    named = shared_in("cotrain_v8_reanchor_all_iter12160")
+    assert TestClient(create_app(named)).get("/health").json()["model_id"] == "cotrain_v8_reanchor_all_iter12160"
+    # Docker's flattened /app/models/ is not a name.
+    flattened = shared_in("models")
+    assert TestClient(create_app(flattened)).get("/health").json()["model_id"] is None
+    # ...which is why the image stamps TICHU_MODEL_ID.
+    monkeypatch.setenv("TICHU_MODEL_ID", "from_docker_build")
+    assert TestClient(create_app(flattened)).get("/health").json()["model_id"] == "from_docker_build"
+
+
+def test_act_and_call_report_the_tier_model(tmp_path, monkeypatch):
+    monkeypatch.delenv("TICHU_MODEL_ID", raising=False)
+    cfg = _make_config_with_calls(tmp_path)
+    cfg["model_id"] = "m1"
+    client = TestClient(create_app(cfg))
+    state = deal_initial_state(seed=0)
+    ps = state.private_view(state.public.current_player)
+    assert _post_act(client, "easy", ps).json()["model_id"] == "rule"
+    assert _post_act(client, "hard", ps).json()["model_id"] == "m1"
+    r = client.post("/call", json={
+        "difficulty": "hard", "kind": "tichu",
+        "private_state": private_state_to_json(ps),
+    })
+    assert r.status_code == 200
+    assert r.json()["model_id"] == "m1"
+
+
 def test_act_returns_legal_action_for_every_difficulty(tmp_path):
     app = create_app(_make_config(tmp_path))
     client = TestClient(app)
