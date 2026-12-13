@@ -49,14 +49,35 @@ fn main() {
             rows += 1;
             legal_rows.push((i, legal));
         }
-        let t = Instant::now();
-        for _ in 0..5 {
-            for (i, legal) in &legal_rows {
-                net.logits(&inputs[*i], Head::Play, legal, &mut out, &mut s);
+        println!("policy compressed={compressed}: {rows} rows, same top move {:.2}%, largest difference {worst:.2e}",
+                 100.0 * same as f64 / rows as f64);
+        let mut off = 0f32;
+        for (i, x) in inputs.iter().enumerate() {
+            if x.index.iter().any(|&j| j >= 965) {
+                continue;
+            }
+            for (head, at, k) in [(Head::Wish, 1809, 14u16), (Head::Dragon, 1823, 2)] {
+                net.logits(x, head, &(0..k).collect::<Vec<_>>(), &mut out, &mut s);
+                for (j, a) in out.iter().enumerate() {
+                    off = off.max((a - y[i * dim + at + j]).abs());
+                }
             }
         }
-        let us = t.elapsed().as_micros() as f64 / (5 * rows) as f64;
-        println!("policy compressed={compressed}: {rows} rows, same top move {:.2}%, largest difference {worst:.2e}, {us:.0} us each",
-                 100.0 * same as f64 / rows as f64);
+        print!("  wish/dragon, {} rows: largest difference {off:.2e}; us per row at batch", n - rows);
+        for batch in [1, 4, 12, 24, 48] {
+            let t = Instant::now();
+            let mut done = 0;
+            for _ in 0..4 {
+                for chunk in legal_rows.chunks_exact(batch) {
+                    let xs: Vec<_> = chunk.iter().map(|(i, _)| &inputs[*i]).collect();
+                    let wanted: Vec<&[u16]> = chunk.iter().map(|(_, l)| &l[..]).collect();
+                    out.clear();
+                    net.logits_batch(&xs, Head::Play, &wanted, &mut out, &mut s);
+                    done += batch;
+                }
+            }
+            print!(" {batch}: {:.0}", t.elapsed().as_micros() as f64 / done as f64);
+        }
+        println!();
     }
 }

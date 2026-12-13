@@ -31,14 +31,12 @@ pub fn isa() -> Isa {
     })
 }
 
-/// Largest quantised input value. Without VNNI the kernel adds two products in 16
-/// bits, which only 7-bit inputs cannot overflow.
-fn input_levels(isa: Isa) -> f32 {
-    match isa {
-        Isa::Avx512Vnni => 255.0,
-        Isa::Avx2 => 127.0,
-    }
-}
+/// Largest batch one call takes.
+pub const MAX_BATCH: usize = 64;
+
+/// Inputs use 7 bits on every CPU: the AVX2 kernel adds two products in 16 bits,
+/// which 8-bit inputs would overflow, and every CPU must give the same answers.
+const INPUT_LEVELS: f32 = 127.0;
 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum_ps(v: __m256) -> f32 {
@@ -71,10 +69,18 @@ unsafe fn dot_f32(w: &[f32], x: &[f32]) -> f32 {
     sum
 }
 
-pub fn matvec_f32(w: &[f32], bias: &[f32], x: &[f32], y: &mut [f32]) {
+/// `y[i] = w x[i] + bias` for a batch of inputs, stored back to back. Weight rows
+/// are walked in small blocks so a whole batch reads them once from far memory.
+pub fn matmul_f32(w: &[f32], bias: &[f32], x: &[f32], y: &mut [f32]) {
     isa(); // asserts AVX2 + FMA
-    for (r, out) in y.iter_mut().enumerate() {
-        *out = unsafe { dot_f32(&w[r * x.len()..(r + 1) * x.len()], x) } + bias[r];
+    let rows = bias.len();
+    let cols = w.len() / rows;
+    let batch = x.len() / cols;
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        for i in 0..batch {
+            y[i * rows + r] = unsafe { dot_f32(row, &x[i * cols..(i + 1) * cols]) } + bias[r];
+        }
     }
 }
 
@@ -93,10 +99,12 @@ pub fn axpy(y: &mut [f32], c: f32, w: &[f32]) {
 
 // ---- compressed -------------------------------------------------------------
 
-/// Weights as i8, rows padded to a multiple of 64 columns.
+/// i8 weights in panels of 16 rows: 64 bytes hold 4 neighbouring columns of each
+/// of the 16 rows, so one input 4-byte group is multiplied into 16 outputs at once.
 pub struct QuantMatrix {
     pub cols: usize,
-    padded: usize,
+    rows: usize,
+    groups: usize,
     w: Vec<i8>,
     scale: Vec<f32>,
     row_sum: Vec<i32>,
@@ -106,11 +114,13 @@ pub struct QuantMatrix {
 impl QuantMatrix {
     pub fn new(w: &[f32], bias: &[f32], cols: usize) -> Self {
         let rows = bias.len();
-        let padded = cols.div_ceil(64) * 64;
+        assert!(rows % 16 == 0, "compressed layers have a multiple of 16 outputs");
+        let groups = cols.div_ceil(4);
         let mut q = QuantMatrix {
             cols,
-            padded,
-            w: vec![0; rows * padded],
+            rows,
+            groups,
+            w: vec![0; rows * groups * 4],
             scale: vec![0.0; rows],
             row_sum: vec![0; rows],
             bias: bias.to_vec(),
@@ -122,52 +132,114 @@ impl QuantMatrix {
             q.scale[r] = scale;
             for (c, v) in row.iter().enumerate() {
                 let i = (v / scale).round() as i8;
-                q.w[r * padded + c] = i;
+                q.w[(r / 16) * groups * 64 + (c / 4) * 64 + (r % 16) * 4 + c % 4] = i;
                 q.row_sum[r] += i as i32;
             }
         }
         q
     }
 
-    /// `scratch` is reused between calls.
-    pub fn matvec(&self, x: &[f32], y: &mut [f32], scratch: &mut Vec<u8>) {
+    /// A batch of inputs stored back to back; `scratch` is reused between calls.
+    pub fn matmul(&self, x: &[f32], y: &mut [f32], scratch: &mut Vec<u8>) {
         let isa = isa();
+        let batch = x.len() / self.cols;
+        let stride = self.groups * 4;
+        assert!(batch <= MAX_BATCH && y.len() == batch * self.rows);
         scratch.clear();
-        scratch.resize(self.padded, 0);
-        let (lo, hi) = unsafe { min_max(x) };
-        let (lo, hi) = (lo.min(0.0), hi.max(0.0));
-        let levels = input_levels(isa);
-        let step = ((hi - lo) / levels).max(1e-12);
-        let zero = (-lo / step).round_ties_even();
-        unsafe { quantise(x, 1.0 / step, zero, levels, scratch) };
-        let zero = zero as i32;
-        let mut r = 0;
-        let rows = y.len();
-        while r < rows {
-            let n = (rows - r).min(4);
-            let mut sums = [0i32; 4];
-            let block = &self.w[r * self.padded..(r + n) * self.padded];
-            unsafe {
-                match isa {
-                    Isa::Avx512Vnni if n == 4 => dot4_vnni(block, scratch, &mut sums),
-                    _ => {
-                        for k in 0..n {
-                            let row = &block[k * self.padded..(k + 1) * self.padded];
-                            sums[k] = match isa {
-                                Isa::Avx512Vnni => dot_vnni(row, scratch),
-                                Isa::Avx2 => dot_avx2(row, scratch),
-                            };
-                        }
+        scratch.resize(stride * batch, 0);
+        let mut scales = [(0f32, 0i32); MAX_BATCH];
+        for i in 0..batch {
+            let xi = &x[i * self.cols..(i + 1) * self.cols];
+            let (lo, hi) = unsafe { min_max(xi) };
+            let (lo, hi) = (lo.min(0.0), hi.max(0.0));
+            let step = ((hi - lo) / INPUT_LEVELS).max(1e-12);
+            let zero = (-lo / step).round_ties_even();
+            let q = &mut scratch[i * stride..(i + 1) * stride];
+            unsafe { quantise(xi, 1.0 / step, zero, INPUT_LEVELS, q) };
+            scales[i] = (step, zero as i32);
+        }
+        for panel in 0..self.rows / 16 {
+            let w = &self.w[panel * stride * 16..(panel + 1) * stride * 16];
+            let mut i = 0;
+            while i < batch {
+                let mut sums = [[0i32; 16]; 8];
+                let x = &scratch[i * stride..];
+                let left = batch - i;
+                let n = unsafe {
+                    match isa {
+                        Isa::Avx512Vnni if left >= 8 => tile_vnni::<8>(w, x, stride, &mut sums),
+                        Isa::Avx512Vnni if left >= 4 => tile_vnni::<4>(w, x, stride, &mut sums),
+                        Isa::Avx512Vnni if left >= 2 => tile_vnni::<2>(w, x, stride, &mut sums),
+                        Isa::Avx512Vnni => tile_vnni::<1>(w, x, stride, &mut sums),
+                        Isa::Avx2 if left >= 4 => tile_avx2::<4>(w, x, stride, &mut sums),
+                        Isa::Avx2 if left >= 2 => tile_avx2::<2>(w, x, stride, &mut sums),
+                        Isa::Avx2 => tile_avx2::<1>(w, x, stride, &mut sums),
+                    }
+                };
+                for (k, sums) in sums[..n].iter().enumerate() {
+                    let (step, zero) = scales[i + k];
+                    let at = panel * 16;
+                    let out = &mut y[(i + k) * self.rows + at..][..16];
+                    let (scale, row_sum, bias) =
+                        (&self.scale[at..at + 16], &self.row_sum[at..at + 16], &self.bias[at..at + 16]);
+                    for j in 0..16 {
+                        out[j] = step * scale[j] * (sums[j] - zero * row_sum[j]) as f32 + bias[j];
                     }
                 }
+                i += n;
             }
-            for k in 0..n {
-                let i = r + k;
-                y[i] = step * self.scale[i] * (sums[k] - zero * self.row_sum[i]) as f32 + self.bias[i];
-            }
-            r += n;
         }
     }
+}
+
+/// One weight panel times `N` inputs. The columns are split over two sums per input
+/// when there are few inputs, because one multiply-add takes several cycles.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn tile_vnni<const N: usize>(w: &[i8], x: &[u8], stride: usize, out: &mut [[i32; 16]; 8]) -> usize {
+    assert!(x.len() >= N * stride && w.len() == stride * 16);
+    let groups = stride / 4;
+    let split = if N >= 4 { 1 } else { 4 };
+    let mut acc = [[_mm512_setzero_si512(); 4]; N];
+    let mut g = 0;
+    while g + split <= groups {
+        for s in 0..split {
+            let panel = _mm512_loadu_si512(w.as_ptr().add((g + s) * 64) as *const _);
+            for (k, a) in acc.iter_mut().enumerate() {
+                let v = (x.as_ptr().add(k * stride + (g + s) * 4) as *const i32).read_unaligned();
+                a[s] = _mm512_dpbusd_epi32(a[s], _mm512_set1_epi32(v), panel);
+            }
+        }
+        g += split;
+    }
+    debug_assert!(g == groups);
+    for (a, o) in acc.iter().zip(out) {
+        let t = _mm512_add_epi32(_mm512_add_epi32(a[0], a[1]), _mm512_add_epi32(a[2], a[3]));
+        _mm512_storeu_si512(o.as_mut_ptr() as *mut _, t);
+    }
+    N
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn tile_avx2<const N: usize>(w: &[i8], x: &[u8], stride: usize, out: &mut [[i32; 16]; 8]) -> usize {
+    assert!(x.len() >= N * stride && w.len() == stride * 16);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [[_mm256_setzero_si256(); 2]; N];
+    for g in 0..stride / 4 {
+        let p = w.as_ptr().add(g * 64);
+        for (k, a) in acc.iter_mut().enumerate() {
+            let v = (x.as_ptr().add(k * stride + g * 4) as *const i32).read_unaligned();
+            let v = _mm256_set1_epi32(v);
+            for (h, a) in a.iter_mut().enumerate() {
+                let m = _mm256_maddubs_epi16(v, _mm256_loadu_si256(p.add(32 * h) as *const _));
+                *a = _mm256_add_epi32(*a, _mm256_madd_epi16(m, ones));
+            }
+        }
+    }
+    for (a, o) in acc.iter().zip(out) {
+        _mm256_storeu_si256(o.as_mut_ptr() as *mut _, a[0]);
+        _mm256_storeu_si256(o.as_mut_ptr().add(8) as *mut _, a[1]);
+    }
+    N
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -197,58 +269,6 @@ unsafe fn quantise(x: &[f32], inv: f32, zero: f32, levels: f32, out: &mut [u8]) 
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn dot4_vnni(w: &[i8], x: &[u8], out: &mut [i32; 4]) {
-    let n = x.len();
-    let mut acc = [_mm512_setzero_si512(); 4];
-    let mut i = 0;
-    while i < n {
-        let v = _mm512_loadu_si512(x.as_ptr().add(i) as *const _);
-        for (k, a) in acc.iter_mut().enumerate() {
-            *a = _mm512_dpbusd_epi32(*a, v, _mm512_loadu_si512(w.as_ptr().add(k * n + i) as *const _));
-        }
-        i += 64;
-    }
-    for k in 0..4 {
-        out[k] = _mm512_reduce_add_epi32(acc[k]);
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn dot_vnni(w: &[i8], x: &[u8]) -> i32 {
-    let mut acc = _mm512_setzero_si512();
-    for (a, b) in w.chunks_exact(64).zip(x.chunks_exact(64)) {
-        acc = _mm512_dpbusd_epi32(
-            acc,
-            _mm512_loadu_si512(b.as_ptr() as *const _),
-            _mm512_loadu_si512(a.as_ptr() as *const _),
-        );
-    }
-    _mm512_reduce_add_epi32(acc)
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn dot_avx2(w: &[i8], x: &[u8]) -> i32 {
-    let ones = _mm256_set1_epi16(1);
-    let (mut a, mut b) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-    for (p, q) in w.chunks_exact(64).zip(x.chunks_exact(64)) {
-        let m0 = _mm256_maddubs_epi16(
-            _mm256_loadu_si256(q.as_ptr() as *const _),
-            _mm256_loadu_si256(p.as_ptr() as *const _),
-        );
-        let m1 = _mm256_maddubs_epi16(
-            _mm256_loadu_si256(q.as_ptr().add(32) as *const _),
-            _mm256_loadu_si256(p.as_ptr().add(32) as *const _),
-        );
-        a = _mm256_add_epi32(a, _mm256_madd_epi16(m0, ones));
-        b = _mm256_add_epi32(b, _mm256_madd_epi16(m1, ones));
-    }
-    let s = _mm256_add_epi32(a, b);
-    let mut t = [0i32; 8];
-    _mm256_storeu_si256(t.as_mut_ptr() as *mut _, s);
-    t.iter().sum()
-}
-
 // ---- activations --------------------------------------------------------------
 
 /// exp for non-positive inputs (Cephes polynomial, about 1 ulp).
@@ -265,29 +285,41 @@ fn exp_neg(x: f32) -> f32 {
     p = p.mul_add(r, 1.666_666_5e-1);
     p = p.mul_add(r, 0.5);
     let p = (p * r).mul_add(r, r) + 1.0;
-    p * f32::from_bits((((n as i32) + 127) << 23) as u32)
+    p * f32::from_bits(((unsafe { n.to_int_unchecked::<i32>() } + 127) << 23) as u32)
 }
 
 /// Exact-form GELU, `x * Phi(x)`, with erf to 1.5e-7 (Abramowitz-Stegun 7.1.26).
+#[inline(always)]
+fn gelu_one(x: f32) -> f32 {
+    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / z.mul_add(0.327_591_1, 1.0);
+    let mut p = 1.061_405_4f32;
+    p = p.mul_add(t, -1.453_152_1);
+    p = p.mul_add(t, 1.421_413_8);
+    p = p.mul_add(t, -0.284_496_72);
+    p = p.mul_add(t, 0.254_829_6);
+    let tail = 0.5 * p * t * exp_neg(-z * z); // 1 - Phi(|x|)
+    if x >= 0.0 { x - x * tail } else { x * tail }
+}
+
 #[target_feature(enable = "avx2,fma")]
 unsafe fn gelu_avx2(xs: &mut [f32]) {
-    for v in xs.iter_mut() {
-        let x = *v;
-        let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
-        let t = 1.0 / z.mul_add(0.327_591_1, 1.0);
-        let mut p = 1.061_405_4f32;
-        p = p.mul_add(t, -1.453_152_1);
-        p = p.mul_add(t, 1.421_413_8);
-        p = p.mul_add(t, -0.284_496_72);
-        p = p.mul_add(t, 0.254_829_6);
-        let tail = 0.5 * p * t * exp_neg(-z * z); // 1 - Phi(|x|)
-        *v = if x >= 0.0 { x - x * tail } else { x * tail };
+    xs.iter_mut().for_each(|v| *v = gelu_one(*v));
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
+unsafe fn gelu_avx512(xs: &mut [f32]) {
+    for c in xs.chunks_exact_mut(16) {
+        c.iter_mut().for_each(|v| *v = gelu_one(*v));
     }
+    xs.chunks_exact_mut(16).into_remainder().iter_mut().for_each(|v| *v = gelu_one(*v));
 }
 
 pub fn gelu(xs: &mut [f32]) {
-    isa();
-    unsafe { gelu_avx2(xs) }
+    match isa() {
+        Isa::Avx512Vnni => unsafe { gelu_avx512(xs) },
+        Isa::Avx2 => unsafe { gelu_avx2(xs) },
+    }
 }
 
 #[target_feature(enable = "avx2,fma")]

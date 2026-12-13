@@ -2,7 +2,7 @@
 //! and the two Tichu calls. All share one shape: a sparse first layer, residual
 //! blocks (or plain layers), then linear heads.
 
-use crate::kernels::{axpy, gelu, layer_norm, matvec_f32, row_f32, QuantMatrix};
+use crate::kernels::{axpy, gelu, layer_norm, matmul_f32, row_f32, QuantMatrix, MAX_BATCH};
 use std::collections::HashMap;
 
 /// One input: the non-zero positions of the features (and the legal mask behind
@@ -107,12 +107,13 @@ impl Linear {
         Ok(Linear { matrix, bias, inputs })
     }
 
+    /// One or more inputs, back to back.
     fn run(&self, x: &[f32], y: &mut Vec<f32>, q: &mut Vec<u8>) {
-        debug_assert_eq!(x.len(), self.inputs);
-        y.resize(self.bias.len(), 0.0);
+        assert!(x.len() % self.inputs == 0);
+        y.resize(self.bias.len() * (x.len() / self.inputs), 0.0);
         match &self.matrix {
-            Matrix::Full(w) => matvec_f32(w, &self.bias, x, y),
-            Matrix::Compressed(m) => m.matvec(x, y, q),
+            Matrix::Full(w) => matmul_f32(w, &self.bias, x, y),
+            Matrix::Compressed(m) => m.matmul(x, y, q),
         }
     }
 }
@@ -146,8 +147,9 @@ impl SparseLayer {
     }
 
     fn run(&self, x: &SparseInput, shift: usize, shift_from: usize, y: &mut Vec<f32>) {
-        y.clear();
+        let start = y.len();
         y.extend_from_slice(&self.bias);
+        let y = &mut y[start..];
         for (i, v) in x.index.iter().zip(&x.value) {
             let i = *i as usize;
             let c = if i >= shift_from { i + shift } else { i };
@@ -167,6 +169,15 @@ impl Norm {
             gain: w.get(&format!("{name}.weight"))?.data.clone(),
             bias: w.get(&format!("{name}.bias"))?.data.clone(),
         })
+    }
+}
+
+impl Norm {
+    fn run(&self, x: &[f32], y: &mut [f32]) {
+        let n = self.gain.len();
+        for (x, y) in x.chunks_exact(n).zip(y.chunks_exact_mut(n)) {
+            layer_norm(x, &self.gain, &self.bias, y);
+        }
     }
 }
 
@@ -217,16 +228,19 @@ impl Body {
     }
 
     /// Leaves the body's output in `s.h`.
-    fn run(&self, x: &SparseInput, s: &mut Scratch) {
+    fn run(&self, xs: &[&SparseInput], s: &mut Scratch) {
         // Columns are features | skill | legal mask; inputs skip the skill slots.
-        self.first.run(x, self.skill_dim, self.features, &mut s.h);
+        s.h.clear();
+        for x in xs {
+            self.first.run(x, self.skill_dim, self.features, &mut s.h);
+        }
         for b in &self.blocks {
             s.a.resize(s.h.len(), 0.0);
-            layer_norm(&s.h, &b.ln1.gain, &b.ln1.bias, &mut s.a);
+            b.ln1.run(&s.h, &mut s.a);
             b.fc1.run(&s.a, &mut s.b, &mut s.q);
             gelu(&mut s.b);
             s.a.resize(s.b.len(), 0.0);
-            layer_norm(&s.b, &b.ln2.gain, &b.ln2.bias, &mut s.a);
+            b.ln2.run(&s.b, &mut s.a);
             b.fc2.run(&s.a, &mut s.b, &mut s.q);
             axpy(&mut s.h, 1.0, &s.b);
         }
@@ -277,17 +291,26 @@ impl Policy {
 
     /// Logits of `wanted` outputs of one head (the legal ones are all anyone reads).
     pub fn logits(&self, x: &SparseInput, head: Head, wanted: &[u16], out: &mut Vec<f32>, s: &mut Scratch) {
-        self.body.run(x, s);
-        self.project.run(&s.h, &mut s.a, &mut s.q);
-        let h = &self.heads[head as usize];
-        h.hidden.run(&s.a, &mut s.b, &mut s.q);
-        gelu(&mut s.b);
-        let n = s.b.len();
         out.clear();
-        out.extend(wanted.iter().map(|&i| {
-            let i = i as usize;
-            row_f32(&h.out[i * n..(i + 1) * n], h.out_bias[i], &s.b)
-        }));
+        self.logits_batch(&[x], head, &[wanted], out, s);
+    }
+
+    /// The same for several inputs; their logits are appended to `out` one after the other.
+    pub fn logits_batch(&self, xs: &[&SparseInput], head: Head, wanted: &[&[u16]], out: &mut Vec<f32>, s: &mut Scratch) {
+        for (xs, wanted) in xs.chunks(MAX_BATCH).zip(wanted.chunks(MAX_BATCH)) {
+            self.body.run(xs, s);
+            self.project.run(&s.h, &mut s.a, &mut s.q);
+            let h = &self.heads[head as usize];
+            h.hidden.run(&s.a, &mut s.b, &mut s.q);
+            gelu(&mut s.b);
+            let n = s.b.len() / xs.len();
+            for (b, wanted) in s.b.chunks_exact(n).zip(wanted) {
+                out.extend(wanted.iter().map(|&i| {
+                    let i = i as usize;
+                    row_f32(&h.out[i * n..(i + 1) * n], h.out_bias[i], b)
+                }));
+            }
+        }
     }
 }
 
@@ -311,7 +334,7 @@ impl SmallNet {
     }
 
     pub fn logits(&self, x: &SparseInput, out: &mut Vec<f32>, s: &mut Scratch) {
-        self.body.run(x, s);
+        self.body.run(&[x], s);
         out.clear();
         for h in &self.heads {
             h.run(&s.h, &mut s.a, &mut s.q);
