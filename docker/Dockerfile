@@ -50,6 +50,11 @@ COPY --from=models ${MODEL}/ /app/models/
 # on every /act and /call answer): the website records it per bot decision.
 ENV TICHU_MODEL_ID=${MODEL}
 
+# One torch thread per process. Requests are single rows, where more threads gain
+# nothing, and on a small box the spinning threads starve the Grandmaster search
+# (2 cores, mean search 0.97 s -> 0.58 s, Master p50 130 ms -> 24 ms under load).
+ENV OMP_NUM_THREADS=1
+
 USER tichu
 EXPOSE 8000
 # Liveness via the app's own /health, using stdlib urllib (slim ships no curl).
