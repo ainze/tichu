@@ -68,8 +68,14 @@ class LockstepBatcher:
     Python work (or has finished) never holds the others up for longer than it
     takes to reach its next forward."""
 
-    def __init__(self) -> None:
-        self._cv = threading.Condition()
+    def __init__(self, *, served: bool = False) -> None:
+        lock = threading.RLock()
+        self._cv = threading.Condition(lock)
+        # `served`: forwards run on the one thread inside `serve()` instead of on
+        # whichever thread completed the batch. The CPU float kernels keep ~1 MB of
+        # scratch for every thread that ever ran one and do not free it when the
+        # thread ends, so short-lived threads must not run forwards themselves.
+        self._ready = threading.Condition(lock) if served else None
         self._live = 0
         self._queue: list[_Request] = []
         self.batches = 0  # forwards actually run (diagnostic)
@@ -85,6 +91,15 @@ class LockstepBatcher:
             with self._cv:
                 self._live -= 1
                 self._maybe_flush()
+
+    def serve(self) -> None:
+        """Run every batch on the calling thread until no thread is live."""
+        with self._cv:
+            while self._live:
+                if self._queue and len(self._queue) >= self._live:
+                    self._flush()
+                else:
+                    self._ready.wait()
 
     def proxy(self, module) -> _Proxy:
         return _Proxy(self, module)
@@ -103,8 +118,14 @@ class LockstepBatcher:
     # -- internals (called with the lock held) --------------------------------
 
     def _maybe_flush(self) -> None:
-        if not self._queue or len(self._queue) < self._live:
-            return
+        full = self._queue and len(self._queue) >= self._live
+        if self._ready is not None:
+            if full or not self._live:
+                self._ready.notify()
+        elif full:
+            self._flush()
+
+    def _flush(self) -> None:
         queue, self._queue = self._queue, []
         groups: dict[tuple, list[_Request]] = {}
         for req in queue:
@@ -177,7 +198,7 @@ def run_lockstep(agents, jobs: list[Callable], *, concurrency: int) -> list:
     them meanwhile, and it must not run inside another lockstep batch."""
     results: list = [None] * len(jobs)
     errors: list[BaseException] = []
-    batcher = LockstepBatcher()
+    batcher = LockstepBatcher(served=True)
     lock = threading.Lock()
     pending = iter(range(len(jobs)))
 
@@ -201,6 +222,7 @@ def run_lockstep(agents, jobs: list[Callable], *, concurrency: int) -> list:
         batcher.expect(k)
         for t in threads:
             t.start()
+        batcher.serve()
         for t in threads:
             t.join()
     finally:
