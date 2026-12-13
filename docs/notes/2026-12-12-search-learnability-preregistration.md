@@ -33,3 +33,37 @@ Decision there, with a deal-clustered 95% CI.
 **Limits.** Scores are against sampled worlds with iter26496 in every seat, not real
 deals or other opponents. Gain per Decision is one deviation at a time, so it does not
 convert directly to points a Round. Only a seat-swap A/B can call a net stronger.
+
+---
+
+# Results (2026-12-13)
+
+117,237 Decisions from 20,000 deals, 400 shards.
+
+**Part 1.** Points per override on the worlds that chose it / on fresh worlds:
+
+| | 8 worlds | 16 worlds |
+|---|---|---|
+| Override rate | 2.3% | 2.7% |
+| A second search makes the same override | 49% | 55% |
+| Points per override, seen / fresh | 82 / 41 | 75 / 47 |
+| Fresh gain per Decision | +0.94 ± 0.06 | +1.27 ± 0.07 |
+
+**Part 2.** 22 settings x 10 epochs scored on the select deals; the best one
+(lr 3e-4, KL weight 0, epoch 8) scored once on the sealed deals:
+
+- `G_net` = **+0.57 [+0.30, +0.85]**, `G_search` = +1.34 [+1.09, +1.59], share **43%**
+  → registered verdict: build distillation.
+- The net changes 17% of moves for +3.4 points each; 16-world search changes 2.7%.
+- On 1.6% of sealed Decisions the net's top move is none of the three scored moves. The
+  registered score credits its best-ranked scored move there. Pricing those at the
+  Decision's average scored alternative gives +0.55 [+0.27, +0.82], at the worst one
+  +0.42 [+0.14, +0.70], at a flat -20 points +0.24 [-0.03, +0.52].
+- The winner sits at the edge of the grid (no KL anchor). Anchored fits (KL 0.03 to 0.1)
+  reached about +0.3 to +0.7 on the select deals. The select score still rose with more
+  labels (100, 200, 400 shards), though each step is inside noise.
+
+**Next, registered before it ran.** Plain seat-swap A/B against iter26496, 20,000
+held-out deals each, no search on either side. Primary: the chosen fit. Secondary: the
+anchored lr 1e-4, KL 0.01, epoch 10 (8.6% moves changed), in case many unanchored changes
+compound badly. A fit is stronger only if its 95% CI is above 0.
