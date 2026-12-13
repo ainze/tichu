@@ -3,7 +3,10 @@
 //! blocks (or plain layers), then linear heads.
 
 use crate::kernels::{axpy, gelu, layer_norm, matmul_f32, row_f32, QuantMatrix, MAX_BATCH};
+use crate::actions::PLAY_ACTIONS;
+use crate::features::FEATURES;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// One input: the non-zero positions of the features (and the legal mask behind
 /// them). Most of the 2,774 inputs are zero, so the first layer only adds columns.
@@ -118,41 +121,54 @@ impl Linear {
     }
 }
 
-/// The first layer, stored by input column, with the Skill Embedding of the one
-/// decile this copy serves already folded into the bias.
+/// The first layer, stored by input column. Its inputs are features | Skill
+/// Embedding | legal mask; the embedding is constant per Skill Decile, so it is
+/// folded into one bias per decile.
 struct SparseLayer {
     columns: Vec<f32>,
-    bias: Vec<f32>,
+    /// [decile]
+    bias: Vec<Vec<f32>>,
     outputs: usize,
+    features: usize,
+    skill_dim: usize,
 }
 
 impl SparseLayer {
-    fn load(w: &Weights, name: &str, skill: &str, decile: usize, skill_at: usize) -> Result<Self, String> {
+    fn load(w: &Weights, name: &str, skill: &str) -> Result<Self, String> {
         let m = w.get(&format!("{name}.weight"))?;
+        let emb = w.get(skill)?;
         let (outputs, inputs) = (m.shape[0], m.shape[1]);
+        let (deciles, skill_dim) = (emb.shape[0], emb.shape[1]);
+        if inputs < FEATURES + skill_dim || inputs > FEATURES + skill_dim + PLAY_ACTIONS {
+            return Err(format!("{name} takes {inputs} inputs, not {FEATURES} features"));
+        }
         let mut columns = vec![0.0; outputs * inputs];
         for r in 0..outputs {
             for c in 0..inputs {
                 columns[c * outputs + r] = m.data[r * inputs + c];
             }
         }
-        let emb = w.get(skill)?;
-        let dim = emb.shape[1];
-        let mut bias = w.get(&format!("{name}.bias"))?.data.clone();
-        for k in 0..dim {
-            let c = skill_at + k;
-            axpy(&mut bias, emb.data[decile * dim + k], &columns[c * outputs..(c + 1) * outputs]);
-        }
-        Ok(SparseLayer { columns, bias, outputs })
+        let bias = (0..deciles)
+            .map(|d| {
+                let mut bias = w.get(&format!("{name}.bias"))?.data.clone();
+                for k in 0..skill_dim {
+                    let c = FEATURES + k;
+                    axpy(&mut bias, emb.data[d * skill_dim + k], &columns[c * outputs..(c + 1) * outputs]);
+                }
+                Ok(bias)
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(SparseLayer { columns, bias, outputs, features: FEATURES, skill_dim })
     }
 
-    fn run(&self, x: &SparseInput, shift: usize, shift_from: usize, y: &mut Vec<f32>) {
+    /// Appends the output of one input to `y`.
+    fn run(&self, x: &SparseInput, decile: usize, y: &mut Vec<f32>) {
         let start = y.len();
-        y.extend_from_slice(&self.bias);
+        y.extend_from_slice(&self.bias[decile]);
         let y = &mut y[start..];
         for (i, v) in x.index.iter().zip(&x.value) {
             let i = *i as usize;
-            let c = if i >= shift_from { i + shift } else { i };
+            let c = if i >= self.features { i + self.skill_dim } else { i };
             axpy(y, *v, &self.columns[c * self.outputs..(c + 1) * self.outputs]);
         }
     }
@@ -199,20 +215,17 @@ pub struct Scratch {
 
 /// Sparse first layer, then pre-norm residual blocks, or (Grand Tichu) one GELU layer.
 struct Body {
-    first: SparseLayer,
+    first: Arc<SparseLayer>,
     blocks: Vec<Block>,
     plain: Option<Linear>,
-    features: usize,
-    skill_dim: usize,
 }
 
 impl Body {
-    fn load(w: &Weights, net: &str, prefix: &str, features: usize, decile: usize, compressed: bool) -> Result<Self, String> {
+    fn load(w: &Weights, net: &str, prefix: &str, compressed: bool) -> Result<Self, String> {
         let skill = format!("{net}.skill.embedding.weight");
-        let skill_dim = w.get(&skill)?.shape[1];
         let residual = w.has(&format!("{prefix}input_proj.weight"));
         let first_name = if residual { format!("{prefix}input_proj") } else { format!("{prefix}net.0") };
-        let first = SparseLayer::load(w, &first_name, &skill, decile, features)?;
+        let first = Arc::new(SparseLayer::load(w, &first_name, &skill)?);
         let mut blocks = Vec::new();
         while residual && w.has(&format!("{prefix}blocks.{}.fc1.weight", blocks.len())) {
             let b = format!("{prefix}blocks.{}", blocks.len());
@@ -224,15 +237,14 @@ impl Body {
             });
         }
         let plain = if residual { None } else { Some(Linear::load(w, &format!("{prefix}net.2"), compressed)?) };
-        Ok(Body { first, blocks, plain, features, skill_dim })
+        Ok(Body { first, blocks, plain })
     }
 
     /// Leaves the body's output in `s.h`.
-    fn run(&self, xs: &[&SparseInput], s: &mut Scratch) {
-        // Columns are features | skill | legal mask; inputs skip the skill slots.
+    fn run(&self, xs: &[&SparseInput], decile: usize, s: &mut Scratch) {
         s.h.clear();
         for x in xs {
-            self.first.run(x, self.skill_dim, self.features, &mut s.h);
+            self.first.run(x, decile, &mut s.h);
         }
         for b in &self.blocks {
             s.a.resize(s.h.len(), 0.0);
@@ -272,8 +284,15 @@ pub struct Policy {
     heads: [PolicyHead; 3],
 }
 
+/// One row of a batch: the input, and which outputs of which head to return.
+pub struct Query<'a> {
+    pub input: &'a SparseInput,
+    pub head: Head,
+    pub wanted: &'a [u16],
+}
+
 impl Policy {
-    pub fn load(w: &Weights, features: usize, decile: usize, compressed: bool) -> Result<Self, String> {
+    pub fn load(w: &Weights, compressed: bool) -> Result<Self, String> {
         let head = |name: &str| -> Result<PolicyHead, String> {
             let out = format!("policy.heads.{name}.net.2");
             Ok(PolicyHead {
@@ -283,32 +302,56 @@ impl Policy {
             })
         };
         Ok(Policy {
-            body: Body::load(w, "policy", "policy.trunk.", features, decile, compressed)?,
+            body: Body::load(w, "policy", "policy.trunk.", compressed)?,
             project: Linear::load(w, "policy.trunk.output_proj", compressed)?,
             heads: [head("play")?, head("wish")?, head("dragon_assignment")?],
         })
     }
 
-    /// Logits of `wanted` outputs of one head (the legal ones are all anyone reads).
-    pub fn logits(&self, x: &SparseInput, head: Head, wanted: &[u16], out: &mut Vec<f32>, s: &mut Scratch) {
-        out.clear();
-        self.logits_batch(&[x], head, &[wanted], out, s);
+    /// The int8 copy, for play-outs only. It shares the first layer, which stays full.
+    pub fn compressed(w: &Weights, full: &Policy) -> Result<Self, String> {
+        let mut net = Policy::load(w, true)?;
+        net.body.first = full.body.first.clone();
+        Ok(net)
     }
 
-    /// The same for several inputs; their logits are appended to `out` one after the other.
-    pub fn logits_batch(&self, xs: &[&SparseInput], head: Head, wanted: &[&[u16]], out: &mut Vec<f32>, s: &mut Scratch) {
-        for (xs, wanted) in xs.chunks(MAX_BATCH).zip(wanted.chunks(MAX_BATCH)) {
-            self.body.run(xs, s);
+    /// The wanted logits of every row, one row after the other.
+    pub fn logits(&self, rows: &[Query], decile: usize, out: &mut Vec<f32>, s: &mut Scratch) {
+        out.clear();
+        for rows in rows.chunks(MAX_BATCH) {
+            let inputs: Vec<_> = rows.iter().map(|r| r.input).collect();
+            self.body.run(&inputs, decile, s);
             self.project.run(&s.h, &mut s.a, &mut s.q);
-            let h = &self.heads[head as usize];
-            h.hidden.run(&s.a, &mut s.b, &mut s.q);
-            gelu(&mut s.b);
-            let n = s.b.len() / xs.len();
-            for (b, wanted) in s.b.chunks_exact(n).zip(wanted) {
-                out.extend(wanted.iter().map(|&i| {
-                    let i = i as usize;
-                    row_f32(&h.out[i * n..(i + 1) * n], h.out_bias[i], b)
-                }));
+            let width = s.a.len() / rows.len();
+            let start = out.len();
+            out.resize(start + rows.iter().map(|r| r.wanted.len()).sum::<usize>(), 0.0);
+            for (k, head) in self.heads.iter().enumerate() {
+                s.h.clear();
+                for (row, a) in rows.iter().zip(s.a.chunks_exact(width)) {
+                    if row.head as usize == k {
+                        s.h.extend_from_slice(a);
+                    }
+                }
+                if s.h.is_empty() {
+                    continue;
+                }
+                head.hidden.run(&s.h, &mut s.b, &mut s.q);
+                gelu(&mut s.b);
+                let n = head.out.len() / head.out_bias.len();
+                let mut hidden = s.b.chunks_exact(n);
+                let mut at = start;
+                for row in rows {
+                    let logits = &mut out[at..at + row.wanted.len()];
+                    at += row.wanted.len();
+                    if row.head as usize != k {
+                        continue;
+                    }
+                    let h = hidden.next().unwrap();
+                    for (y, i) in logits.iter_mut().zip(row.wanted) {
+                        let i = *i as usize;
+                        *y = row_f32(&head.out[i * n..(i + 1) * n], head.out_bias[i], h);
+                    }
+                }
             }
         }
     }
@@ -321,24 +364,41 @@ pub struct SmallNet {
 }
 
 impl SmallNet {
-    pub fn load(w: &Weights, net: &str, features: usize, decile: usize) -> Result<Self, String> {
+    pub fn load(w: &Weights, net: &str) -> Result<Self, String> {
         let names: &[&str] = match net {
             "schupfen" => &["head_to_next", "head_to_partner", "head_to_previous"],
             "tichu" => &["out"],
             _ => &["net.4"],
         };
         Ok(SmallNet {
-            body: Body::load(w, net, &format!("{net}."), features, decile, false)?,
-            heads: names.iter().map(|n| Linear::load(w, &format!("{net}.{n}"), false)).collect::<Result<_, _>>()?,
+            body: Body::load(w, net, &format!("{net}."), false)?,
+            heads: names
+                .iter()
+                .map(|n| Linear::load(w, &format!("{net}.{n}"), false))
+                .collect::<Result<_, _>>()?,
         })
     }
 
-    pub fn logits(&self, x: &SparseInput, out: &mut Vec<f32>, s: &mut Scratch) {
-        self.body.run(&[x], s);
+    /// All logits of every row, one row after the other.
+    pub fn logits(&self, rows: &[&SparseInput], decile: usize, out: &mut Vec<f32>, s: &mut Scratch) {
         out.clear();
-        for h in &self.heads {
-            h.run(&s.h, &mut s.a, &mut s.q);
-            out.extend_from_slice(&s.a);
+        for rows in rows.chunks(MAX_BATCH) {
+            self.body.run(rows, decile, s);
+            let outs: Vec<Vec<f32>> = self
+                .heads
+                .iter()
+                .map(|h| {
+                    let mut y = Vec::new();
+                    h.run(&s.h, &mut y, &mut s.q);
+                    y
+                })
+                .collect();
+            for i in 0..rows.len() {
+                for y in &outs {
+                    let n = y.len() / rows.len();
+                    out.extend_from_slice(&y[i * n..(i + 1) * n]);
+                }
+            }
         }
     }
 }
