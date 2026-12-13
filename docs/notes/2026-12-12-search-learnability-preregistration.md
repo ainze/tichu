@@ -1,6 +1,11 @@
 # 2026-12-12 — Can a net learn what search finds? (pre-registration)
 
-Written before the label run was started.
+Written before the label run was started. Results and the closing decision are below.
+
+**Outcome (2026-12-13): distillation closed by Andries.** The check passed its registered
+bar, but both fitted nets then lost to the champion (-17.4 and -4.5 points a Round). The
+labels came from uniformly sampled hidden hands, which misprice moves by about 10 points
+per changed move compared with the real hands. Work continues on search during play.
 
 **Question.** Value Search with 8 to 16 fair worlds adds about +7 to +9 a Round to
 iter9728. November's fine-tune on 600k single-play-out comparisons added +1, inside
@@ -107,3 +112,34 @@ plays: +15.8 in sampled hands, -9.6 in real ones (chosen fit).
 
 The registered rule passed because `G_net` and `G_search` were both measured on sampled
 hands. Any future offline check must score on the real hidden hands.
+
+# Closed (2026-12-13), and what carries over to search
+
+Decision by Andries: stop distilling for now; continue with search in a separate thread.
+
+**What is closed.** Fine-tuning the finished policy on search results: on uniform sampled
+hands (this note, weaker by 4 to 17 points a Round) and on single play-outs of the real
+hands (November, 593,568 Decisions, +1.0 [-0.6, +2.6]). Not tested: labels from hands
+sampled in line with the observed play, or search targets from the start of training.
+
+**What stands.** Uniform-world search during play, seat-swap A/B, iter9728, 1,000 held-out
+deals against plain iter9728:
+
+| Worlds / alternatives | Points a Round |
+|---|---|
+| 8 / 4 | +7.2 [+3.6, +10.6] |
+| 8 / 2 | +6.6 [+3.9, +9.3] |
+| 4 / 4 | +3.7 [-0.3, +7.5] |
+| 16 / 2 | +8.9 [+5.4, +12.2] |
+
+Override rule: mean advantage at least 10 points and paired t at least 2.5. Not yet
+measured on the current champion iter26496.
+
+**Open idea, not started.** Weight sampled hands by how likely the champion would have made
+the observed plays and passes in them. Cheap first test: rerun `diag_distill_flips.py`
+with weighted hands and see whether the gap to the real hands closes, before any match.
+
+**Artifacts** (desktop, not in git): `data/runs/search_learnability_iter26496/` holds the
+400 label shards, the fits, `fits/test_score.json`, the A/B results in `ab/` and
+`flips_kl0.json` / `flips_kl01.json`. The champion export is
+`data/export/cotrain_v8_rulesfix_iter26496`.
