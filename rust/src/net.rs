@@ -265,7 +265,7 @@ impl Body {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Head {
     Play = 0,
     Wish = 1,
