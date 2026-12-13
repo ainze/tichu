@@ -31,6 +31,10 @@ python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter1216
   `requires_v7` / `requires_v8`. A model that needs a newer featurizer than
   tichu-nuxt sends answers `/act` with 400s, and the backend then falls back
   to the rule bot. Healthy is not enough; compare these before and after.
+- **Grandmaster** (ADR-0049) runs its search in an extra process inside the
+  container, with its own copy of the nets. Watch `tichu_search_total` (timeouts
+  and errors serve Master's move) and `tichu_search_latency_p95_ms` on `/metrics`
+  after a deploy. The website offers the level only when an admin switches it on.
 
 ## One-time setup
 

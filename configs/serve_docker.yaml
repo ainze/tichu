@@ -40,5 +40,18 @@ agents:
     checkpoint: /app/models/policy.pt
     skill_decile: 9
     <<: *shared_nets
+  # Master plus search (ADR-0049): an on-turn play is compared with the policy's
+  # two next choices over `worlds` imagined deals. Remove the block to serve
+  # without it; the website then plays Grandmaster seats as Master.
+  grandmaster:
+    factory: search
+    checkpoint: /app/models/policy.pt
+    skill_decile: 9
+    <<: *shared_nets
+    worlds: 16
+    stages: [4, 8, 16]   # drop trailing alternatives after 4 and 8 deals
+    compressed: true     # int8 net for the play-outs, never for the move itself
+    time_limit_s: 10     # then Master's move; the website waits 30 s
+    workers: 1           # searches at once; each is a process with its own nets
 
 port: 8000

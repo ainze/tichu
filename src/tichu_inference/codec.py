@@ -3,7 +3,7 @@
 The HTTP `POST /act` body uses exactly this shape:
   {
     "private_state": { ... private_state_to_json output ... },
-    "difficulty": "easy" | "medium" | "hard" | "master"
+    "difficulty": "easy" | "medium" | "hard" | "master" | "grandmaster"
   }
 
 The response:
@@ -312,6 +312,12 @@ def public_state_from_json(blob: dict, *, require_v7: bool = False) -> PublicSta
                 "Send them, or unset require_v7 to accept the degraded input."
             )
     round_points = tuple(int(x) for x in blob.get("round_points_by_player", (0, 0, 0, 0)))
+    # v6 (ADR-0038): default to the empty accumulators so older clients that
+    # omit these keys deserialize to a valid (zeroed) state.
+    played_by_player = tuple(
+        frozenset(id_to_card(i) for i in s)
+        for s in blob.get("played_cards_by_player", ([], [], [], []))
+    )
     return PublicState(
         current_player=int(blob["current_player"]),
         hand_sizes=tuple(int(x) for x in blob["hand_sizes"]),  # type: ignore[arg-type]
@@ -326,12 +332,10 @@ def public_state_from_json(blob: dict, *, require_v7: bool = False) -> PublicSta
         out_order=tuple(int(x) for x in blob.get("out_order", ())),
         tichu_callers=frozenset(int(x) for x in blob.get("tichu_callers", ())),
         grand_tichu_callers=frozenset(int(x) for x in blob.get("grand_tichu_callers", ())),
-        # v6 (ADR-0038): default to the empty accumulators so older clients that
-        # omit these keys deserialize to a valid (zeroed) state.
-        played_cards_by_player=tuple(
-            frozenset(id_to_card(i) for i in s)
-            for s in blob.get("played_cards_by_player", ([], [], [], []))
-        ),  # type: ignore[arg-type]
+        # Not on the wire: it is the union of the per-seat sets. The policy never
+        # reads it, but search deals the unseen cards from it.
+        played_cards_this_round=frozenset().union(*played_by_player),
+        played_cards_by_player=played_by_player,  # type: ignore[arg-type]
         declined_top_by_player=tuple(
             tuple(int(x) for x in row)
             for row in blob.get("declined_top_by_player", ((0,) * 6,) * 4)

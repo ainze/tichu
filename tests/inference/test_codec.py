@@ -84,6 +84,7 @@ def test_v6_provenance_and_decline_fields_round_trip():
     public = PublicState(
         current_player=1, hand_sizes=(13, 14, 14, 14), scores=(0, 0),
         trick=Trick.empty(),
+        played_cards_this_round=frozenset({Card(Suit.JADE, 7), DRAGON, PHOENIX}),
         played_cards_by_player=(
             frozenset({Card(Suit.JADE, 7)}), frozenset({DRAGON}),
             frozenset(), frozenset({PHOENIX}),

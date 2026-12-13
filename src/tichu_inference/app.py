@@ -11,10 +11,12 @@ Prometheus-style metrics:
   - `tichu_requests_total{difficulty="..."}`
   - `tichu_fallback_total{difficulty="..."}`
   - `tichu_latency_p50_ms` / `tichu_latency_p95_ms` / `tichu_latency_p99_ms`
-    computed over a rolling window of the last `_LATENCY_WINDOW` requests.
+    computed over a rolling window of the last `_LATENCY_WINDOW` requests that
+    did not search.
+  - with a `grandmaster` tier: `tichu_search_total{outcome="..."}` and
+    `tichu_search_latency_p50_ms` (p95, p99) for the requests that did.
 """
 
-import collections
 import json
 import logging
 import os
@@ -31,6 +33,7 @@ from fastapi.responses import PlainTextResponse
 from tichu_inference.codec import action_to_json, private_state_from_json
 from tichu_export.torchscript import exported_uses_legal_mask
 from tichu_inference.ml_agent import MLAgent, load_policy_module, load_standalone_net
+from tichu_inference.search_agent import OUTCOMES, SearchAgent
 from tichu_ml.agent import Agent
 from tichu_ml.rule_agent import RuleAgent
 from tichu_training.action_space import ACTION_SPACE_VERSION
@@ -41,14 +44,17 @@ log = logging.getLogger(__name__)
 _access_log = logging.getLogger("tichu_inference.access")
 
 
-_DIFFICULTIES = ("easy", "medium", "hard", "master")
+_REQUIRED_DIFFICULTIES = ("easy", "medium", "hard", "master")
+# Grandmaster (the policy plus search) is optional: a config without it serves
+# the other four, and /health's `agents` tells the client which ones exist.
+_DIFFICULTIES = (*_REQUIRED_DIFFICULTIES, "grandmaster")
 _LATENCY_WINDOW = 200
 _GRAND_TICHU_HAND_SIZE = 8  # grand is called on the freshly dealt 8 cards (ADR-0023)
 
 
 def create_app(config: dict) -> FastAPI:
     agents = _build_agents(config["agents"])
-    missing = [d for d in _DIFFICULTIES if d not in agents]
+    missing = [d for d in _REQUIRED_DIFFICULTIES if d not in agents]
     if missing:
         raise RuntimeError(f"missing agents for difficulties: {missing}")
 
@@ -144,7 +150,7 @@ def create_app(config: dict) -> FastAPI:
     async def act(request: Request):
         body: dict = await request.json()
         difficulty = body.get("difficulty")
-        if difficulty not in _DIFFICULTIES:
+        if difficulty not in state.agents:
             raise HTTPException(status_code=400, detail=f"unknown difficulty: {difficulty!r}")
         # Stash for the access line once difficulty is known-valid, before any
         # further validation can raise — so malformed-state 400s still show the tier.
@@ -162,21 +168,30 @@ def create_app(config: dict) -> FastAPI:
         if hasattr(agent, "last_fallback_used"):
             agent.last_fallback_used = False
         t0 = time.perf_counter()
-        action = agent.act(ps)
+        search = None
+        if isinstance(agent, SearchAgent):
+            action, search = await agent.act_async(ps)
+        else:
+            action = agent.act(ps)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         fallback_used = bool(getattr(agent, "last_fallback_used", False))
 
-        state.record(difficulty, elapsed_ms, fallback_used)
+        state.record(difficulty, elapsed_ms, fallback_used, search)
+        if search is not None:
+            request.state.access_outcome = f"search={search}"
         # Live tape: every served Decision (Play / Wish / Dragon / Schupfen),
         # dispatched on the pending type by the logger.
         if tape is not None:
-            tape.log(agent, ps, action, difficulty, request_body=body,
+            tape.log(getattr(agent, "policy", agent), ps, action, difficulty, request_body=body,
                      fallback_used=fallback_used)
 
         return {
             "action": action_to_json(action),
             "action_index": None,
             "fallback_used": fallback_used,
+            # grandmaster only: "kept" or "changed" the policy's move, or
+            # "timeout" / "error" and the policy's move was served. Else null.
+            "search": search,
             "model_id": agent_models[difficulty],
         }
 
@@ -184,7 +199,7 @@ def create_app(config: dict) -> FastAPI:
     async def call(request: Request):
         body: dict = await request.json()
         difficulty = body.get("difficulty")
-        if difficulty not in _DIFFICULTIES:
+        if difficulty not in state.agents:
             raise HTTPException(status_code=400, detail=f"unknown difficulty: {difficulty!r}")
         request.state.access_difficulty = difficulty
         kind = body.get("kind")
@@ -238,7 +253,7 @@ def _resolve_model_id(config: dict) -> str | None:
     dirs = {
         Path(sub["checkpoint"].replace("\\", "/")).parent.name
         for sub in config["agents"].values()
-        if sub.get("factory") == "ml" and sub.get("checkpoint")
+        if sub.get("factory") in ("ml", "search") and sub.get("checkpoint")
     }
     if len(dirs) == 1:
         name = dirs.pop()
@@ -249,12 +264,18 @@ def _resolve_model_id(config: dict) -> str | None:
 
 def _agent_models(spec: dict, model_id: str | None) -> dict[str, str | None]:
     """Per tier, what answers it: "rule" for the RuleAgent baseline, else the
-    tier's own `model_id` override, else the served model id."""
+    tier's own `model_id` override, else the served model id (with the number of
+    imagined deals added for the search tier)."""
     out: dict[str, str | None] = {}
     for difficulty in _DIFFICULTIES:
-        sub = spec.get(difficulty) or {}
+        if difficulty not in spec:
+            continue
+        sub = spec[difficulty]
         if sub.get("factory") == "rule":
             out[difficulty] = "rule"
+        elif sub.get("factory") == "search" and not sub.get("model_id"):
+            # The same weights play differently per search size: credit them apart.
+            out[difficulty] = f"{model_id}+search{sub['worlds']}" if model_id else None
         else:
             out[difficulty] = sub.get("model_id") or model_id
     return out
@@ -295,12 +316,12 @@ def _build_agents(spec: dict) -> dict[str, Agent]:
         factory = sub["factory"]
         if factory == "rule":
             agents[difficulty] = RuleAgent()
-        elif factory == "ml":
+        elif factory in ("ml", "search"):
             kwargs: dict[str, Any] = {}
             if "skill_decile" in sub:
                 kwargs["skill_decile"] = int(sub["skill_decile"])
             module, uses_mask = _policy(sub["checkpoint"])
-            agents[difficulty] = MLAgent.from_loaded(
+            agent = MLAgent.from_loaded(
                 module,
                 schupfen=_net(sub, "schupfen"),
                 tichu_call=_net(sub, "tichu_call"),
@@ -308,6 +329,17 @@ def _build_agents(spec: dict) -> dict[str, Agent]:
                 uses_legal_mask=uses_mask,
                 **kwargs,
             )
+            if factory == "search":
+                agent = SearchAgent(
+                    agent,
+                    nets=dict(
+                        checkpoint_path=sub["checkpoint"], schupfen_path=sub.get("schupfen"),
+                        tichu_call_path=sub.get("tichu_call"),
+                        grand_call_path=sub.get("grand_call"), **kwargs),
+                    worlds=sub["worlds"],
+                    **{k: sub[k] for k in ("stages", "compressed", "time_limit_s", "workers")
+                       if k in sub})
+            agents[difficulty] = agent
         else:
             raise ValueError(f"unknown agent factory {factory!r} for {difficulty}")
     return agents
@@ -384,30 +416,47 @@ class _AppState:
         self.requests: defaultdict[str, int] = defaultdict(int)
         self.fallbacks: defaultdict[str, int] = defaultdict(int)
         self.latencies: deque[float] = deque(maxlen=_LATENCY_WINDOW)
+        self.searches: defaultdict[str, int] = defaultdict(int)
+        self.search_latencies: deque[float] = deque(maxlen=_LATENCY_WINDOW)
 
-    def record(self, difficulty: str, elapsed_ms: float, fallback_used: bool) -> None:
+    def record(self, difficulty: str, elapsed_ms: float, fallback_used: bool,
+               search: str | None = None) -> None:
         self.requests[difficulty] += 1
         if fallback_used:
             self.fallbacks[difficulty] += 1
-        self.latencies.append(elapsed_ms)
+        if search is None:
+            self.latencies.append(elapsed_ms)
+        else:
+            self.searches[search] += 1
+            self.search_latencies.append(elapsed_ms)
 
     def render_prometheus(self) -> str:
         lines: list[str] = []
         lines.append("# HELP tichu_requests_total Inference requests per difficulty.")
         lines.append("# TYPE tichu_requests_total counter")
-        for d in _DIFFICULTIES:
+        for d in self.agents:
             lines.append(f'tichu_requests_total{{difficulty="{d}"}} {self.requests[d]}')
         lines.append("# HELP tichu_fallback_total Fallback-to-random events per difficulty.")
         lines.append("# TYPE tichu_fallback_total counter")
-        for d in _DIFFICULTIES:
+        for d in self.agents:
             lines.append(f'tichu_fallback_total{{difficulty="{d}"}} {self.fallbacks[d]}')
-        arr = np.asarray(self.latencies, dtype=np.float64) if self.latencies else np.zeros(1)
-        for label, q in (("p50", 50), ("p95", 95), ("p99", 99)):
-            val = float(np.percentile(arr, q)) if self.latencies else 0.0
-            lines.append(f"# HELP tichu_latency_{label}_ms Rolling-window inference latency.")
-            lines.append(f"# TYPE tichu_latency_{label}_ms gauge")
-            lines.append(f"tichu_latency_{label}_ms {val:.3f}")
+        self._latency_lines(lines, "latency", "inference", self.latencies)
+        if "grandmaster" in self.agents:
+            lines.append("# HELP tichu_search_total Searched Decisions per outcome.")
+            lines.append("# TYPE tichu_search_total counter")
+            for o in OUTCOMES:
+                lines.append(f'tichu_search_total{{outcome="{o}"}} {self.searches[o]}')
+            self._latency_lines(lines, "search_latency", "search", self.search_latencies)
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _latency_lines(lines: list[str], name: str, what: str, window) -> None:
+        arr = np.asarray(window, dtype=np.float64)
+        for label, q in (("p50", 50), ("p95", 95), ("p99", 99)):
+            val = float(np.percentile(arr, q)) if len(arr) else 0.0
+            lines.append(f"# HELP tichu_{name}_{label}_ms Rolling-window {what} latency.")
+            lines.append(f"# TYPE tichu_{name}_{label}_ms gauge")
+            lines.append(f"tichu_{name}_{label}_ms {val:.3f}")
 
 
 def _registry_for_test(app: FastAPI) -> dict[str, Agent]:
