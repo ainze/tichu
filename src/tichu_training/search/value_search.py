@@ -29,6 +29,7 @@ import random
 import numpy as np
 
 from tichu_engine.legality import is_bomb_window_seat, legal_actions_for
+from tichu_eval.lockstep import run_lockstep
 from tichu_ml.agent import Agent
 from tichu_training.search.belief_chooser import asked_tichu_from_public
 from tichu_training.search.blunder_miner import candidate_alternatives
@@ -99,18 +100,22 @@ class ValueSearchAgent(Agent):
 
     `round_start_scores` is what a terminal outcome is measured against. The
     tournament starts every round at 0-0; a served agent would have to track it.
+
+    `concurrency` > 1 plays that many candidate/world continuations at once with
+    their network forwards batched (about half the time on one core, same values).
     """
 
     def __init__(self, policy, value, *, field=None, worlds: int = 20, top_k: int = 4,
                  depth: int | None = 0, delta_threshold: float = 10.0,
                  t_threshold: float = 2.5, mix_tau: float | None = None, seed: int = 0,
                  round_start_scores=(0, 0), stats_dir=None,
-                 sampler: str = "legacy") -> None:
+                 sampler: str = "legacy", concurrency: int = 1) -> None:
         if value is None and depth is not None:
             raise ValueError("a value net is required unless depth is None")
         if sampler not in SAMPLERS:
             raise ValueError(f"sampler must be one of {SAMPLERS}, got {sampler!r}")
         self._sampler = sampler
+        self._concurrency = int(concurrency)  # play-outs in flight; 1 = one by one
         self._true_start = None  # oracle: (start hands, schupfen_received)
         self._policy = policy
         self._value = value
@@ -176,18 +181,27 @@ class ValueSearchAgent(Agent):
         values = np.zeros((len(candidates), len(worlds)), dtype=np.float64)
         leaves: list[np.ndarray] = []
         where: list[tuple[int, int, int]] = []  # (candidate, world, sign)
-        for w, world in enumerate(worlds):
-            for c, candidate in enumerate(candidates):
-                state, done = resume_round(
-                    self._field, world, forced_action=candidate, asked_tichu=asked,
-                    max_play_decisions=self._depth)
-                if done:
-                    totals = round_totals(state.public.scores, self._start)
-                    values[c, w] = team_points(totals, seat)
-                else:
-                    feats, leaf_seat = leaf_features(state)
-                    leaves.append(feats)
-                    where.append((c, w, 1 if leaf_seat % 2 == seat % 2 else -1))
+        cells = [(c, w) for w in range(len(worlds)) for c in range(len(candidates))]
+
+        def play(c, w):
+            return resume_round(
+                self._field, worlds[w], forced_action=candidates[c], asked_tichu=asked,
+                max_play_decisions=self._depth)
+
+        if self._concurrency > 1:
+            outcomes = run_lockstep(
+                self._field, [lambda c=c, w=w: play(c, w) for c, w in cells],
+                concurrency=self._concurrency)
+        else:
+            outcomes = (play(c, w) for c, w in cells)
+        for (c, w), (state, done) in zip(cells, outcomes):
+            if done:
+                totals = round_totals(state.public.scores, self._start)
+                values[c, w] = team_points(totals, seat)
+            else:
+                feats, leaf_seat = leaf_features(state)
+                leaves.append(feats)
+                where.append((c, w, 1 if leaf_seat % 2 == seat % 2 else -1))
         if leaves:
             preds = self._value.predict(np.stack(leaves))
             for (c, w, sign), pred in zip(where, preds):

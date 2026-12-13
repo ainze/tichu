@@ -17,13 +17,12 @@ network forwards are batched.
 from __future__ import annotations
 
 import random
-import threading
 from typing import Callable
 
 import numpy as np
 
 from tichu_engine.legality import legal_actions_for
-from tichu_eval.lockstep import LockstepBatcher, _patch, _unpatch
+from tichu_eval.lockstep import run_lockstep
 from tichu_eval.play_full import play_full_round
 from tichu_training.search.belief_chooser import asked_tichu_from_public
 from tichu_training.search.blunder_miner import candidate_alternatives
@@ -35,44 +34,6 @@ from tichu_training.search.full_state_value import (
     team_points,
 )
 from tichu_training.search.value_search import pick_action
-
-
-def run_lockstep(agent, jobs: list[Callable], *, concurrency: int) -> list:
-    """Run `jobs` in threads with `agent`'s network forwards batched; results in
-    job order. The first error is re-raised."""
-    results: list = [None] * len(jobs)
-    errors: list[BaseException] = []
-    batcher = LockstepBatcher()
-    lock = threading.Lock()
-    pending = iter(range(len(jobs)))
-
-    def worker() -> None:
-        while True:
-            with lock:
-                i = next(pending, None)
-            if i is None or errors:
-                return
-            try:
-                results[i] = jobs[i]()
-            except BaseException as e:  # noqa: BLE001 - re-raised on the caller
-                errors.append(e)
-                return
-
-    k = min(int(concurrency), len(jobs))
-    saved = _patch((agent,), batcher)
-    try:
-        threads = [threading.Thread(target=batcher.run, args=(worker,), daemon=True)
-                   for _ in range(k)]
-        batcher.expect(k)
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-    finally:
-        _unpatch(saved)
-    if errors:
-        raise errors[0]
-    return results
 
 
 def emit_search_labels(agent, positions, *, seed: int, worlds: int, top_k: int = 2,
@@ -93,7 +54,7 @@ def emit_search_labels(agent, positions, *, seed: int, worlds: int, top_k: int =
                         state_observer=lambda s, g, a: seen.append((s, g, a)))
         return seen
 
-    rounds = run_lockstep(agent, [lambda p=p: record(p) for p in positions],
+    rounds = run_lockstep((agent,), [lambda p=p: record(p) for p in positions],
                           concurrency=concurrency)
     items: list[dict] = []
     jobs: list[Callable] = []
@@ -133,7 +94,7 @@ def emit_search_labels(agent, positions, *, seed: int, worlds: int, top_k: int =
                                 _outcome(agent, world, action, asked, seat))
                     where.append((len(items), c, w))
             items.append(item)
-    for (i, c, w), points in zip(where, run_lockstep(agent, jobs, concurrency=concurrency)):
+    for (i, c, w), points in zip(where, run_lockstep((agent,), jobs, concurrency=concurrency)):
         items[i]["values"][c, w] = points
     return items
 

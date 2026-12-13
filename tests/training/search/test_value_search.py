@@ -262,3 +262,29 @@ def test_partial_oracle_reveals_dragon_phoenix_and_ace_counts_only():
                               for s in range(4)))
         suits_vary |= len(layouts) > 1
     assert suits_vary  # which Ace sits where is not revealed
+
+def test_batched_search_scores_every_play_out_like_a_serial_search():
+    """Needs a real MLAgent, so it runs only where the export is on disk."""
+    import pathlib
+
+    import pytest
+
+    export = pathlib.Path(r"C:\workbench\tichu\data\export\cotrain_v8_rulesfix_iter26496")
+    if not export.exists():
+        pytest.skip("champion export not on disk")
+    from tichu_training.ppo.pmcpa import build_export_agent
+
+    policy = build_export_agent(export_dir=export)
+    search = dict(worlds=4, top_k=2, depth=None, sampler="uniform", seed=3)
+    serial = ValueSearchAgent(policy, None, **search)
+    batched = ValueSearchAgent(policy, None, concurrency=16, **search)
+    position = generate_full_position_pool(seed=6, n=1)[0]
+    _result, seen = _record([policy] * 4, position)
+    open_turns = [(s, gs, a) for s, gs, a in seen
+                  if len(legal_actions_for(gs.private_view(s))) > 1]
+    for seat, gs, chosen in open_turns[::5]:
+        view = gs.private_view(seat)
+        others = [a for a in legal_actions_for(view) if a != chosen][:2]
+        one = serial.candidate_values(view, [chosen, *others])
+        many = batched.candidate_values(view, [chosen, *others])
+        assert np.array_equal(one, many)

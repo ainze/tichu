@@ -169,6 +169,47 @@ def _unpatch(saved: list[tuple]) -> None:
         setattr(agent, attr, module)
 
 
+def run_lockstep(agents, jobs: list[Callable], *, concurrency: int) -> list:
+    """Run `jobs` in threads with the network forwards of `agents` batched;
+    results in job order. The first error is re-raised.
+
+    `agents` are patched for the duration of the call, so no other thread may use
+    them meanwhile, and it must not run inside another lockstep batch."""
+    results: list = [None] * len(jobs)
+    errors: list[BaseException] = []
+    batcher = LockstepBatcher()
+    lock = threading.Lock()
+    pending = iter(range(len(jobs)))
+
+    def worker() -> None:
+        while True:
+            with lock:
+                i = next(pending, None)
+            if i is None or errors:
+                return
+            try:
+                results[i] = jobs[i]()
+            except BaseException as e:  # noqa: BLE001 - re-raised on the caller
+                errors.append(e)
+                return
+
+    k = min(int(concurrency), len(jobs))
+    saved = _patch(agents, batcher)
+    try:
+        threads = [threading.Thread(target=batcher.run, args=(worker,), daemon=True)
+                   for _ in range(k)]
+        batcher.expect(k)
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        _unpatch(saved)
+    if errors:
+        raise errors[0]
+    return results
+
+
 def play_positions_lockstep(
     agent_a, agent_b, positions: list, *, concurrency: int = DEFAULT_CONCURRENCY,
     progress: Callable[[int], None] | None = None,
