@@ -30,6 +30,12 @@ if _SRC.is_dir() and str(_SRC) not in sys.path:
 KEYS = ("features", "mask", "cand", "q", "phase", "deal")
 
 
+def _world_mean(values):
+    """Mean over worlds in points / 100; NaN where the candidate is padding."""
+    padding = np.isnan(values[:, :, 0])
+    return np.where(padding, np.nan, np.nan_to_num(values).mean(axis=2) / 100.0).astype(np.float32)
+
+
 def load(shard_dir: Path, limit):
     files = sorted(f for f in shard_dir.glob("shard_*.npz") if ".tmp" not in f.name)
     if limit:
@@ -38,7 +44,8 @@ def load(shard_dir: Path, limit):
     for f in files:
         d = np.load(f)
         for k in KEYS:
-            cols[k].append(d[k])
+            # `emit_search_labels` keeps every world's points; `q` is their mean / 100.
+            cols[k].append(_world_mean(d["values"]) if k == "q" and "values" in d else d[k])
     return {k: np.concatenate(v) for k, v in cols.items()}, len(files)
 
 
@@ -54,6 +61,9 @@ def main(argv=None) -> int:
     ap.add_argument("--kl", type=float, default=1.0, help="weight of KL(old || new)")
     ap.add_argument("--clip", type=float, default=3.0,
                     help="clip of the advantage, in points / 100")
+    ap.add_argument("--test-digit", type=int, default=None,
+                    help="also keep deals with this last digit out of training AND out of "
+                         "the per-epoch score, for a final score elsewhere")
     ap.add_argument("--skill-decile", type=int, default=9)
     args = ap.parse_args(argv)
 
@@ -68,11 +78,12 @@ def main(argv=None) -> int:
     adv = np.where(valid, np.nan_to_num(data["q"]) - data["q"][:, :1], 0.0).astype(np.float32)
     deal = data["deal"]
     held = deal % 10 == 0
-    train_idx, val_idx = np.flatnonzero(~held), np.flatnonzero(held)
+    sealed = deal % 10 == args.test_digit if args.test_digit else np.zeros(len(deal), bool)
+    train_idx, val_idx = np.flatnonzero(~held & ~sealed), np.flatnonzero(held)
     print(f"{n_files} shards, {len(deal):,} decisions, {len(np.unique(deal)):,} deals | "
           f"train {len(train_idx):,} / val {len(val_idx):,} | device {device}", flush=True)
     best_alt = np.where(valid, adv, -np.inf).max(axis=1)
-    print(f"alternatives: mean advantage {100 * adv[valid & (np.arange(4) > 0)].mean():+.1f} pts, "
+    print(f"alternatives: mean advantage {100 * adv[valid & (np.arange(cand.shape[1]) > 0)].mean():+.1f} pts, "
           f"oracle gain {100 * np.maximum(best_alt, 0).mean():+.1f} pts / decision", flush=True)
 
     export = Path(args.export_dir)
