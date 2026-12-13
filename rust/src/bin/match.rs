@@ -2,9 +2,9 @@
 //! swapped.
 //!
 //!     match --weights FILE --deals 1000 [--threads 8] [--seed 0]
-//!           [--stages 4,8,16] [--b-stages 4,8,16] [--full-net] [--alternatives 2]
+//!           [--stages 4,8,16] [--b-stages 4,8,16] [--full-net] [--b-full-net]
 //!
-//! --b-stages gives the other team a search too, to compare two sizes.
+//! --b-stages gives the other team a search too, to compare two settings.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -72,16 +72,15 @@ fn main() {
     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let num = |name: &str, default: usize| get(name).map_or(default, |s| s.parse().expect("a number"));
     let nets = Nets::load(&Weights::load(get("--weights").expect("--weights").as_ref()).unwrap()).unwrap();
-    let config = |name: &str| {
+    let config = |name: &str, full: &str| {
         get(name).map(|s| Config {
             stages: s.split(',').map(|n| n.parse().expect("a number")).collect(),
-            compressed: !args.iter().any(|a| a == "--full-net"),
-            alternatives: num("--alternatives", 2),
+            compressed: !args.iter().any(|a| a == full),
             ..Config::default()
         })
     };
-    let a = config("--stages").unwrap_or_default();
-    let b = config("--b-stages");
+    let a = config("--stages", "--full-net").unwrap_or_default();
+    let b = config("--b-stages", "--b-full-net");
     let (n, seed) = (num("--deals", 1000), num("--seed", 0) as u64);
     let next = AtomicUsize::new(0);
     let total = Mutex::new(Tally::default());
@@ -104,7 +103,7 @@ fn main() {
                 all.deals.push((first - second) / 2.0);
                 all.search_ms.append(&mut t.search_ms);
                 all.changed += t.changed;
-                if all.deals.len() % 500 == 0 {
+                if all.deals.len() % 250 == 0 {
                     report(&all, start);
                 }
             });
