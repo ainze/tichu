@@ -288,3 +288,85 @@ def test_batched_search_scores_every_play_out_like_a_serial_search():
         one = serial.candidate_values(view, [chosen, *others])
         many = batched.candidate_values(view, [chosen, *others])
         assert np.array_equal(one, many)
+
+
+def test_compressed_net_rebuilds_and_searches():
+    """Needs a real export on disk (see above)."""
+    import pathlib
+
+    import pytest
+    import torch
+
+    export = pathlib.Path(r"C:\workbench\tichu\data\export\cotrain_v8_rulesfix_iter26496")
+    if not export.exists():
+        pytest.skip("champion export not on disk")
+    from tichu_training.ppo.pmcpa import build_export_agent
+    from tichu_training.search.compressed_net import compressed_agent, rebuild_policy
+
+    policy = build_export_agent(export_dir=export)
+    rebuilt = rebuild_policy(policy._module, use_legal_mask=policy._uses_legal_mask)
+    inputs = (torch.rand(5, rebuilt.trunk.input_proj.in_features - 64 - 1809),
+              torch.full((5,), 9), torch.ones(5, 1809))
+    for name, logits in policy._module(*inputs).items():
+        torch.testing.assert_close(logits, rebuilt(*inputs)[name], atol=1e-4, rtol=1e-4)
+
+    fast = compressed_agent(policy)
+    assert fast._module is not policy._module and fast._schupfen is policy._schupfen
+    search = ValueSearchAgent(policy, None, field=[fast] * 4, worlds=8, top_k=2, depth=None,
+                              sampler="uniform", concurrency=32, stages=(4, 8))
+    position = generate_full_position_pool(seed=6, n=1)[0]
+    _result, seen = _record([search] + [policy] * 3, position)
+    assert search.decisions > 0 and search.playouts > 0
+
+
+class _ScriptedSearch(ValueSearchAgent):
+    """Three candidates with known per-world values, in place of play-outs."""
+
+    def __init__(self, table, **kw):
+        super().__init__(RuleAgent(), None, depth=None, sampler="uniform", **kw)
+        self.table, self.asked = np.asarray(table, dtype=float), []
+
+    def _sample_worlds(self, private_state):
+        return list(range(self._worlds))
+
+    def _play_out(self, private_state, candidates, worlds):
+        rows = [self.cands.index(c) for c in candidates]
+        self.asked.append((rows, list(worlds)))
+        return self.table[np.ix_(rows, worlds)]
+
+
+def _scripted(table, monkeypatch, **kw):
+    import tichu_training.search.value_search as vs
+
+    agent = _ScriptedSearch(table, top_k=2, **kw)
+    agent_seat, gs = next(
+        (seat, gs) for seat, gs, _a in _record([RuleAgent()] * 4, generate_full_position_pool(seed=6, n=1)[0])[1]
+        if gs.public.pending_decision is None
+        and len(legal_actions_for(gs.private_view(seat))) > 5)
+    ps = gs.private_view(agent_seat)
+    chosen = agent._policy.act(ps)
+    others = [a for a in legal_actions_for(ps) if a != chosen][:2]
+    agent.cands = [chosen, *others]
+    monkeypatch.setattr(vs, "candidate_alternatives", lambda *a, **k: others)
+    return agent, ps
+
+
+def test_stages_drop_trailing_alternatives(monkeypatch):
+    w = 8
+    good = [50 + i % 2 for i in range(w)]
+    agent, ps = _scripted([[0] * w, [5] * w, good], monkeypatch, worlds=w, stages=(4, 8))
+    assert agent.act(ps) == agent.cands[2]
+    assert agent.asked == [([0, 1, 2], [0, 1, 2, 3]), ([0, 2], [4, 5, 6, 7])]
+
+
+def test_stages_stop_when_nothing_leads(monkeypatch):
+    agent, ps = _scripted([[0] * 8, [5] * 8, [-9] * 8], monkeypatch, worlds=8, stages=(4, 8))
+    assert agent.act(ps) == agent.cands[0]
+    assert len(agent.asked) == 1 and agent.deviations == 0 and agent.decisions == 1
+
+
+def test_deadline_falls_back_to_the_policy(monkeypatch):
+    agent, ps = _scripted([[0] * 8, [99] * 8, [0] * 8], monkeypatch, worlds=8)
+    assert agent.act(ps, deadline=0.0) == agent.cands[0]
+    assert agent.timed_out and agent.asked == []
+    assert agent.act(ps) == agent.cands[1] and not agent.timed_out
