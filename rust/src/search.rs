@@ -28,7 +28,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            stages: vec![4, 8, 16],
+            stages: vec![4, 8, 16, 32, 64],
             alternatives: 2,
             min_lead: 10.0,
             min_t: 2.5,

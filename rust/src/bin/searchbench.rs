@@ -13,13 +13,14 @@ fn main() {
         .map(|l| observation(&serde_json::from_str(l).unwrap(), false, false).unwrap())
         .filter(|o| is_searched(&o.view()))
         .collect();
-    let settings: [(&str, Vec<usize>, bool); 6] = [
+    let settings: [(&str, Vec<usize>, bool); 7] = [
         ("16 deals, stops early, int8", vec![4, 8, 16], true),
         ("16 deals, stops early, full net", vec![4, 8, 16], false),
         ("16 deals, all played, int8", vec![16], true),
         ("16 deals, all played, full net", vec![16], false),
         ("32 deals, all played, full net", vec![32], false),
         ("64 deals, stops early, int8", vec![4, 8, 16, 32, 64], true),
+        ("128 deals, stops early, int8", vec![4, 8, 16, 32, 64, 128], true),
     ];
     for (name, stages, compressed) in settings {
         let cfg = Config { stages, compressed, ..Config::default() };
