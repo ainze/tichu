@@ -67,3 +67,18 @@ convert directly to points a Round. Only a seat-swap A/B can call a net stronger
 held-out deals each, no search on either side. Primary: the chosen fit. Secondary: the
 anchored lr 1e-4, KL 0.01, epoch 10 (8.6% moves changed), in case many unanchored changes
 compound badly. A fit is stronger only if its 95% CI is above 0.
+
+# Follow-up A/B (2026-12-13): both fits are much weaker
+
+Against iter26496, 20,000 held-out deals each, plain agents:
+
+| Fit | Points a Round | Of which Tichu-call bonus |
+|---|---|---|
+| Chosen (KL 0, epoch 8) | **-17.4 [-18.9, -15.9]** | -12.7 |
+| Anchored (KL 0.01, epoch 10) | **-4.5 [-5.8, -3.3]** | -3.3 |
+
+So a held-out gain per Decision did not become strength. Suspects: (a) the wish and Dragon
+heads share the trunk that was fine-tuned, without any anchor; (b) the fit also answers
+out-of-turn bomb moments it was never trained on; (c) each label assumes the champion plays
+the rest of the Round, so many small changes do not add up. A rerun with `--a-play-only`
+(fit used for on-turn plays only, champion for the rest) separates (a) and (b) from (c).
