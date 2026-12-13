@@ -82,3 +82,28 @@ heads share the trunk that was fine-tuned, without any anchor; (b) the fit also 
 out-of-turn bomb moments it was never trained on; (c) each label assumes the champion plays
 the rest of the Round, so many small changes do not add up. A rerun with `--a-play-only`
 (fit used for on-turn plays only, champion for the rest) separates (a) and (b) from (c).
+
+**Play-only rerun: same loss.** -17.0 [-18.4, -15.5] and -4.5 [-5.7, -3.3]. So (a) and (b)
+are ruled out: the on-turn plays themselves are worse.
+
+# Why: the sampled hands (2026-12-13)
+
+`scripts/diag_distill_flips.py`: on fresh champion self-play, every Decision where the fit
+prefers another move is played out with both moves, champion in all seats, once in the
+real hidden hands and once in a uniform sampled world. Points per changed move:
+
+| | Chosen fit (81,686 changes) | Anchored fit (54,574 changes) |
+|---|---|---|
+| Uniform sampled hands | **+5.0 ± 0.9** | **+7.3 ± 1.2** |
+| Real hidden hands | **-5.6 ± 1.0** | **-3.7 ± 1.2** |
+| Real hands, summed per team and Round | -18.9 | -6.2 |
+| A/B, play-only | -17.0 | -4.5 |
+
+The changes are good in the hands the labels came from and bad in the real ones, and the
+real-hand loss taken one change at a time already accounts for the whole A/B loss, so
+suspect (c), compounding, is not needed. The uniform sampler ignores what plays, passes
+and calls say about hidden cards. The gap is widest where the champion passed and the fit
+plays: +15.8 in sampled hands, -9.6 in real ones (chosen fit).
+
+The registered rule passed because `G_net` and `G_search` were both measured on sampled
+hands. Any future offline check must score on the real hidden hands.
