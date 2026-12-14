@@ -13,7 +13,7 @@ src/
 ├── bot.rs, rule.rs         # one answer from the nets; the Easy bot
 ├── search.rs               # Value Search, all play-outs of a stage in one batch
 ├── wire.rs, main.rs        # JSON and the web service
-└── bin/                    # netbench, trace_check, answer_check, match
+└── bin/                    # netbench, replaybench, trace_check, answer_check, match
 ```
 
 Needs a CPU with AVX2. A new featurizer, action space or net shape needs code here too;
@@ -41,4 +41,5 @@ cd rust
 cargo run --release --bin trace_check t.bin
 cargo run --release --bin answer_check w.safetensors a.jsonl
 cargo run --release --bin match -- --weights w.safetensors --deals 1000
+cargo run --release --bin replaybench t.bin w.safetensors  # speed, no check
 ```
