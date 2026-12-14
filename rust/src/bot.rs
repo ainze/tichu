@@ -162,6 +162,28 @@ impl Question {
         Query { input: &self.input, head: self.head.expect("asked"), wanted: &self.wanted }
     }
 
+    /// How many options share the logits.
+    pub fn options(&self) -> usize {
+        self.wanted.len()
+    }
+
+    /// The share of a play or pass in the softmax of `logits`: negative when it is
+    /// illegal, 1 for the one play without a logit.
+    pub fn probability(&self, action: &Action, logits: &[f32]) -> f64 {
+        let index = match action {
+            Action::Pass => PASS_INDEX,
+            Action::Play(c) if self.plays.contains(c) => match play_index(c) {
+                Some(i) => i,
+                None => return 1.0,
+            },
+            _ => return -1.0,
+        };
+        let Ok(at) = self.wanted.binary_search(&index) else { return -1.0 };
+        let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = logits.iter().map(|l| ((l - top) as f64).exp()).sum();
+        ((logits[at] - top) as f64).exp() / sum
+    }
+
     pub fn best(&self, v: &View, logits: &[f32]) -> Action {
         let top = (0..logits.len())
             .reduce(|a, b| if logits[b] > logits[a] { b } else { a })

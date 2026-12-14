@@ -1,0 +1,259 @@
+//! Tests of weighted deals (docs/notes/2026-12-14-belief-weighted-deals.md).
+//!
+//!     belief_test check   --weights W --deals N
+//!     belief_test survive --weights W --deals N --per-deal K --worlds 256,1024,...
+//!     belief_test reprice --weights W --tuned T --deals N --worlds N --share S
+//!     belief_test rounds  --weights W --rounds FILE --per-deal K --worlds N
+//!
+//! Common: [--threads 8] [--seed 0] [--out FILE]. Every result is one line of JSON.
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+use tichu_service::belief::*;
+use tichu_service::bot::Nets;
+use tichu_service::cards::*;
+use tichu_service::engine::*;
+use tichu_service::net::Weights;
+use tichu_service::search::*;
+
+const MASTER: usize = 9;
+const SOFTNESS: [f64; 3] = [1.0, 0.5, 0.25];
+
+/// One seat's searched Decision in a finished round.
+struct Moment {
+    game: Game,
+    seat: u8,
+    /// Length of the log at that time.
+    past: usize,
+    action: Action,
+}
+
+fn set(cards: &[u8]) -> Cards {
+    cards.iter().fold(0, |m, c| m | 1 << c)
+}
+
+/// A round played by the net, as `match` plays it: its log and searched Decisions.
+fn play_round(nets: &Nets, rng: &mut Rng) -> (Vec<Event>, Vec<Moment>) {
+    let mut deck: Vec<u8> = (0..56).collect();
+    rng.shuffle(&mut deck);
+    let dealt = [0, 1, 2, 3].map(|s| &deck[s * 14..s * 14 + 14]);
+    let mut grand = 0;
+    for s in 0..4u8 {
+        let mut public = Public::new(s, [8; 4], [0, 0], Pending::None);
+        public.grand = grand;
+        let state = Game { hands: dealt.map(|d| set(&d[..8])), public, received: [[NO_CARD; 3]; 4] };
+        grand |= (nets.calls_grand(&state.view(s), MASTER) as u8) << s;
+    }
+    let start = Game::at_schupfen(dealt.map(set), [0, 0], grand);
+    follow(start, |v| nets.act(v, MASTER, None).expect("a legal move"), |v| nets.calls_tichu(v, MASTER))
+}
+
+/// Play a round to its end, noting every on-turn play and pass.
+fn follow(
+    start: Game, mut act: impl FnMut(&View) -> Action, mut calls: impl FnMut(&View) -> bool,
+) -> (Vec<Event>, Vec<Moment>) {
+    let mut asked = start.public.grand;
+    let mut round = Round::new(start);
+    let (mut log, mut moments) = (Vec::new(), Vec::new());
+    loop {
+        let (actor, in_window) = round.next_actor();
+        let v = round.game.view(actor);
+        let action = act(&v);
+        let on_turn = v.public.pending == Pending::None && !v.public.is_bomb_window_seat(actor);
+        if !in_window && on_turn && is_searched(&v) {
+            moments.push(Moment { game: round.game.clone(), seat: actor, past: log.len(), action });
+        }
+        let before = round.game.public.clone();
+        let mut called = None;
+        if before.pending == Pending::None && action != Action::Pass && asked >> actor & 1 == 0 {
+            asked |= 1 << actor;
+            let call = calls(&round.game.view(actor));
+            round.game.public.tichu |= (call as u8) << actor;
+            called = Some(call);
+        }
+        if !in_window && on_turn {
+            log.push(Event { before, action, called });
+        }
+        if round.apply(action) {
+            return (log, moments);
+        }
+    }
+}
+
+struct Args(Vec<String>);
+impl Args {
+    fn get(&self, name: &str) -> Option<String> {
+        self.0.iter().position(|a| a == name).and_then(|i| self.0.get(i + 1)).cloned()
+    }
+    fn num(&self, name: &str, default: usize) -> usize {
+        self.get(name).map_or(default, |s| s.parse().expect("a number"))
+    }
+    fn nets(&self, name: &str) -> Nets {
+        Nets::load(&Weights::load(self.get(name).expect(name).as_ref()).unwrap()).unwrap()
+    }
+}
+
+/// `log p(deal)` of the truth against uniform deals, and who holds each hidden card.
+fn truth_scores(m: &Moment, worlds: &[Game], lw: &[Vec<f64>], truth: &[f64]) -> Vec<String> {
+    let v = m.game.view(m.seat);
+    let known = v.given.iter().filter(|c| **c != NO_CARD).fold(0, |a, c| a | 1u64 << c);
+    let hidden: Vec<u8> = iter(ALL_CARDS & !v.hand & !m.game.public.played() & !known).collect();
+    let holder = |g: &Game, c: u8| (0..4).find(|s| g.hands[*s] >> c & 1 == 1).unwrap();
+    let count = |w: &dyn Fn(usize) -> f64, cards: &[u8]| -> f64 {
+        let held = |c: u8| -> f64 {
+            let t = holder(&m.game, c);
+            (0..worlds.len()).filter(|i| worlds[*i].hands[t] >> c & 1 == 1).map(|i| w(i)).sum()
+        };
+        cards.iter().map(|c| held(*c)).sum::<f64>() / cards.len().max(1) as f64
+    };
+    let high: Vec<u8> = hidden.iter().copied()
+        .filter(|c| *c == PHOENIX || *c == DRAGON || (*c < 52 && rank_of(*c) == 14)).collect();
+    let n = worlds.len() as f64;
+    let mut out = vec![format!("{:.5},{:.5}", count(&|_| 1.0 / n, &hidden), count(&|_| 1.0 / n, &high))];
+    for k in 0..SOFTNESS.len() {
+        let all: Vec<f64> = lw.iter().map(|l| l[k]).collect();
+        let top = all.iter().copied().fold(truth[k], f64::max);
+        let mean = all.iter().map(|l| (l - top).exp()).sum::<f64>() / n;
+        let lift = (truth[k] - top) - mean.max(1e-300).ln();
+        match normalise(all.iter().copied()) {
+            Some(w) => out.push(format!("{:.4},{:.1},{:.5},{:.5}", lift.clamp(-99.0, 99.0), effective(&w),
+                                        count(&|i| w[i], &hidden), count(&|i| w[i], &high))),
+            None => out.push("99,0,0,0".into()),
+        }
+    }
+    out.push(format!("{}", high.len()));
+    out
+}
+
+fn main() {
+    let args = Args(std::env::args().collect());
+    let mode = args.0.get(1).cloned().unwrap_or_default();
+    let nets = args.nets("--weights");
+    let tuned = args.get("--tuned").map(|_| args.nets("--tuned"));
+    let (n, seed) = (args.num("--deals", 100), args.num("--seed", 0) as u64);
+    let per_deal = args.num("--per-deal", 4);
+    let counts: Vec<usize> = args.get("--worlds").unwrap_or("256".into())
+        .split(',').map(|s| s.parse().unwrap()).collect();
+    let draws = args.num("--draws", 4);
+    let share = args.num("--share", 100) as u64;
+    let next = AtomicUsize::new(0);
+    let file = args.get("--out").map(|p| std::fs::File::create(p).unwrap());
+    let out: Mutex<Box<dyn Write + Send>> = Mutex::new(match file {
+        Some(f) => Box::new(std::io::BufWriter::new(f)),
+        None => Box::new(std::io::stdout()),
+    });
+    std::thread::scope(|s| {
+        for _ in 0..args.num("--threads", 8) {
+            s.spawn(|| loop {
+                let deal = next.fetch_add(1, Ordering::Relaxed);
+                if deal >= n {
+                    break;
+                }
+                let mut rng = Rng((seed << 32) + deal as u64);
+                let (log, moments) = play_round(&nets, &mut rng);
+                let mut lines = Vec::new();
+                match mode.as_str() {
+                    "check" => lines.push(check(&nets, &log, &moments)),
+                    "survive" => {
+                        for _ in 0..per_deal.min(moments.len()) {
+                            let m = &moments[rng.below(moments.len())];
+                            lines.push(format!("{{\"deal\":{deal},{}}}",
+                                               survive(&nets, &log, m, &counts, &mut rng)));
+                        }
+                    }
+                    "reprice" => {
+                        let tuned = tuned.as_ref().expect("--tuned");
+                        for m in &moments {
+                            let v = m.game.view(m.seat);
+                            let other = tuned.act(&v, MASTER, None).unwrap();
+                            if other == m.action || rng.next() % 100 >= share {
+                                continue;
+                            }
+                            lines.push(format!("{{\"deal\":{deal},{}}}",
+                                reprice(&nets, &log, m, other, counts[0], draws, &mut rng)));
+                        }
+                    }
+                    _ => panic!("unknown mode {mode}"),
+                }
+                let mut out = out.lock().unwrap();
+                for l in lines {
+                    writeln!(out, "{l}").unwrap();
+                }
+                out.flush().unwrap();
+            });
+        }
+    });
+}
+
+/// With the true hands and the true exchange, every seat's rebuilt view must be the one
+/// it had, so the greedy bot must repeat its move.
+fn check(nets: &Nets, log: &[Event], moments: &[Moment]) -> String {
+    let (mut moves, mut same, mut calls, mut same_calls, mut ruled_out) = (0, 0, 0, 0, 0);
+    if let Some(last) = moments.last() {
+        for e in &log[..last.past] {
+            let v = past_view(&last.game, &e.before, e.before.current);
+            moves += 1;
+            same += (nets.act(&v, MASTER, None) == Some(e.action)) as usize;
+            if let Some(c) = e.called {
+                calls += 1;
+                same_calls += (nets.calls_tichu(&v, MASTER) == c) as usize;
+            }
+        }
+        let known = world(&last.game.view(last.seat), last.game.hands);
+        let lw = log_weights(nets, &log[..last.past], last.seat, &[last.game.clone(), known], MASTER, &SOFTNESS);
+        ruled_out = lw.iter().filter(|l| l[0] == f64::NEG_INFINITY).count();
+        return format!("{{\"moves\":{moves},\"same\":{same},\"calls\":{calls},\"same_calls\":{same_calls},\
+                        \"true_deal_ruled_out\":{ruled_out},\"lw_full\":{:.3},\"lw_known\":{:.3}}}", lw[0][0], lw[1][0]);
+    }
+    format!("{{\"moves\":{moves},\"same\":{same},\"ruled_out\":{ruled_out}}}")
+}
+
+fn survive(nets: &Nets, log: &[Event], m: &Moment, counts: &[usize], rng: &mut Rng) -> String {
+    let v = m.game.view(m.seat);
+    let worlds: Vec<Game> = (0..*counts.iter().max().unwrap()).map(|_| sample_world(&v, rng)).collect();
+    let past = &log[..m.past];
+    let events = past.iter().filter(|e| e.before.current != m.seat).count();
+    let start = Instant::now();
+    let lw = log_weights(nets, past, m.seat, &worlds, MASTER, &SOFTNESS);
+    let secs = start.elapsed().as_secs_f64();
+    let truth = log_weights(nets, past, m.seat, &[world(&v, m.game.hands)], MASTER, &SOFTNESS);
+    let rows: Vec<String> = counts.iter().map(|n| {
+        format!("\"{n}\":[[{}]]", truth_scores(m, &worlds[..*n], &lw[..*n], &truth[0]).join("],["))
+    }).collect();
+    let held: u32 = (1..4).map(|o| m.game.public.hand_sizes[(m.seat as usize + o) % 4] as u32).sum();
+    format!("\"events\":{events},\"hidden\":{held},\"secs\":{secs:.3},{}", rows.join(","))
+}
+
+/// What `other` gains over the move played: in the real hands, and the mean over a few
+/// uniform deals and over a few drawn by weight, per softness.
+fn reprice(nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, rng: &mut Rng) -> String {
+    let v = m.game.view(m.seat);
+    let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
+    let lw = log_weights(nets, &log[..m.past], m.seat, &worlds, MASTER, &SOFTNESS);
+    let mut played = vec![m.game.clone()];
+    played.extend(worlds[..draws].iter().cloned());
+    let mut sizes = Vec::new();
+    for k in 0..SOFTNESS.len() {
+        let w = normalise(lw.iter().map(|l| l[k])).unwrap_or(vec![1.0 / n as f64; n]);
+        sizes.push(format!("{:.1}", effective(&w)));
+        // Systematic draws: one random offset, evenly spaced.
+        let offset = rng.below(1 << 30) as f64 / (1u64 << 30) as f64;
+        let (mut at, mut sum) = (0, w[0]);
+        for d in 0..draws {
+            let target = (d as f64 + offset) / draws as f64;
+            while sum < target && at + 1 < n {
+                at += 1;
+                sum += w[at];
+            }
+            played.push(worlds[at].clone());
+        }
+    }
+    let values = play_out(nets, &Config { compressed: false, ..Config::default() }, m.seat, &[m.action, other], &played, None).unwrap();
+    let gain: Vec<f64> = values[1].iter().zip(&values[0]).map(|(a, b)| a - b).collect();
+    let means: Vec<String> = gain[1..].chunks(draws)
+        .map(|g| format!("{:.3}", g.iter().sum::<f64>() / draws as f64)).collect();
+    let kind = if m.action == Action::Pass { 1 } else if other == Action::Pass { 2 } else { 0 };
+    format!("\"events\":{},\"kind\":{kind},\"real\":{},\"drawn\":[{}],\"effective\":[{}]",
+            m.past, gain[0], means.join(","), sizes.join(","))
+}

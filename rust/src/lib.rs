@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod belief;
 pub mod bot;
 pub mod cards;
 pub mod engine;
