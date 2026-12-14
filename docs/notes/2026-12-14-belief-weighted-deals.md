@@ -183,3 +183,25 @@ again within its ranges, so few distinct deals are no problem here. Shares are a
 weighing. The softened weighing is priced alongside, to confirm the point above. Same rule:
 smallest set with at least 2/3 on the even deals, confirmed on the odd deals, and at most
 half of the uniform error there.
+
+**Result of the second run (20,367 moves): pass, with set 3.** Real hands -5.3 [-7.3, -3.2].
+
+| Deals | Price | Error | Share kept | Even deals | Odd deals |
+|---|---|---|---|---|---|
+| Uniform | +5.1 | +10.4 | | | |
+| Weighted, softness 0.5 | -0.9 | +4.3 | 1 | | |
+| Weighted as in the match | +1.7 | +7.0 | 0.56 [0.42, 0.70] | 0.54 | 0.58 |
+| Set 0 (control) | +5.2 | +10.5 | -0.02 | -0.04 | 0.01 |
+| Set 1 | +2.2 | +7.5 | 0.49 [0.35, 0.63] | 0.40 | 0.59 |
+| Set 2 | +2.8 | +8.1 | 0.38 [0.24, 0.52] | 0.31 | 0.46 |
+| Set 3 | -0.2 | +5.1 | 0.88 [0.73, 1.05] | 0.70 | 1.08 |
+| Set 4 | -0.5 | +4.8 | 0.92 [0.79, 1.07] | 0.90 | 0.94 |
+
+- Set 3 is picked on the even deals (0.70, just over 2/3) and confirmed on the odd ones
+  (1.08; error 10.1 to 3.9). Set 4 is the steadier choice, and little harder to predict.
+- The top cards and a bomb are not enough. The shape of the hand, straights and loose low
+  cards, carries the rest.
+- The softening in the running match costs almost half of the gain, as suspected. Dealing
+  to ranges needs none.
+- This assumes ranges as well predicted as the slow weighing does, for the three hands
+  together. Whether a net can do that is the next question.
