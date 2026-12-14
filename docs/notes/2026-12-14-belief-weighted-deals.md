@@ -114,3 +114,16 @@ match runs the full version; the shortcut is not tuned.
 zero. The interval at 5,000 deals is about ±1.7. If it straddles zero: no claim, and the
 share of moves where weighted and uniform search differ says how much there was to gain.
 Bots playing bots is the best case: the net that weighs is the net that moves.
+
+**Shortcut result (before the match).** 4,000 Decisions, net 37,376, tower core:
+
+| | Changes the net's move | Same change as full weighing | Seconds a move, mean / p95 |
+|---|---|---|---|
+| Uniform deals, as served | 141 | 63 of 137 | 0.17 / 0.81 |
+| 2,048 weighted deals (full) | 137 | | 2.78 / 6.84 |
+| The same, other seed | 145 | 97 of 137 | 2.78 / 6.80 |
+| 256 first, then 2,048 | 98 | 98 of 137 (72%) | 0.90 / 4.05 |
+
+72% is under the 90% bar, so the match runs the full version (`--pools 2048`). Weighted
+and uniform search pick a different move on 3.7% of the searched Decisions; two weighted
+searches with different seeds already differ on 2.1%.
