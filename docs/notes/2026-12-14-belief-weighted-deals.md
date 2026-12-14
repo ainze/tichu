@@ -27,3 +27,59 @@ reported on the odd ones.
 - b. Weight of the true deal over the mean weight of uniform deals, and the probability
   given to the true holder of each hidden card, in bot rounds and in recorded human rounds.
 - Go on: the error of (a) at least halves and (b) beats uniform on human rounds too.
+
+---
+
+# Results (2026-12-14)
+
+Ran on the tower, 8 threads. Check first: with the true hands and exchange, the rebuilt
+past views repeat all 5,952 moves and 335 Tichu answers of 100 bot rounds.
+
+**Test 1.** 500 searched Decisions, net 37,376. Median effective deals:
+
+| Deals drawn | Softness 1 | 0.5 | 0.25 | Seconds a move, one tower core |
+|---|---|---|---|---|
+| 256 | 3 | 9 | 39 | about 0.7 |
+| 1,024 | 7 | 23 | 135 | about 2.7 |
+| 2,048 | 11 | 46 | 284 | 5.4 mean, 11.3 p95 |
+| 4,096 | 21 | 72 | 505 | 10.8 mean, 22.0 p95 |
+
+2,048 was added after Test 2, on the same Decisions. 256 and 1,024 are scaled from 4,096.
+16,384 was stopped after 32 Decisions: 42 s a move. The spread is wide: at 2,048 deals and
+softness 0.5, a quarter of the Decisions keep fewer than 10.
+
+**Test 2a.** 20,560 changed moves of the distilled fit, 1,024 deals, net 26,496. Points per
+changed move; the error is against the real hands, and the last two columns are the odd
+deals only.
+
+| | All | Error, even deals | Error, odd deals | Less error than uniform, odd |
+|---|---|---|---|---|
+| Real hands | -4.4 ± 2.0 | | | |
+| Uniform | +4.8 ± 1.0 | +9.2 ± 3.1 | +9.2 ± 3.1 | |
+| Softness 1 | -1.7 ± 1.4 | +2.4 ± 3.1 | +3.0 ± 3.1 | 6.2 ± 2.3 |
+| Softness 0.5 | -1.5 ± 1.2 | +3.0 ± 3.0 | +2.8 ± 3.0 | 6.3 ± 2.0 |
+| Softness 0.25 | +1.3 ± 1.0 | +5.8 ± 2.9 | +5.6 ± 3.0 | 3.5 ± 1.9 |
+
+**Test 2b.** 1,024 deals. Probability given to the true holder, and the median factor by
+which the true deal outweighs a uniform one:
+
+| | Hidden cards, bots | Hidden cards, humans | Dragon/Phoenix/Aces, bots | Same, humans | True deal, bots | True deal, humans |
+|---|---|---|---|---|---|---|
+| Uniform | 0.479 | 0.492 | 0.32 | 0.33 | 1 | 1 |
+| Softness 1 | 0.575 | 0.541 | 0.54 | 0.48 | 180x | 1.0x |
+| Softness 0.5 | 0.565 | 0.535 | 0.52 | 0.47 | 100x | 3.7x |
+| Softness 0.25 | 0.539 | 0.521 | 0.49 | 0.45 | 32x | 4.6x |
+
+**Verdict.**
+
+- The even deals pick softness 1 by a hair (2.4 against 3.0, far inside noise). It misses
+  Test 1 at every practical number of deals and says nothing about the true deal of a
+  typical human round. Softness 0.5 is used instead. That is a choice made after seeing
+  the results, not the registered rule.
+- Softness 0.5 with 2,048 deals passes Test 1 (46 effective deals, 5.4 s), Test 2a (error
+  down 69% on the odd deals; measured at 1,024 deals) and Test 2b.
+- Softness 0.25, the setting that first passed Test 1, fails 2a (error down 39%).
+- About 2.8 points of error remain, within noise of zero.
+
+Offline prices are not strength. Next is the registered match: weighted against uniform
+Grandmaster. It needs a rule for Decisions where few deals survive.
