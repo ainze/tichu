@@ -83,3 +83,34 @@ which the true deal outweighs a uniform one:
 
 Offline prices are not strength. Next is the registered match: weighted against uniform
 Grandmaster. It needs a rule for Decisions where few deals survive.
+
+---
+
+# Step 3: the match (pre-registration, written before any match result)
+
+`match --pools ... --b-stages 4,8,16,32,64`: Grandmaster in weighted deals against
+Grandmaster as served (uniform deals, stages 4-8-16-32-64), both net 37,376, card plays
+only, every deal played twice with the teams swapped. 5,000 deals, seed 20261215.
+
+**Weighted search** (`belief::search_weighted`):
+
+- Pool of 2,048 uniform deals, weighed. Softness 0.5; when fewer than 32 effective deals
+  are left 0.25, then 0.125, then 0.0625, then uniform.
+- 64 deals drawn by weight, in random order, in the served stages 4-8-16-32-64. The same
+  bar for a change: lead 10, t 2.5. A deal drawn k times counts as one deal of weight k
+  in the t-statistic, not as k deals.
+- The same deals are weighed faster than in Test 1: a seat's moves depend only on its own
+  hand, so each hand is asked once (weights identical, about 2.2 times as fast).
+
+**Shortcut, checked first.** Step one weighs 256 deals and compares in 4, 8 and 16 drawn
+ones; only alternatives still 10 points ahead go on to the 2,048. Step two is the full
+version with the same seed, so the shortcut can only lose changes. It is used in the match
+if it keeps at least 90% of the full version's changes on about 4,000 Decisions. Else the
+match runs the full version; the shortcut is not tuned.
+
+**Pilot.** 200 deals on another seed, for time and sanity only; not part of the result.
+
+**Verdict.** Weighted deals are better if the 95% interval of the mean per deal lies above
+zero. The interval at 5,000 deals is about ±1.7. If it straddles zero: no claim, and the
+share of moves where weighted and uniform search differ says how much there was to gain.
+Bots playing bots is the best case: the net that weighs is the net that moves.

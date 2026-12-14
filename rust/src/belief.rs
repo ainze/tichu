@@ -3,10 +3,12 @@
 
 use crate::bot::{Nets, Question};
 use crate::cards::Cards;
-use crate::engine::{Action, Game, Pending, Public, View};
+use crate::engine::{Action, Game, Pending, Public, Round, View};
 use crate::features::featurize;
 use crate::kernels::MAX_BATCH;
 use crate::net::{Query, Scratch, SparseInput};
+use crate::search::{play_out, sample_world, Config, Rng};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 
 /// One on-turn play or pass, and the public state it was made in.
 #[derive(Clone)]
@@ -28,62 +30,136 @@ pub fn past_view<'a>(world: &Game, before: &'a Public, seat: u8) -> View<'a> {
     View { seat, hand: world.hands[s] | since, public: before, received: now.received, given: now.given }
 }
 
-/// `[world][softness]`: log weight of each deal, from every move in `log` that `seat`
-/// did not make itself. Minus infinity when a move was illegal in that deal.
-pub fn log_weights(
-    nets: &Nets, log: &[Event], seat: u8, worlds: &[Game], decile: usize, softness: &[f64],
-) -> Vec<Vec<f64>> {
-    let mut weights = vec![vec![0.0; softness.len()]; worlds.len()];
-    let mut asked: Vec<Question> = (0..MAX_BATCH).map(|_| Question::default()).collect();
-    let mut inputs: Vec<SparseInput> = vec![SparseInput::default(); MAX_BATCH];
-    let (mut out, mut s) = (Vec::new(), Scratch::default());
-    let add = |w: &mut Vec<f64>, p: f64, options: f64| {
-        let l = if p < 0.0 { f64::NEG_INFINITY } else { ((1.0 - FLOOR) * p + FLOOR / options).ln() };
-        w.iter_mut().zip(softness).for_each(|(w, soft)| *w += soft * l);
-    };
-    for e in log.iter().filter(|e| e.before.current != seat) {
-        debug_assert!(e.before.pending == Pending::None);
-        let actor = e.before.current;
-        for (worlds, weights) in worlds.chunks(MAX_BATCH).zip(weights.chunks_mut(MAX_BATCH)) {
+/// A round that keeps the log of its on-turn plays and passes.
+pub struct Logged {
+    pub round: Round,
+    pub log: Vec<Event>,
+    /// Bit per seat whose Tichu Call is settled.
+    asked: u8,
+}
+
+impl Logged {
+    pub fn new(start: Game) -> Self {
+        let asked = start.public.grand;
+        Logged { round: Round::new(start), log: Vec::new(), asked }
+    }
+
+    /// Apply the next actor's move; `calls` answers the Tichu question when it is that
+    /// seat's first play. Returns whether the round is over.
+    pub fn play(&mut self, action: Action, mut calls: impl FnMut(&View) -> bool) -> bool {
+        let (actor, in_window) = self.round.next_actor();
+        let before = self.round.game.public.clone();
+        let on_turn =
+            !in_window && before.pending == Pending::None && !before.is_bomb_window_seat(actor);
+        let mut called = None;
+        if before.pending == Pending::None && action != Action::Pass && self.asked >> actor & 1 == 0 {
+            self.asked |= 1 << actor;
+            let call = calls(&self.round.game.view(actor));
+            self.round.game.public.tichu |= (call as u8) << actor;
+            called = Some(call);
+        }
+        if on_turn {
+            self.log.push(Event { before, action, called });
+        }
+        self.round.apply(action)
+    }
+}
+
+/// What a seat's past views depend on besides the log: its hand and the known exchange.
+type Holding = (u8, Cards, [[u8; 3]; 4]);
+
+/// Log weights of deals against one log, from every move that `seat` did not make
+/// itself. A deal's weight is the product of three seats' own, so each holding is
+/// asked once.
+pub struct Weigher<'a> {
+    nets: &'a Nets,
+    log: &'a [Event],
+    seat: u8,
+    decile: usize,
+    known: HashMap<Holding, f64>,
+}
+
+impl<'a> Weigher<'a> {
+    pub fn new(nets: &'a Nets, log: &'a [Event], seat: u8, decile: usize) -> Self {
+        Weigher { nets, log, seat, decile, known: HashMap::new() }
+    }
+
+    /// Log weight of each deal at softness 1. Minus infinity when a move was illegal in it.
+    pub fn weigh(&mut self, worlds: &[Game]) -> Vec<f64> {
+        let others = [1, 2, 3].map(|o| (self.seat + o) % 4);
+        let holding = |w: &Game, s: u8| (s, w.hands[s as usize], w.received);
+        for s in others {
+            let mut new: Vec<&Game> = Vec::new();
+            for w in worlds {
+                if let Entry::Vacant(e) = self.known.entry(holding(w, s)) {
+                    e.insert(0.0);
+                    new.push(w);
+                }
+            }
+            for block in new.chunks(MAX_BATCH) {
+                for (w, l) in block.iter().zip(self.ask(s, block)) {
+                    self.known.insert(holding(w, s), l);
+                }
+            }
+        }
+        worlds.iter().map(|w| others.iter().map(|s| self.known[&holding(w, *s)]).sum()).collect()
+    }
+
+    /// The log weight of `actor`'s own moves in each of at most `MAX_BATCH` deals.
+    fn ask(&self, actor: u8, worlds: &[&Game]) -> Vec<f64> {
+        let mut weights = vec![0.0; worlds.len()];
+        let mut asked: Vec<Question> = worlds.iter().map(|_| Question::default()).collect();
+        let mut inputs: Vec<SparseInput> = vec![SparseInput::default(); worlds.len()];
+        let (mut out, mut s) = (Vec::new(), Scratch::default());
+        let term = |p: f64, options: f64| ((1.0 - FLOOR) * p + FLOOR / options).ln();
+        for e in self.log.iter().filter(|e| e.before.current == actor) {
+            debug_assert!(e.before.pending == Pending::None);
             // Deals already ruled out cost nothing more.
             let live: Vec<usize> =
-                (0..worlds.len()).filter(|i| weights[*i][0] > f64::NEG_INFINITY).collect();
+                (0..worlds.len()).filter(|i| weights[*i] > f64::NEG_INFINITY).collect();
             let mut rows = Vec::new();
             for i in &live {
-                let v = past_view(&worlds[*i], &e.before, actor);
-                match asked[*i].ask(&v) {
+                match asked[*i].ask(&past_view(worlds[*i], &e.before, actor)) {
                     None => rows.push(*i),
                     Some(only) if only == Some(e.action) => {}
-                    Some(_) => add(&mut weights[*i], -1.0, 1.0),
+                    Some(_) => weights[*i] = f64::NEG_INFINITY,
                 }
             }
             if !rows.is_empty() {
                 let queries: Vec<Query> = rows.iter().map(|i| asked[*i].query()).collect();
-                nets.fast.logits(&queries, decile, &mut out, &mut s);
+                self.nets.fast.logits(&queries, self.decile, &mut out, &mut s);
                 let mut at = 0;
                 for i in &rows {
                     let n = asked[*i].options();
                     let p = asked[*i].probability(&e.action, &out[at..at + n]);
                     at += n;
-                    add(&mut weights[*i], p, n as f64);
+                    weights[*i] += if p < 0.0 { f64::NEG_INFINITY } else { term(p, n as f64) };
                 }
             }
             if let Some(called) = e.called {
                 for i in &live {
-                    featurize(&past_view(&worlds[*i], &e.before, actor), actor, &mut inputs[*i]);
+                    featurize(&past_view(worlds[*i], &e.before, actor), actor, &mut inputs[*i]);
                 }
                 let rows: Vec<&SparseInput> = live.iter().map(|i| &inputs[*i]).collect();
                 if !rows.is_empty() {
-                    nets.tichu.logits(&rows, decile, &mut out, &mut s);
+                    self.nets.tichu.logits(&rows, self.decile, &mut out, &mut s);
                     for (i, l) in live.iter().zip(out.chunks_exact(2)) {
                         let yes = 1.0 / (1.0 + (l[0] as f64 - l[1] as f64).exp());
-                        add(&mut weights[*i], if called { yes } else { 1.0 - yes }, 2.0);
+                        weights[*i] += term(if called { yes } else { 1.0 - yes }, 2.0);
                     }
                 }
             }
         }
+        weights
     }
-    weights
+}
+
+/// `[world][softness]`: log weight of each deal.
+pub fn log_weights(
+    nets: &Nets, log: &[Event], seat: u8, worlds: &[Game], decile: usize, softness: &[f64],
+) -> Vec<Vec<f64>> {
+    let all = Weigher::new(nets, log, seat, decile).weigh(worlds);
+    all.into_iter().map(|l| softness.iter().map(|s| s * l).collect()).collect()
 }
 
 /// Normalised weights from log weights; None when every deal is ruled out.
@@ -100,4 +176,113 @@ pub fn normalise(log_weights: impl Iterator<Item = f64> + Clone) -> Option<Vec<f
 /// How many equally weighted deals the normalised weights are worth.
 pub fn effective(w: &[f64]) -> f64 {
     1.0 / w.iter().map(|w| w * w).sum::<f64>()
+}
+
+/// Softness tried in turn until enough deals count; after the last, all count the same.
+pub const SOFTNESS: [f64; 4] = [0.5, 0.25, 0.125, 0.0625];
+pub const MIN_EFFECTIVE: f64 = 32.0;
+
+/// The weights at the first softness that leaves `MIN_EFFECTIVE` deals.
+pub fn soften(log_weights: &[f64]) -> Vec<f64> {
+    for s in SOFTNESS {
+        match normalise(log_weights.iter().map(|l| s * l)) {
+            Some(w) if effective(&w) >= MIN_EFFECTIVE => return w,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    vec![1.0 / log_weights.len() as f64; log_weights.len()]
+}
+
+/// `n` deals drawn in proportion to `w`, evenly spaced from one random offset, in
+/// random order: a heavy deal comes more than once.
+pub fn draw(w: &[f64], n: usize, rng: &mut Rng) -> Vec<usize> {
+    let offset = rng.below(1 << 30) as f64 / (1u64 << 30) as f64;
+    let (mut at, mut sum) = (0, w[0]);
+    let mut drawn: Vec<usize> = (0..n)
+        .map(|d| {
+            let target = (d as f64 + offset) / n as f64;
+            while sum < target && at + 1 < w.len() {
+                at += 1;
+                sum += w[at];
+            }
+            at
+        })
+        .collect();
+    rng.shuffle(&mut drawn);
+    drawn
+}
+
+/// `search` in weighted deals. Each step weighs a pool of deals (`pools`, each holding
+/// the one before) and compares the moves in deals drawn from it: 4, 8, 16 in all steps
+/// but the last, `cfg.stages` in the last. An alternative dropped in one step does not
+/// reach the next. The last step does not depend on the ones before.
+pub fn search_weighted(
+    nets: &Nets, cfg: &Config, pools: &[usize], v: &View, ranked: &[Action], log: &[Event], seed: u64,
+) -> Action {
+    let candidates = &ranked[..ranked.len().min(cfg.alternatives + 1)];
+    let mut rng = Rng(seed);
+    let mut live: Vec<usize> = (0..candidates.len()).collect();
+    let mut weigher = Weigher::new(nets, log, v.seat, cfg.decile);
+    let (mut pool, mut weights): (Vec<Game>, Vec<f64>) = (Vec::new(), Vec::new());
+    for (step, size) in pools.iter().enumerate() {
+        let more: Vec<Game> = (pool.len()..*size).map(|_| sample_world(v, &mut rng)).collect();
+        weights.extend(weigher.weigh(&more));
+        pool.extend(more);
+        let last = step + 1 == pools.len();
+        let stages: &[usize] = if last { &cfg.stages } else { &[4, 8, 16] };
+        let drawn = draw(&soften(&weights), *stages.last().unwrap(), &mut Rng(seed ^ *size as u64));
+        // `[deal of the pool]`: the outcome of every candidate still compared.
+        let mut played: HashMap<usize, Vec<f64>> = HashMap::new();
+        for (i, stage) in stages.iter().enumerate() {
+            let mut new: Vec<usize> = drawn[..*stage].to_vec();
+            new.sort_unstable();
+            new.dedup();
+            new.retain(|d| !played.contains_key(d));
+            if !new.is_empty() {
+                let moves: Vec<Action> = live.iter().map(|c| candidates[*c]).collect();
+                let worlds: Vec<Game> = new.iter().map(|d| pool[*d].clone()).collect();
+                let values = play_out(nets, cfg, v.seat, &moves, &worlds, None).unwrap();
+                for (k, d) in new.iter().enumerate() {
+                    let mut row = vec![0.0; candidates.len()];
+                    live.iter().zip(&values).for_each(|(c, v)| row[*c] = v[k]);
+                    played.insert(*d, row);
+                }
+            }
+            if last && i + 1 == stages.len() {
+                break;
+            }
+            live.retain(|c| *c == 0 || lead(&drawn[..*stage], &played, *c).0 >= cfg.min_lead);
+            if live.len() == 1 {
+                return candidates[0];
+            }
+        }
+        if last {
+            let mut best = (0, f64::NEG_INFINITY);
+            for c in live.iter().skip(1) {
+                let (mean, t) = lead(&drawn, &played, *c);
+                if mean >= cfg.min_lead && t >= cfg.min_t && mean > best.1 {
+                    best = (*c, mean);
+                }
+            }
+            return candidates[best.0];
+        }
+    }
+    candidates[0]
+}
+
+/// Mean lead of candidate `c` over the first in the deals `drawn`, and its t-statistic.
+/// A deal drawn k times is one deal of weight k, not k deals.
+fn lead(drawn: &[usize], played: &HashMap<usize, Vec<f64>>, c: usize) -> (f64, f64) {
+    let mut times: BTreeMap<usize, f64> = BTreeMap::new();
+    drawn.iter().for_each(|d| *times.entry(*d).or_default() += 1.0 / drawn.len() as f64);
+    let gain = |d: &usize| played[d][c] - played[d][0];
+    let mean: f64 = times.iter().map(|(d, w)| w * gain(d)).sum();
+    let squares: f64 = times.values().map(|w| w * w).sum();
+    if squares > 0.999 {
+        return (mean, 0.0); // one deal proves nothing
+    }
+    let var: f64 = times.iter().map(|(d, w)| w * (gain(d) - mean).powi(2)).sum::<f64>() / (1.0 - squares);
+    let se = (var * squares).sqrt();
+    (mean, if se > 0.0 { mean / se } else { f64::INFINITY })
 }

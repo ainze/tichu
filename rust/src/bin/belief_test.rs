@@ -3,6 +3,7 @@
 //!     belief_test check   --weights W --deals N
 //!     belief_test survive --weights W --deals N --per-deal K --worlds 256,1024,...
 //!     belief_test reprice --weights W --tuned T --deals N --worlds N --share S
+//!     belief_test agree   --weights W --deals N --per-deal K
 //!     belief_test rounds  --weights W --rounds FILE --per-deal K --worlds N
 //!
 //! Common: [--threads 8] [--seed 0] [--out FILE]. Every result is one line of JSON.
@@ -18,7 +19,7 @@ use tichu_service::net::Weights;
 use tichu_service::search::*;
 
 const MASTER: usize = 9;
-const SOFTNESS: [f64; 3] = [1.0, 0.5, 0.25];
+const LEVELS: [f64; 3] = [1.0, 0.5, 0.25];
 
 /// One seat's searched Decision in a finished round.
 struct Moment {
@@ -53,30 +54,18 @@ fn play_round(nets: &Nets, rng: &mut Rng) -> (Vec<Event>, Vec<Moment>) {
 fn follow(
     start: Game, mut act: impl FnMut(&View) -> Action, mut calls: impl FnMut(&View) -> bool,
 ) -> (Vec<Event>, Vec<Moment>) {
-    let mut asked = start.public.grand;
-    let mut round = Round::new(start);
-    let (mut log, mut moments) = (Vec::new(), Vec::new());
+    let mut table = Logged::new(start);
+    let mut moments = Vec::new();
     loop {
-        let (actor, in_window) = round.next_actor();
-        let v = round.game.view(actor);
+        let (actor, in_window) = table.round.next_actor();
+        let game = &table.round.game;
+        let v = game.view(actor);
         let action = act(&v);
-        let on_turn = v.public.pending == Pending::None && !v.public.is_bomb_window_seat(actor);
-        if !in_window && on_turn && is_searched(&v) {
-            moments.push(Moment { game: round.game.clone(), seat: actor, past: log.len(), action });
+        if !in_window && is_searched(&v) {
+            moments.push(Moment { game: game.clone(), seat: actor, past: table.log.len(), action });
         }
-        let before = round.game.public.clone();
-        let mut called = None;
-        if before.pending == Pending::None && action != Action::Pass && asked >> actor & 1 == 0 {
-            asked |= 1 << actor;
-            let call = calls(&round.game.view(actor));
-            round.game.public.tichu |= (call as u8) << actor;
-            called = Some(call);
-        }
-        if !in_window && on_turn {
-            log.push(Event { before, action, called });
-        }
-        if round.apply(action) {
-            return (log, moments);
+        if table.play(action, &mut calls) {
+            return (table.log, moments);
         }
     }
 }
@@ -185,7 +174,7 @@ fn truth_scores(m: &Moment, worlds: &[Game], lw: &[Vec<f64>], truth: &[f64]) -> 
         .filter(|c| *c == PHOENIX || *c == DRAGON || (*c < 52 && rank_of(*c) == 14)).collect();
     let n = worlds.len() as f64;
     let mut out = vec![format!("{:.5},{:.5}", count(&|_| 1.0 / n, &hidden), count(&|_| 1.0 / n, &high))];
-    for k in 0..SOFTNESS.len() {
+    for k in 0..LEVELS.len() {
         let all: Vec<f64> = lw.iter().map(|l| l[k]).collect();
         let top = all.iter().copied().fold(truth[k], f64::max);
         let mean = all.iter().map(|l| (l - top).exp()).sum::<f64>() / n;
@@ -260,6 +249,12 @@ fn main() {
                                 reprice(&nets, &log, m, other, counts[0], draws, &mut rng)));
                         }
                     }
+                    "agree" => {
+                        for _ in 0..per_deal.min(moments.len()) {
+                            let m = &moments[rng.below(moments.len())];
+                            lines.push(format!("{{\"deal\":{deal},{}}}", agree(&nets, &log, m, &mut rng)));
+                        }
+                    }
                     _ => panic!("unknown mode {mode}"),
                 }
                 let mut out = out.lock().unwrap();
@@ -287,7 +282,7 @@ fn check(nets: &Nets, log: &[Event], moments: &[Moment]) -> String {
             }
         }
         let known = world(&last.game.view(last.seat), last.game.hands);
-        let lw = log_weights(nets, &log[..last.past], last.seat, &[last.game.clone(), known], MASTER, &SOFTNESS);
+        let lw = log_weights(nets, &log[..last.past], last.seat, &[last.game.clone(), known], MASTER, &LEVELS);
         ruled_out = lw.iter().filter(|l| l[0] == f64::NEG_INFINITY).count();
         return format!("{{\"moves\":{moves},\"same\":{same},\"calls\":{calls},\"same_calls\":{same_calls},\
                         \"true_deal_ruled_out\":{ruled_out},\"lw_full\":{:.3},\"lw_known\":{:.3}}}", lw[0][0], lw[1][0]);
@@ -301,9 +296,9 @@ fn survive(nets: &Nets, log: &[Event], m: &Moment, counts: &[usize], rng: &mut R
     let past = &log[..m.past];
     let events = past.iter().filter(|e| e.before.current != m.seat).count();
     let start = Instant::now();
-    let lw = log_weights(nets, past, m.seat, &worlds, MASTER, &SOFTNESS);
+    let lw = log_weights(nets, past, m.seat, &worlds, MASTER, &LEVELS);
     let secs = start.elapsed().as_secs_f64();
-    let truth = log_weights(nets, past, m.seat, &[world(&v, m.game.hands)], MASTER, &SOFTNESS);
+    let truth = log_weights(nets, past, m.seat, &[world(&v, m.game.hands)], MASTER, &LEVELS);
     let rows: Vec<String> = counts.iter().map(|n| {
         format!("\"{n}\":[[{}]]", truth_scores(m, &worlds[..*n], &lw[..*n], &truth[0]).join("],["))
     }).collect();
@@ -311,29 +306,40 @@ fn survive(nets: &Nets, log: &[Event], m: &Moment, counts: &[usize], rng: &mut R
     format!("\"events\":{events},\"hidden\":{held},\"secs\":{secs:.3},{}", rows.join(","))
 }
 
+/// Which of the net's moves each search picks: in uniform deals, in 2,048 weighted ones
+/// twice, and in 256 weighted ones first with the first run's seed.
+fn agree(nets: &Nets, log: &[Event], m: &Moment, rng: &mut Rng) -> String {
+    let cfg = Config::default();
+    let v = m.game.view(m.seat);
+    let mut ranked = Vec::new();
+    nets.act(&v, MASTER, Some(&mut ranked));
+    let (one, two) = (rng.next(), rng.next());
+    let timed = |pick: &dyn Fn() -> Action| {
+        let start = Instant::now();
+        let at = pick();
+        let at = ranked.iter().position(|a| *a == at).unwrap();
+        format!("[{at},{:.4}]", start.elapsed().as_secs_f64())
+    };
+    let weighted = |pools: &[usize], seed| search_weighted(nets, &cfg, pools, &v, &ranked, &log[..m.past], seed);
+    format!("\"uniform\":{},\"full\":{},\"again\":{},\"steps\":{}",
+            timed(&|| search(nets, &cfg, &v, &ranked, one, None).unwrap()),
+            timed(&|| weighted(&[2048], one)), timed(&|| weighted(&[2048], two)),
+            timed(&|| weighted(&[256, 2048], one)))
+}
+
 /// What `other` gains over the move played: in the real hands, and the mean over a few
 /// uniform deals and over a few drawn by weight, per softness.
 fn reprice(nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, rng: &mut Rng) -> String {
     let v = m.game.view(m.seat);
     let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
-    let lw = log_weights(nets, &log[..m.past], m.seat, &worlds, MASTER, &SOFTNESS);
+    let lw = log_weights(nets, &log[..m.past], m.seat, &worlds, MASTER, &LEVELS);
     let mut played = vec![m.game.clone()];
     played.extend(worlds[..draws].iter().cloned());
     let mut sizes = Vec::new();
-    for k in 0..SOFTNESS.len() {
+    for k in 0..LEVELS.len() {
         let w = normalise(lw.iter().map(|l| l[k])).unwrap_or(vec![1.0 / n as f64; n]);
         sizes.push(format!("{:.1}", effective(&w)));
-        // Systematic draws: one random offset, evenly spaced.
-        let offset = rng.below(1 << 30) as f64 / (1u64 << 30) as f64;
-        let (mut at, mut sum) = (0, w[0]);
-        for d in 0..draws {
-            let target = (d as f64 + offset) / draws as f64;
-            while sum < target && at + 1 < n {
-                at += 1;
-                sum += w[at];
-            }
-            played.push(worlds[at].clone());
-        }
+        played.extend(draw(&w, draws, rng).into_iter().map(|d| worlds[d].clone()));
     }
     let values = play_out(nets, &Config { compressed: false, ..Config::default() }, m.seat, &[m.action, other], &played, None).unwrap();
     let gain: Vec<f64> = values[1].iter().zip(&values[0]).map(|(a, b)| a - b).collect();
