@@ -25,7 +25,6 @@ import json
 import os
 import pathlib
 import random
-import time
 
 import numpy as np
 
@@ -149,11 +148,6 @@ class ValueSearchAgent(Agent):
         self.deviations = 0
         self.gain_sum = 0.0
         self.playouts = 0
-        self.timed_out = False  # whether the last `act` ran out of time
-
-    def reseed(self, seed) -> None:
-        """Restart the world sampler, so one Decision's search can be repeated."""
-        self._rng = random.Random(seed)
 
     def should_call(self, private_state, kind: str) -> bool:
         should = getattr(self._policy, "should_call", None)
@@ -168,10 +162,7 @@ class ValueSearchAgent(Agent):
                 and not is_bomb_window_seat(private_state.public, private_state.player)
                 and len(legal_actions_for(private_state)) > 1)
 
-    def act(self, private_state, *, deadline: float | None = None):
-        """The move to play. A search still running at `deadline` (`time.time()`
-        seconds, checked between stages) is dropped for the policy's move."""
-        self.timed_out = False
+    def act(self, private_state):
         chosen = self._policy.act(private_state)
         if self._worlds <= 0 or not self.searches(private_state):
             return chosen
@@ -185,9 +176,6 @@ class ValueSearchAgent(Agent):
         columns = [np.zeros(0)] * len(candidates)
         done = 0
         for stage in self._stages:
-            if deadline is not None and time.time() >= deadline:
-                self.timed_out = True
-                return chosen
             block = self._play_out(
                 private_state, [candidates[c] for c in live], worlds[done:stage])
             for row, c in enumerate(live):

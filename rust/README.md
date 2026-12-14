@@ -1,7 +1,7 @@
 # tichu-service
 
 The bot service in Rust: the same `/act`, `/call`, `/health` and `/metrics` as
-`src/tichu_inference`, with all five Difficulties. Master and below play exactly what
+`src/tichu_inference`, with all five Difficulties. Medium, Hard and Master play what
 Python plays. Grandmaster runs the same Value Search (ADR-0049), but its imagined
 deals and its int8 net differ from PyTorch's, so it picks a different move now and then.
 
@@ -20,6 +20,8 @@ Needs a CPU with AVX2. A new featurizer, action space or net shape needs code he
 the service refuses weights with other version stamps.
 
 ## Build and run
+
+`scripts/deploy.py` builds and deploys this image ([docs/deploy.md](../docs/deploy.md)). By hand:
 
 ```bash
 docker build -f rust/Dockerfile --build-context models=data/export \

@@ -8,7 +8,8 @@
 //!   TICHU_REQUIRE_V7, _V8    1 = refuse states without the newer fields
 //!   PORT                     default 8000
 //!
-//! `tichu-service health` asks a running service for /health (the Docker health check).
+//! `tichu-service health` prints a running service's /health and fails if it is not
+//! healthy: the image holds nothing else that could ask.
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, StatusCode};
@@ -78,7 +79,8 @@ async fn main() -> Result<(), String> {
     let flag = |name: &str| matches!(var(name).as_deref(), Some("1" | "true"));
     let port = number("PORT", 8000.0)? as u16;
     if std::env::args().nth(1).as_deref() == Some("health") {
-        return is_healthy(port).map_err(|e| e.to_string());
+        println!("{}", ask_health(port).map_err(|e| e.to_string())?);
+        return Ok(());
     }
     let path = var("TICHU_WEIGHTS").unwrap_or("/app/weights.safetensors".into());
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -112,14 +114,17 @@ async fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn is_healthy(port: u16) -> std::io::Result<()> {
+fn ask_health(port: u16) -> std::io::Result<String> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    let mut head = [0; 12];
-    s.read_exact(&mut head)?;
-    if head.ends_with(b" 200") { Ok(()) } else { Err(std::io::Error::other("not healthy")) }
+    let mut answer = String::new();
+    s.read_to_string(&mut answer)?;
+    match answer.split_once("\r\n\r\n") {
+        Some((head, body)) if head.starts_with("HTTP/1.1 200") => Ok(body.to_string()),
+        _ => Err(std::io::Error::other("not healthy")),
+    }
 }
 
 async fn stop_signal() {

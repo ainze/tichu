@@ -12,7 +12,7 @@ the Nuxt backend `tichu_production` that calls it.
         deploy an existing image (promote / roll back) — no build
 
 The image is code (HEAD) + weights (an export dir OUTSIDE the repo, passed as a
-BuildKit named context exactly like docker/build.ps1). Tags are
+BuildKit named context see rust/Dockerfile). Tags are
 `yyyyMMdd-<sha>-<model>`; the VM pins exact tags, there is no :latest.
 
 One-time setup (ssh alias, AWS SSO, ECR helper, VM .env) is in docs/deploy.md.
@@ -40,8 +40,7 @@ SERVICE = "tichu-inference"
 TAG_KEY = "TICHU_INFERENCE_TAG"
 # The weights live in the MAIN checkout's data/, not in a worktree.
 DEFAULT_EXPORT_ROOT = Path(r"C:\workbench\tichu\data\export")
-# policy.pt + the 3 standalone nets, flattened into /app/models/ by the
-# Dockerfile; configs/serve_docker.yaml points at exactly these names.
+# policy.pt + the 3 standalone nets; rust/Dockerfile turns them into one file.
 REQUIRED_WEIGHTS = ("policy.pt", "schupfen.pt", "tichu_call.pt", "grand_tichu_call.pt")
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 
@@ -127,7 +126,7 @@ def preflight_model(export_root: Path, model: str) -> None:
         fail(f"No export dir '{model_dir}'.\nAvailable under {export_root}:\n  " + "\n  ".join(available or ["(none)"]))
     missing = [f for f in REQUIRED_WEIGHTS if not (model_dir / f).is_file()]
     if missing:
-        fail(f"'{model_dir}' is missing {', '.join(missing)} — configs/serve_docker.yaml needs all of {', '.join(REQUIRED_WEIGHTS)}.")
+        fail(f"'{model_dir}' is missing {', '.join(missing)} — rust/Dockerfile needs all of {', '.join(REQUIRED_WEIGHTS)}.")
 
 
 def new_tag(model: str) -> str:
@@ -145,9 +144,15 @@ def assert_tag_in_ecr(tag: str) -> None:
         fail(f"Image {IMAGE}:{tag} not found in ECR:\n{err}")
 
 
+def check_vm_cpu() -> None:
+    # The Rust service stops at startup on a CPU without AVX2 (ADR-0049).
+    ok, _, err = capture(["ssh", SSH_HOST, "grep -qw avx2 /proc/cpuinfo"], allow_failure=True)
+    if not ok:
+        fail(f"The VM's CPU has no AVX2, which the service needs (or ssh {SSH_HOST} failed):\n{err}")
+
+
 def report_vm_disk() -> None:
-    # The VM's disk is small and every pulled image (torch included) lands on
-    # it. Report only — shown before the build, so Ctrl+C is still cheap.
+    # The VM's disk is small and every pulled image lands on it. Report only — shown before the build, so Ctrl+C is still cheap.
     ok, out, err = capture(
         ["ssh", SSH_HOST, "df -P -k \"$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /)\" | tail -n 1"],
         allow_failure=True,
@@ -198,7 +203,6 @@ def main() -> None:
     src.add_argument("--tag", help="existing ECR tag to deploy (promote / roll back, no build)")
     p.add_argument("--export-root", type=Path, default=DEFAULT_EXPORT_ROOT, help=f"default {DEFAULT_EXPORT_ROOT}")
     p.add_argument("--deploy", action="store_true", help="deploy after the build without the menu")
-    p.add_argument("--torch-version", default="2.11.0")
     args = p.parse_args()
 
     if args.tag and not TAG_RE.match(args.tag):
@@ -232,6 +236,8 @@ def main() -> None:
         typed = ask(f"\nProduction deploy. Retype the tag to confirm ({tag}): ")
         if typed != tag:
             fail("Tag did not match — nothing built or deployed.")
+        if build:
+            check_vm_cpu()
         report_vm_disk()
 
     print(
@@ -248,12 +254,11 @@ def main() -> None:
         run([
             "docker", "buildx", "build", "--pull", "--push",
             "--platform", PLATFORM,
-            "-f", str(ROOT / "docker" / "Dockerfile"),
+            "-f", str(ROOT / "rust" / "Dockerfile"),
             "--build-context", f"models={args.export_root}",
             "--build-arg", f"MODEL={args.model}",
-            "--build-arg", f"TORCH_VERSION={args.torch_version}",
             "-t", f"{REGISTRY}/{IMAGE}:{tag}",
-            str(ROOT),
+            str(ROOT / "rust"),
         ])
         print(f"\n✔ Pushed {IMAGE}:{tag}")
 

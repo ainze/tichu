@@ -170,7 +170,7 @@ A standalone small network for a single call Decision (Tichu Call, Grand-Tichu C
 _Avoid_: call head.
 
 **Difficulty**:
-The wire-level enum exposed by the inference service: `"easy" | "medium" | "hard" | "master"`, plus the optional `"grandmaster"` (the Policy plus search, [ADR-0049](docs/adr/0049-grandmaster-searches-plays-in-a-worker-process.md)). Each value maps to a specific Agent via the Difficulty Spec. See [ADR-0003](docs/adr/0003-easy-difficulty-is-a-baseline.md).
+The wire-level enum exposed by the inference service: `"easy" | "medium" | "hard" | "master"`, plus `"grandmaster"` (the Policy plus search, Rust service only, [ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md)). Each value maps to a specific Agent via the Difficulty Spec. See [ADR-0003](docs/adr/0003-easy-difficulty-is-a-baseline.md).
 _Avoid_: level, mode, tier.
 
 **Difficulty Spec**:

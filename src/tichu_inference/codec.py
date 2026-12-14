@@ -3,7 +3,7 @@
 The HTTP `POST /act` body uses exactly this shape:
   {
     "private_state": { ... private_state_to_json output ... },
-    "difficulty": "easy" | "medium" | "hard" | "master" | "grandmaster"
+    "difficulty": "easy" | "medium" | "hard" | "master"
   }
 
 The response:

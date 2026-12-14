@@ -363,10 +363,3 @@ def test_stages_stop_when_nothing_leads(monkeypatch):
     agent, ps = _scripted([[0] * 8, [5] * 8, [-9] * 8], monkeypatch, worlds=8, stages=(4, 8))
     assert agent.act(ps) == agent.cands[0]
     assert len(agent.asked) == 1 and agent.deviations == 0 and agent.decisions == 1
-
-
-def test_deadline_falls_back_to_the_policy(monkeypatch):
-    agent, ps = _scripted([[0] * 8, [99] * 8, [0] * 8], monkeypatch, worlds=8)
-    assert agent.act(ps, deadline=0.0) == agent.cands[0]
-    assert agent.timed_out and agent.asked == []
-    assert agent.act(ps) == agent.cands[1] and not agent.timed_out
