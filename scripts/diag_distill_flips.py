@@ -53,7 +53,7 @@ def _shard(task):
                         state_observer=lambda s, g, a: seen.append((s, g, a)))
         return seen
 
-    rounds = run_lockstep(base, [lambda p=p: record(p)
+    rounds = run_lockstep((base,), [lambda p=p: record(p)
                                  for p in generate_full_position_pool(seed, deals)], concurrency=64)
     rows, jobs, n_open = [], [], 0
     for d, seen in enumerate(rounds):
@@ -74,7 +74,7 @@ def _shard(task):
             for world in (gs, sample_uniform_world(view, rng)):
                 for act in (chosen, other):
                     jobs.append(lambda w=world, a=act, k=asked, s=seat: _outcome(base, w, a, k, s))
-    v = np.asarray(run_lockstep(base, jobs, concurrency=64)).reshape(-1, 4)
+    v = np.asarray(run_lockstep((base,), jobs, concurrency=64)).reshape(-1, 4)
     return np.asarray(rows), np.stack([v[:, 1] - v[:, 0], v[:, 3] - v[:, 2]], 1), n_open
 
 

@@ -42,11 +42,11 @@ def pool_result(out_dir: Path) -> dict:
     rng = np.random.default_rng(0)
     mean, lo, hi = _bootstrap_ci(totals, 2000, rng, paired=True)
     bmean, blo, bhi = _bootstrap_ci(bonuses, 2000, rng, paired=True)
-    stats = {"decisions": 0, "deviations": 0, "gain_sum": 0.0}
+    stats = {"decisions": 0, "deviations": 0, "gain_sum": 0.0, "playouts": 0}
     for f in (out_dir / "stats").glob("stats_*.json"):
         s = json.loads(f.read_text())
         for k in stats:
-            stats[k] += s[k]
+            stats[k] += s.get(k, 0)
     return {
         "deals": int(len(totals) // 2), "mean": mean, "ci": [lo, hi],
         "call_bonus_mean": bmean, "call_bonus_ci": [blo, bhi],
@@ -78,6 +78,12 @@ def main(argv=None) -> int:
     p.add_argument("--sampler", default="legacy", choices=("legacy", "uniform", "partial", "oracle"),
                    help="world source: legacy (biased), uniform (fair deal + hard facts), "
                         "oracle (the true deal; a cheating ceiling, 1 world)")
+    p.add_argument("--concurrency", type=int, default=64,
+                   help="play-outs batched together within one search (1 = one by one)")
+    p.add_argument("--stages", type=int, nargs="+", default=None,
+                   help="drop trailing alternatives after these world counts, e.g. 4 8 16")
+    p.add_argument("--compressed", action="store_true",
+                   help="play the worlds out with the int8 copy of the policy net")
     args = p.parse_args(argv)
 
     from tichu_eval.full_position_pool import load_full_position_pool
@@ -106,6 +112,7 @@ def main(argv=None) -> int:
             value_path=None if depth is None else args.value,
             worlds=args.worlds, top_k=args.top_k, depth=depth,
             delta_threshold=args.delta, t_threshold=args.t, mix_tau=args.tau, seed=k, sampler=args.sampler,
+            concurrency=args.concurrency, stages=args.stages, compressed=args.compressed,
             stats_dir=str(out_dir / "stats"))
         max_chunk = max(1, len(positions) // (args.workers * 3))
         totals, bonuses = collect_pair_deltas(

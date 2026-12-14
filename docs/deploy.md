@@ -15,9 +15,9 @@ python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter1216
 - **The image is code + weights.** Code is `HEAD` (a dirty tree is refused;
   a branch other than `main` or behind `origin/main` asks first). Weights are
   an export dir under `C:\workbench\tichu\data\export` (override with
-  `--export-root`), passed as a BuildKit named context like `docker/build.ps1`.
+  `--export-root`), passed as a BuildKit named context.
   The dir must hold `policy.pt`, `schupfen.pt`, `tichu_call.pt` and
-  `grand_tichu_call.pt` — the names `configs/serve_docker.yaml` loads.
+  `grand_tichu_call.pt`.
 - **Tags** are `yyyyMMdd-<git short sha>-<model>`. No `:latest`; the VM pins exact tags.
 - Built for `linux/amd64` with `docker buildx build --push`.
 - **Every question comes first** (branch warning, deploy menu, retyping the
@@ -31,6 +31,15 @@ python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter1216
   `requires_v7` / `requires_v8`. A model that needs a newer featurizer than
   tichu-nuxt sends answers `/act` with 400s, and the backend then falls back
   to the rule bot. Healthy is not enough; compare these before and after.
+- **Grandmaster** (ADR-0049): watch `tichu_search_total` (timeouts and errors
+  serve Master's move) and `tichu_search_latency_p95_ms` on `/metrics` after a
+  deploy. The website offers the level only when an admin switches it on.
+- **The image is the Rust service** (`rust/`) and holds one binary: no shell, no
+  Python. Ask it for its health with
+  `docker compose exec tichu-inference /tichu-service health`. Before the first
+  deploy, check that the `tichu-inference` block in `~/usolan/docker-compose.yml`
+  has no `command:` or `healthcheck:` written for the Python image. The server
+  needs a CPU with AVX2; the script checks that before it builds.
 
 ## One-time setup
 

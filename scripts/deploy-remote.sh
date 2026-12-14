@@ -51,7 +51,9 @@ echo "@@PREVIOUS_TAG=${OLD_TAG}"
 # `</dev/null` is load-bearing: this script arrives on stdin (`bash -s`), and
 # `docker compose exec` reads stdin, so without it the first health() call
 # swallowed the rest of the script and bash exited 0 having changed nothing.
+# The Rust image has only its own binary; images from before ADR-0049 have Python.
 health() {
+  "${DC[@]}" exec -T "$SERVICE" /tichu-service health 2>/dev/null </dev/null && return
   "${DC[@]}" exec -T "$SERVICE" python -c \
     "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read().decode())" \
     2>/dev/null </dev/null
@@ -82,7 +84,6 @@ fi
 echo "==> Restarting ${SERVICE} only"
 "${DC[@]}" up -d --no-deps "$SERVICE" </dev/null
 
-# Model load takes a few seconds; the image's own healthcheck allows 20s start.
 echo "==> Waiting for ${SERVICE} /health (up to 90s)"
 for _ in $(seq 1 45); do
   if BODY="$(health)" && printf '%s' "$BODY" | grep -q '"ok"'; then

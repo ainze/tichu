@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+# The bot service in Rust. Same web API as docker/Dockerfile (Python).
+#
+#   docker build -f rust/Dockerfile --build-context models=<export-root> \
+#       --build-arg MODEL=<export dir name> -t tichu-service-rust rust
+
+FROM rust:1-slim AS build
+WORKDIR /build
+# Static, so the final image needs nothing but the binary.
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+ENV CARGO_PROFILE_RELEASE_STRIP=true
+RUN cargo build --release --target x86_64-unknown-linux-gnu --bin tichu-service
+
+# The exported nets are TorchScript; this stage writes their weights as safetensors.
+FROM python:3.13-slim AS weights
+RUN pip install --no-cache-dir torch==2.11.0 numpy \
+    --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+COPY export_weights.py /
+ARG MODEL
+COPY --from=models ${MODEL}/ /model/
+RUN python /export_weights.py /model /weights.safetensors
+
+FROM scratch
+COPY --from=build /build/target/x86_64-unknown-linux-gnu/release/tichu-service /tichu-service
+COPY --from=weights /weights.safetensors /app/weights.safetensors
+ARG MODEL
+ENV TICHU_MODEL_ID=${MODEL}
+USER 10001
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 CMD ["/tichu-service", "health"]
+CMD ["/tichu-service"]
