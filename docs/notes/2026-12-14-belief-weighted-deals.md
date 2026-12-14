@@ -156,3 +156,30 @@ Share kept = (uniform - set) / (uniform - weighted), in points per changed move.
 - Pick the smallest set that keeps at least 2/3 on the even deals. Go on to a trained net
   if it keeps at least 2/3 on the odd deals too and at most halves the uniform error there.
 - If only set 4 or none does: ranges lose too much; a net would have to predict whole hands.
+
+**First run (20,530 moves, seed 4): not settled, wrong reference.** Points per changed move;
+error against the real hands (-5.9 [-7.9, -4.1]):
+
+| Deals | Price | Error | Share kept | Even / odd deals |
+|---|---|---|---|---|
+| Uniform | +4.4 | +10.3 | | |
+| Weighted as in the match | +2.0 | +7.9 | 1 | |
+| Set 0 (control) | +4.7 | +10.6 | -0.10 | |
+| Set 1 | +3.7 | +9.6 | 0.31 [-0.06, 0.63] | 0.30 / 0.32 |
+| Set 2 | +3.2 | +9.1 | 0.51 [0.17, 0.87] | 0.72 / 0.39 |
+| Set 3 | +2.6 | +8.5 | 0.76 [0.44, 1.14] | 0.91 / 0.68 |
+| Set 4 | +2.2 | +8.2 | 0.90 [0.59, 1.29] | 1.34 / 0.65 |
+
+By the registered rule this fails: set 2 is picked on the even deals and keeps 39% on the
+odd ones; nothing halves the uniform error, the weighted deals included.
+
+The softening to 32 effective deals, which the match uses too, gives up most of the gain of
+Test 2a: the error falls by 2.4 points, not by the 6.3 at plain softness 0.5. So the match
+tests a weaker version than Test 2a did, and the gain here is too small to divide up.
+
+**Second run (registered before it ran).** The same on fresh deals (seed 6), with the sets
+dealt from deals drawn at plain softness 0.5, however few count: each such deal is dealt
+again within its ranges, so few distinct deals are no problem here. Shares are against that
+weighing. The softened weighing is priced alongside, to confirm the point above. Same rule:
+smallest set with at least 2/3 on the even deals, confirmed on the odd deals, and at most
+half of the uniform error there.

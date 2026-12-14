@@ -449,8 +449,8 @@ fn redeal(v: &View, start: &Game, set: usize, swaps: usize, rng: &mut Rng) -> Ga
 }
 
 /// What `other` gains over the move played: in the real hands, in uniform deals, in deals
-/// drawn by weight as `search_weighted` draws them, and in those deals dealt again within
-/// each set of ranges. `stay`: share of the hidden cards that kept their seat.
+/// drawn by weight as `search_weighted` draws them, in deals drawn at softness 0.5 however
+/// few count, and in the latter dealt again within each set of ranges. `stay`: share of the hidden cards that kept their seat.
 #[allow(clippy::too_many_arguments)]
 fn price_ranges(
     nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, swaps: usize,
@@ -459,9 +459,11 @@ fn price_ranges(
     let v = m.game.view(m.seat);
     let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
     let weights = Weigher::new(nets, &log[..m.past], m.seat, MASTER).weigh(&worlds);
-    let drawn = draw(&soften(&weights), draws, rng);
+    let strong = normalise(weights.iter().map(|l| SOFTNESS[0] * l)).unwrap_or(vec![1.0 / n as f64; n]);
+    let drawn = draw(&strong, draws, rng);
     let mut played = vec![m.game.clone()];
     played.extend(worlds[..draws].iter().cloned());
+    played.extend(draw(&soften(&weights), draws, rng).into_iter().map(|d| worlds[d].clone()));
     played.extend(drawn.iter().map(|d| worlds[*d].clone()));
     let mut stay = Vec::new();
     for set in 0..RANGE_SETS {
