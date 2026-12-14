@@ -79,7 +79,7 @@ The full net takes 0.5 to 1.1 ms per Decision on a CPU thread, in any language. 
 | Rust engine inside today's workers | ~3.5 s | ~90 s | ~540 s | ~1.4x |
 | **One Rust process, nets in GPU batches** | 1.9–2.7 s | 20–40 s | 260–390 s | **2x–3x** |
 
-These are estimates from the measured parts. The last row assumes a rollout of 0.7 to 1.2 s and the same update and save times as now. Phases 3 and 4 measure it for real before anything is switched over. 10,000 iterations would take 6 to 8.5 hours instead of 17.
+These are estimates from the measured parts. The last row assumes a rollout of 0.7 to 1.2 s the same update and save times as now, and most of the batch building gone because Rust delivers the rows already stacked. Phases 3 and 4 measure it for real before anything is switched over. 10,000 iterations would take 6 to 8.5 hours instead of 17.
 
 Other gains:
 
@@ -129,24 +129,38 @@ Days are working days of building, checking and your reviews. For scale: the Rus
 |---|---|---|---|
 | 0. Python fixes | Batched Tichu calls, one Feature Vector per Decision | 0.5–1 | rollout faster, same choices in tests |
 | 1. Foundation | Three crates, Python module, version check, CI on Windows and Linux | 1–2 | the module builds and loads on desktop, job server and CI |
-| 2. Parity | Corpus replay and the 360 engine tests run against Rust | 2–3 | zero unexplained differences |
+| 2. Parity | Corpus Rounds and past rule bugs replayed in both engines | 2–3 | zero unexplained differences |
 | 3. Eval and gate | Matches in one process on the GPU | 2–3 | same verdicts as Python, and at least 3x faster |
 | 4. Co-train rollout | `rollout_engine: rust` option | 3–5, plus ~2 days of runs | the A/B below, and at least 1.7x faster windows |
 | 5. Corpus and BC data | Replay and materialising in Rust | 3–5 | sample rows identical to Python's |
 | 6. Retire the Python engine | One engine | 4–8 | your decision, after a full co-train on Rust |
 
 - **Phases 0 to 4** are 8.5 to 14 days and give the speed.
+- **Phase 1** waits for the open Rust work (belief-weighted deals, the ranges check) to land, because moving files into three crates would conflict with it.
 - **Phase 5** is best done together with the next Featurizer version, when the data has to be rebuilt anyway.
 - **Phase 6** is the widest change: 61 other source files, 31 scripts and 101 test files import the Python engine. Many belong to experiments that were stopped (piKL, pMCPA, vine, forced-action probes). I recommend deleting those and keeping them under a git tag, not porting them.
 
 Phases 3 and 4 are where the plan can fail on speed. If phase 3 misses its bar, stop there: the parity tools and CI are still useful.
 
+### What happens to each package
+
+| Package | After phase 4 | After phase 6 |
+|---|---|---|
+| `tichu_engine` | Reference, and used by everything not yet moved | Gone |
+| `tichu_training` | Co-train rollout on Rust; Featurizer and Action Space still double | Nets, PPO, BC, configs. Rules, Featurizer and Action Space come from Rust |
+| `tichu_eval` | Gate and matches on Rust | Statistics and reports |
+| `tichu_inference` | Python service and `MLAgent` still there, to compare with | Gone; the Rust service serves |
+| `tichu_ml` | Unchanged | Gone; the Easy bot is already in Rust |
+| `tichu_export` | Unchanged | Stays; also writes the weights for the Rust service |
+
+The frozen v5 and v7 Featurizers and the Belief Model code go with the Python engine, unless we still need them by then.
+
 ## Parity checks
 
 1. **Recorded self-play.** The existing `trace_check`, on at least 5 million steps, from random play and from the current champion. It compares legal moves, Action Indexes, Feature Vectors, masks, scores and every field of the GameState.
-2. **Real games.** Replay 1 million Rounds of the BSW Corpus in both engines. Compare which Rounds are accepted (99.2% today), final scores, legal moves and Feature Vectors.
+2. **Real games.** Replay 1 million Rounds of the BSW Corpus in both engines. Python's lenient replay picks the actions and records them; Rust replays the recording. Compare final scores, legal moves and Feature Vectors at every step. The lenient replay itself is ported in phase 5.
 3. **Illegal moves.** Feed both engines wrong actions and check that both refuse. Today the Rust engine assumes a legal action.
-4. **Engine tests.** Run the 360 existing tests against Rust through the one-Round interface.
+4. **Engine tests.** The 360 existing tests use the Python engine's classes, which the Rust module does not copy. Phase 2 turns the cases for each rule fix since May into recorded Rounds that both engines must replay. The other tests move to Rust in phase 6.
 5. **Answers.** Give both sides the same logits. The chosen action, the call and the sampled log-probability must match.
 
 Every check must report zero differences, or a written reason for each. Checks 1 and 3 to 5 run in CI on a small sample. The full set runs before each switchover and after each rule change.
@@ -159,7 +173,7 @@ Torch does not give bit-identical results across processes, and the two rollouts
 
 - **Eval and gate:** play the same 20,000 deals with both, greedy. The mean margins must agree within 0.5 points a Round. Then run both gates side by side for 10 windows and compare the verdicts.
 - **Rollout:** 20,000 Rounds from each with the same weights. Compare reward, number of Decisions per kind, call rates, bomb rates, entropy and critic error, each within its confidence interval.
-- **Co-train:** resume the same snapshot twice, once per engine, for 2,000 iterations. Play the two results against each other on 40,000 held-out deals. Accept Rust if the lower end of the 95% interval is above −1.5 points a Round. One run each also carries run-to-run noise, so a near miss means repeating it, not arguing about it.
+- **Co-train:** resume the same snapshot twice, once per engine, for 2,000 iterations. Play the two results against each other on 80,000 held-out deals. Accept Rust if the lower end of the 95% interval is above −1.5 points a Round. Past matches of 20,000 deals had intervals of ±1.3 to ±2.2, so 80,000 should give about ±0.6 to ±1.1, enough for an equal result to pass. One run each also carries run-to-run noise, so a near miss means repeating it, not arguing about it.
 - **Serving:** the service already runs on this engine. After the crates are split, its existing answer check must still show zero differences.
 
 The old path stays available behind the config option until phase 6.

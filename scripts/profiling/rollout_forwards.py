@@ -1,4 +1,4 @@
-"""Net time of one GPU worker chunk by caller; and the featurize calls that are repeats."""
+"""Net time of one GPU worker chunk by Decision kind."""
 import time, yaml, torch, collections
 torch.set_num_threads(1)
 cfg=yaml.safe_load(open(r"C:\workbench\tichu\configs\cotrain_v8_rulesfix.yaml"))
