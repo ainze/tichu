@@ -81,6 +81,80 @@ fn follow(
     }
 }
 
+/// A recorded human round (`parity/human_rounds.py`). None when the log does not fit
+/// the rules here, as when a bomb came after a step the log leaves out.
+fn read_round(line: &str) -> Option<(Vec<Event>, Vec<Moment>)> {
+    let r: serde_json::Value = serde_json::from_str(line).unwrap();
+    let int = |v: &serde_json::Value| v.as_i64().unwrap();
+    let hands = [0, 1, 2, 3].map(|s| int(&r["hands"][s]) as Cards);
+    let scores = [0, 1].map(|t| int(&r["scores"][t]) as i32);
+    let mut start = Game::at_schupfen(hands, scores, int(&r["grand"]) as u8);
+    start.public.tichu = int(&r["tichu"]) as u8;
+    let mut round = Round::new(start);
+    let mut played = 0u8;
+    let (mut log, mut moments) = (Vec::new(), Vec::new());
+    for step in r["steps"].as_array().unwrap() {
+        let (seat, code) = (int(&step[0]) as u8, step[1].as_str().unwrap());
+        if code == "T" {
+            round.game.public.tichu |= 1 << seat;
+            continue;
+        }
+        let action = decode(code, seat);
+        let bomb = matches!(action, Action::Bomb(..));
+        // The log does not say who declined a Bomb Window.
+        while round.next_actor().1 && !(bomb && round.next_actor().0 == seat) {
+            if round.apply(Action::Pass) {
+                return None;
+            }
+        }
+        if round.next_actor().0 != seat {
+            return None;
+        }
+        let v = round.game.view(seat);
+        let on_turn = v.public.pending == Pending::None && !bomb;
+        if on_turn && !v.public.is_bomb_window_seat(seat) {
+            if is_searched(&v) {
+                moments.push(Moment { game: round.game.clone(), seat, past: log.len(), action });
+            }
+            let mut before = round.game.public.clone();
+            let mut called = None;
+            if action != Action::Pass && (played | before.grand) >> seat & 1 == 0 {
+                // The bot answers the Tichu question with its move already chosen.
+                called = Some(before.tichu >> seat & 1 == 1);
+                before.tichu &= !(1 << seat);
+            }
+            log.push(Event { before, action, called });
+        }
+        if v.public.pending == Pending::None && action != Action::Pass {
+            played |= 1 << seat;
+        }
+        if round.apply(action) {
+            return Some((log, moments));
+        }
+    }
+    None
+}
+
+/// The 14 bytes of `parity/trace.py`, in hex.
+fn decode(hex: &str, seat: u8) -> Action {
+    const KINDS: [Kind; 8] = [
+        Kind::Single, Kind::Pair, Kind::Triple, Kind::FullHouse,
+        Kind::PairStep, Kind::Straight, Kind::FourBomb, Kind::StraightFlush,
+    ];
+    let b: Vec<u8> = (0..14).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+    match b[0] {
+        8 => Action::Pass,
+        9 => Action::Wish(b[1]),
+        10 => Action::Dragon(b[1]),
+        11 => Action::Schupfen([b[1], b[2], b[3]]),
+        k => {
+            let cards = u64::from_le_bytes(b[6..14].try_into().unwrap());
+            let c = Combo { kind: KINDS[k as usize], rank: b[1], len: b[2], aux: b[3], cards };
+            if b[4] == 1 { Action::Bomb(seat, c) } else { Action::Play(c) }
+        }
+    }
+}
+
 struct Args(Vec<String>);
 impl Args {
     fn get(&self, name: &str) -> Option<String> {
@@ -131,7 +205,10 @@ fn main() {
     let mode = args.0.get(1).cloned().unwrap_or_default();
     let nets = args.nets("--weights");
     let tuned = args.get("--tuned").map(|_| args.nets("--tuned"));
-    let (n, seed) = (args.num("--deals", 100), args.num("--seed", 0) as u64);
+    let human: Option<Vec<String>> = args.get("--rounds")
+        .map(|p| std::fs::read_to_string(p).unwrap().lines().map(String::from).collect());
+    let n = human.as_ref().map_or(args.num("--deals", 100), |h| h.len());
+    let seed = args.num("--seed", 0) as u64;
     let per_deal = args.num("--per-deal", 4);
     let counts: Vec<usize> = args.get("--worlds").unwrap_or("256".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
@@ -151,11 +228,20 @@ fn main() {
                     break;
                 }
                 let mut rng = Rng((seed << 32) + deal as u64);
-                let (log, moments) = play_round(&nets, &mut rng);
+                let (log, moments) = match &human {
+                    None => play_round(&nets, &mut rng),
+                    Some(rounds) => match read_round(&rounds[deal]) {
+                        Some(r) => r,
+                        None => {
+                            eprintln!("round {deal} left out");
+                            continue;
+                        }
+                    },
+                };
                 let mut lines = Vec::new();
                 match mode.as_str() {
                     "check" => lines.push(check(&nets, &log, &moments)),
-                    "survive" => {
+                    "survive" | "rounds" => {
                         for _ in 0..per_deal.min(moments.len()) {
                             let m = &moments[rng.below(moments.len())];
                             lines.push(format!("{{\"deal\":{deal},{}}}",
