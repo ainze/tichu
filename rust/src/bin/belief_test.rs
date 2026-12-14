@@ -3,6 +3,7 @@
 //!     belief_test check   --weights W --deals N
 //!     belief_test survive --weights W --deals N --per-deal K --worlds 256,1024,...
 //!     belief_test reprice --weights W --tuned T --deals N --worlds N --share S
+//!     belief_test ranges  --weights W --tuned T --deals N --worlds N --share S
 //!     belief_test agree   --weights W --deals N --per-deal K
 //!     belief_test rounds  --weights W --rounds FILE --per-deal K --worlds N
 //!
@@ -202,6 +203,7 @@ fn main() {
     let counts: Vec<usize> = args.get("--worlds").unwrap_or("256".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
     let draws = args.num("--draws", 4);
+    let swaps = args.num("--swaps", 3000);
     let share = args.num("--share", 100) as u64;
     let next = AtomicUsize::new(0);
     let file = args.get("--out").map(|p| std::fs::File::create(p).unwrap());
@@ -247,6 +249,18 @@ fn main() {
                             }
                             lines.push(format!("{{\"deal\":{deal},{}}}",
                                 reprice(&nets, &log, m, other, counts[0], draws, &mut rng)));
+                        }
+                    }
+                    "ranges" => {
+                        let tuned = tuned.as_ref().expect("--tuned");
+                        for m in &moments {
+                            let v = m.game.view(m.seat);
+                            let other = tuned.act(&v, MASTER, None).unwrap();
+                            if other == m.action || rng.next() % 100 >= share {
+                                continue;
+                            }
+                            lines.push(format!("{{\"deal\":{deal},{}}}",
+                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &mut rng)));
                         }
                     }
                     "agree" => {
@@ -348,4 +362,124 @@ fn reprice(nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draw
     let kind = if m.action == Action::Pass { 1 } else if other == Action::Pass { 2 } else { 0 };
     format!("\"events\":{},\"kind\":{kind},\"real\":{},\"drawn\":[{}],\"effective\":[{}]",
             m.past, gain[0], means.join(","), sizes.join(","))
+}
+
+const RANGE_SETS: usize = 5;
+
+/// The ranges of a hand, one number. Each set holds the one before:
+/// 0 nothing; 1 aces, Dragon, Phoenix, Mahjong, Dog; 2 holds a bomb; 3 longest straight
+/// (none, 5-6, 7+) and single cards up to the 10 (0 to 4+); 4 kings, queens, ranks held
+/// at least twice and at least three times.
+fn ranges(set: usize, hand: Cards) -> u64 {
+    let n = |r: u8| of_rank(hand, r).count_ones() as u64;
+    let mut key = 1;
+    let mut add = |x: u64| key = key * 16 + x;
+    if set >= 1 {
+        add(n(14));
+        add(hand >> 52);
+    }
+    if set >= 2 {
+        add((bomb_count(hand) > 0) as u64);
+    }
+    if set >= 3 {
+        let (mut run, mut longest) = (hand >> MAHJONG & 1, 0);
+        for r in 2..=14 {
+            run = if n(r) > 0 { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        add(if longest < 5 { 0 } else if longest < 7 { 1 } else { 2 });
+        add((2..=10).filter(|r| n(*r) == 1).count().min(4) as u64);
+    }
+    if set >= 4 {
+        add(n(13));
+        add(n(12));
+        add((2..=14).filter(|r| n(*r) >= 2).count() as u64);
+        add((2..=14).filter(|r| n(*r) >= 3).count() as u64);
+    }
+    key
+}
+
+/// A random deal with the ranges of `start` in all three hands: random exchanges of 1 to
+/// 3 cards between two hidden hands, taken when the ranges and the hard facts still hold.
+/// Every exchange is as likely as its reverse, so all such deals end up equally likely.
+fn redeal(v: &View, start: &Game, set: usize, swaps: usize, rng: &mut Rng) -> Game {
+    let p = v.public;
+    let mut fixed = [0; 4];
+    let mut void = [0; 4];
+    for o in 1..4 {
+        let s = (v.seat as usize + o) % 4;
+        let card = v.given[o - 1];
+        if card != NO_CARD {
+            fixed[s] |= 1 << card & start.hands[s];
+        }
+        void[s] = (2..=14u8).filter(|r| p.history.wish_void[s] >> (r - 2) & 1 == 1)
+            .fold(0, |m, r| m | of_rank(ALL_CARDS, r));
+    }
+    let mut hands = start.hands;
+    let mut keys = hands.map(|h| ranges(set, h));
+    let pick = |mut from: Cards, n: usize, rng: &mut Rng| {
+        let mut out = 0;
+        for _ in 0..n {
+            let c = iter(from).nth(rng.below(from.count_ones() as usize)).unwrap();
+            out |= 1 << c;
+            from &= !(1 << c);
+        }
+        out
+    };
+    for _ in 0..swaps {
+        let a = 1 + rng.below(3);
+        let b = 1 + (a + rng.below(2)) % 3;
+        let (a, b) = ((v.seat as usize + a) % 4, (v.seat as usize + b) % 4);
+        let n = 1 + rng.below(3);
+        let (from_a, from_b) = (hands[a] & !fixed[a], hands[b] & !fixed[b]);
+        if from_a.count_ones().min(from_b.count_ones()) < n as u32 {
+            continue;
+        }
+        let (x, y) = (pick(from_a, n, rng), pick(from_b, n, rng));
+        let (new_a, new_b) = (hands[a] & !x | y, hands[b] & !y | x);
+        if y & void[a] != 0 || x & void[b] != 0
+            || ranges(set, new_a) != keys[a] || ranges(set, new_b) != keys[b] {
+            continue;
+        }
+        (hands[a], hands[b]) = (new_a, new_b);
+    }
+    keys = hands.map(|h| ranges(set, h));
+    debug_assert!(keys == start.hands.map(|h| ranges(set, h)));
+    world(v, hands)
+}
+
+/// What `other` gains over the move played: in the real hands, in uniform deals, in deals
+/// drawn by weight as `search_weighted` draws them, and in those deals dealt again within
+/// each set of ranges. `stay`: share of the hidden cards that kept their seat.
+#[allow(clippy::too_many_arguments)]
+fn price_ranges(
+    nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, swaps: usize,
+    rng: &mut Rng,
+) -> String {
+    let v = m.game.view(m.seat);
+    let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
+    let weights = Weigher::new(nets, &log[..m.past], m.seat, MASTER).weigh(&worlds);
+    let drawn = draw(&soften(&weights), draws, rng);
+    let mut played = vec![m.game.clone()];
+    played.extend(worlds[..draws].iter().cloned());
+    played.extend(drawn.iter().map(|d| worlds[*d].clone()));
+    let mut stay = Vec::new();
+    for set in 0..RANGE_SETS {
+        let (mut kept, mut all) = (0, 0);
+        for d in &drawn {
+            let g = redeal(&v, &worlds[*d], set, swaps, rng);
+            for s in (0..4).filter(|s| *s != m.seat as usize) {
+                kept += (g.hands[s] & worlds[*d].hands[s]).count_ones();
+                all += g.hands[s].count_ones();
+            }
+            played.push(g);
+        }
+        stay.push(format!("{:.3}", kept as f64 / all.max(1) as f64));
+    }
+    let values = play_out(nets, &Config { compressed: false, ..Config::default() }, m.seat, &[m.action, other], &played, None).unwrap();
+    let gain: Vec<f64> = values[1].iter().zip(&values[0]).map(|(a, b)| a - b).collect();
+    let means: Vec<String> = gain[1..].chunks(draws)
+        .map(|g| format!("{:.3}", g.iter().sum::<f64>() / draws as f64)).collect();
+    format!("\"events\":{},\"real\":{},\"drawn\":[{}],\"stay\":[{}]",
+            m.past, gain[0], means.join(","), stay.join(","))
 }

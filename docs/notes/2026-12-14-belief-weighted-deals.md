@@ -127,3 +127,32 @@ Bots playing bots is the best case: the net that weighs is the net that moves.
 72% is under the 90% bar, so the match runs the full version (`--pools 2048`). Weighted
 and uniform search pick a different move on 3.7% of the searched Decisions; two weighted
 searches with different seeds already differ on 2.1%.
+
+---
+
+# Do ranges hold enough information? (pre-registration, 2026-12-14)
+
+Andries' idea: a small trained net predicts ranges per player (how many aces, a bomb or
+not), and deals are dealt to match them, in milliseconds. Before any training: how much of
+the gain of weighted deals is left when only the ranges of a deal are kept?
+
+`belief_test ranges`: the moves changed by the distilled fit, as in Test 2a, on fresh deals
+(seed 4, net 26,496, half of the changed moves, about 20,000). Per move 8 deals drawn by
+weight as the match does (2,048 deals, softened to 32 effective). Each is dealt again at
+random within its ranges for all three hands together: 5,000 random exchanges of 1 to 3
+cards that keep every range and the hard facts (10 times as many changes nothing). So a
+perfect ranges net is assumed, as good as the slow weighing and no better.
+
+| Set | Ranges per hand, each set adds to the one before |
+|---|---|
+| 0 | none: must price like uniform deals (control) |
+| 1 | aces, Dragon, Phoenix, Mahjong, Dog |
+| 2 | holds a bomb |
+| 3 | longest straight (none, 5-6, 7+), single cards up to the 10 (0 to 4+) |
+| 4 | kings, queens, number of pairs, number of triples |
+
+Share kept = (uniform - set) / (uniform - weighted), in points per changed move.
+
+- Pick the smallest set that keeps at least 2/3 on the even deals. Go on to a trained net
+  if it keeps at least 2/3 on the odd deals too and at most halves the uniform error there.
+- If only set 4 or none does: ranges lose too much; a net would have to predict whole hands.
