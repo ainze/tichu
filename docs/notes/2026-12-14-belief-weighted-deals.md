@@ -205,3 +205,22 @@ half of the uniform error there.
   to ranges needs none.
 - This assumes ranges as well predicted as the slow weighing does, for the three hands
   together. Whether a net can do that is the next question.
+
+**Which shape? (registered before it ran).** Third run, fresh deals (seed 8, 14,000 deals,
+about 48,000 moves), same method. Each set below adds to set 1 (top cards), except 11:
+
+| Set | Ranges per hand |
+|---|---|
+| 1, 3, 4 | as before |
+| 5 | longest straight (none, 5-6, 7+) |
+| 6 | single cards up to the 10 (0 to 4+) |
+| 7 | 5 and 6 together: set 3 without the bomb |
+| 8 | number of cards 2-6, 7-jack, queen-king |
+| 9 | highest pair, highest triple |
+| 10 | about the fewest plays to go out: one straight, full houses, the rest rank by rank |
+| 11 | number of cards of every rank, suits ignored (with Dragon, Phoenix, Mahjong, Dog) |
+
+Pick the set that keeps the most on the even deals and compare it with the others on the
+odd ones, paired. A simpler set that is not worse there (95% interval of the gap holds
+zero, and at least 80% kept) is preferred. Set 11 is close to the whole hand, so it shows
+what any ranges could reach; whether a net can predict that much is a separate question.

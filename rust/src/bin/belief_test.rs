@@ -3,7 +3,7 @@
 //!     belief_test check   --weights W --deals N
 //!     belief_test survive --weights W --deals N --per-deal K --worlds 256,1024,...
 //!     belief_test reprice --weights W --tuned T --deals N --worlds N --share S
-//!     belief_test ranges  --weights W --tuned T --deals N --worlds N --share S
+//!     belief_test ranges  --weights W --tuned T --deals N --worlds N --share S --sets 1,3,11
 //!     belief_test agree   --weights W --deals N --per-deal K
 //!     belief_test rounds  --weights W --rounds FILE --per-deal K --worlds N
 //!
@@ -203,6 +203,8 @@ fn main() {
     let counts: Vec<usize> = args.get("--worlds").unwrap_or("256".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
     let draws = args.num("--draws", 4);
+    let sets: Vec<usize> = args.get("--sets").unwrap_or("0,1,2,3,4".into())
+        .split(',').map(|s| s.parse().unwrap()).collect();
     let swaps = args.num("--swaps", 3000);
     let share = args.num("--share", 100) as u64;
     let next = AtomicUsize::new(0);
@@ -260,7 +262,7 @@ fn main() {
                                 continue;
                             }
                             lines.push(format!("{{\"deal\":{deal},{}}}",
-                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &mut rng)));
+                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &sets, &mut rng)));
                         }
                     }
                     "agree" => {
@@ -364,39 +366,86 @@ fn reprice(nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draw
             m.past, gain[0], means.join(","), sizes.join(","))
 }
 
-const RANGE_SETS: usize = 5;
-
-/// The ranges of a hand, one number. Each set holds the one before:
+/// The ranges of a hand, one number. Sets 0 to 4 each hold the one before:
 /// 0 nothing; 1 aces, Dragon, Phoenix, Mahjong, Dog; 2 holds a bomb; 3 longest straight
 /// (none, 5-6, 7+) and single cards up to the 10 (0 to 4+); 4 kings, queens, ranks held
 /// at least twice and at least three times.
+/// Sets 5 to 10 each add to set 1: 5 the straight; 6 the single cards; 7 both; 8 cards
+/// from 2 to 6, 7 to jack, queens and kings; 9 highest pair and highest triple; 10 plays
+/// to go out. Set 11 is the number of cards of every rank.
 fn ranges(set: usize, hand: Cards) -> u64 {
     let n = |r: u8| of_rank(hand, r).count_ones() as u64;
+    if set == 11 {
+        return (2..=14).fold(hand >> 52 | 16, |key, r| key * 8 + n(r));
+    }
     let mut key = 1;
     let mut add = |x: u64| key = key * 16 + x;
     if set >= 1 {
         add(n(14));
         add(hand >> 52);
     }
-    if set >= 2 {
+    if (2..=4).contains(&set) {
         add((bomb_count(hand) > 0) as u64);
     }
-    if set >= 3 {
+    if [3, 4, 5, 7].contains(&set) {
         let (mut run, mut longest) = (hand >> MAHJONG & 1, 0);
         for r in 2..=14 {
             run = if n(r) > 0 { run + 1 } else { 0 };
             longest = longest.max(run);
         }
         add(if longest < 5 { 0 } else if longest < 7 { 1 } else { 2 });
+    }
+    if [3, 4, 6, 7].contains(&set) {
         add((2..=10).filter(|r| n(*r) == 1).count().min(4) as u64);
     }
-    if set >= 4 {
-        add(n(13));
-        add(n(12));
-        add((2..=14).filter(|r| n(*r) >= 2).count() as u64);
-        add((2..=14).filter(|r| n(*r) >= 3).count() as u64);
+    let with = |k: u64| (2..=14).filter(move |r| n(*r) >= k);
+    match set {
+        4 => {
+            add(n(13));
+            add(n(12));
+            add(with(2).count() as u64);
+            add(with(3).count() as u64);
+        }
+        8 => {
+            add((2..=6).map(n).sum());
+            add((7..=11).map(n).sum());
+            add(n(12) + n(13));
+        }
+        9 => {
+            add(with(2).max().unwrap_or(0) as u64);
+            add(with(3).max().unwrap_or(0) as u64);
+        }
+        10 => add(plays_to_go_out(hand)),
+        _ => {}
     }
     key
+}
+
+/// About the fewest plays that empty a hand: at most one straight, then every rank at
+/// once, with a pair in each triple's full house. The Phoenix is free; runs of pairs
+/// are not joined.
+fn plays_to_go_out(hand: Cards) -> u64 {
+    let mut count = [0u8; 15];
+    count[1] = (hand >> MAHJONG & 1) as u8;
+    (2..=14).for_each(|r| count[r as usize] = of_rank(hand, r).count_ones() as u8);
+    let plays = |from: usize, to: usize| {
+        let (mut ranks, mut pairs, mut triples) = (0, 0, 0);
+        for (r, n) in count.iter().enumerate() {
+            let left = n - (from <= r && r <= to) as u8;
+            ranks += (left > 0) as u64;
+            pairs += (left == 2) as u64;
+            triples += (left == 3) as u64;
+        }
+        ranks - pairs.min(triples) + (to > 0) as u64
+    };
+    let mut best = plays(1, 0);
+    for from in 1..=10 {
+        let end = (from..15).take_while(|r| count[*r] > 0).last().unwrap_or(0);
+        for to in from + 4..=end {
+            best = best.min(plays(from, to));
+        }
+    }
+    best + (hand >> DRAGON & 1) + (hand >> DOG & 1)
 }
 
 /// A random deal with the ranges of `start` in all three hands: random exchanges of 1 to
@@ -454,7 +503,7 @@ fn redeal(v: &View, start: &Game, set: usize, swaps: usize, rng: &mut Rng) -> Ga
 #[allow(clippy::too_many_arguments)]
 fn price_ranges(
     nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, swaps: usize,
-    rng: &mut Rng,
+    sets: &[usize], rng: &mut Rng,
 ) -> String {
     let v = m.game.view(m.seat);
     let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
@@ -466,7 +515,7 @@ fn price_ranges(
     played.extend(draw(&soften(&weights), draws, rng).into_iter().map(|d| worlds[d].clone()));
     played.extend(drawn.iter().map(|d| worlds[*d].clone()));
     let mut stay = Vec::new();
-    for set in 0..RANGE_SETS {
+    for &set in sets {
         let (mut kept, mut all) = (0, 0);
         for d in &drawn {
             let g = redeal(&v, &worlds[*d], set, swaps, rng);
