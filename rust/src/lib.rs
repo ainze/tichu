@@ -1,10 +1,12 @@
 pub mod actions;
+pub mod belief;
 pub mod bot;
 pub mod cards;
 pub mod engine;
 pub mod features;
 pub mod kernels;
 pub mod net;
+pub mod ranges;
 pub mod rule;
 pub mod search;
 pub mod wire;
