@@ -319,3 +319,30 @@ against Master (the net without search), 5,000 deals, seed 20261217, desktop.
 390 ms p95 on a busy desktop core (served search: about 60 ms).
 
 **Result: ranges Grandmaster against Master: 5000 deals: +23.43 points a round [+21.64, +25.22], 3.2% of 188605 searched moves changed (4.0% not as in uniform deals), search mean 75 p95 380 ms, 2764 s**
+
+# Against iter15360, the bot Sean has (registered 2026-12-15, before any run)
+
+iter15360 is a v7 net, and the Rust service reads v8 only. So neither bot is ported:
+`scripts/bridge_match.py` plays iter15360 in Python, built as `run_featurizer_ab` builds
+it, and asks the Rust service (`tichu-service`, net 37,376) for every Decision of the
+other team through /act and /call. `TICHU_RANGES` (off by default) makes the service's
+Grandmaster search in deals of the ranges net. Deals are seat-swapped, the interval is
+the paired bootstrap, rows 20000 on of `full_position_pool_s0_n49152`.
+
+Bridge check, done: Rust Master against Python Master 37,376 on 30 deals gave the same
+answer on every call, Schupfen, wish and Dragon (598), and on 3,944 of 3,972 plays; the 28
+others were the same move in other suits (Rust breaks such ties in its own order).
+
+Runs, in order:
+
+1. Control: ranges Grandmaster against Python Master 37,376, 1,000 deals (rows 30000 on).
+   Its interval should hold +23.4, the desktop match.
+2. Control: Rust Master against iter15360, 5,000 deals. The co-train gate read +10.0
+   for 37,376's learner; its interval should hold about +10.
+3. **Ranges Grandmaster against iter15360, 5,000 deals (same deals as 2).** Better if
+   the 95% interval lies above zero.
+4. Grandmaster as served (uniform deals) against iter15360, the same 5,000 deals.
+
+If a control misses, the bridge is suspect and 3 is not reported as a result. The ranges
+net and the play-outs both assume opponents play like 37,376; iter15360 plays somewhat
+differently, so 3 is not expected to equal 23.4 plus the Master gap.

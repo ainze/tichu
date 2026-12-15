@@ -6,6 +6,7 @@
 //!   TICHU_SEARCH_WORKERS     searches at once (default: one per core)
 //!   TICHU_SEARCH_TIME_LIMIT  seconds before Grandmaster plays Master's move (10)
 //!   TICHU_REQUIRE_V7, _V8    1 = refuse states without the newer fields
+//!   TICHU_RANGES             ranges net: Grandmaster searches in its deals (unset: uniform)
 //!   PORT                     default 8000
 //!
 //! `tichu-service health` prints a running service's /health and fails if it is not
@@ -28,7 +29,8 @@ use tichu_service::bot::Nets;
 use tichu_service::engine::Action;
 use tichu_service::features::FEATURIZER_VERSION;
 use tichu_service::net::Weights;
-use tichu_service::search::{inconsistent, is_searched, search, Config};
+use tichu_service::ranges::RangesNet;
+use tichu_service::search::{inconsistent, is_searched, search, search_in, Config};
 use tichu_service::wire::{action_to_json, observation, Observation};
 use tichu_service::{kernels, rule};
 use tokio::sync::Semaphore;
@@ -53,6 +55,7 @@ struct App {
     model_id: Option<String>,
     require_v7: bool,
     require_v8: bool,
+    ranges: Option<RangesNet>,
     metrics: Mutex<Metrics>,
 }
 
@@ -93,6 +96,10 @@ async fn main() -> Result<(), String> {
         model_id: var("TICHU_MODEL_ID"),
         require_v7: flag("TICHU_REQUIRE_V7"),
         require_v8: flag("TICHU_REQUIRE_V8"),
+        ranges: match var("TICHU_RANGES") {
+            Some(p) => Some(RangesNet::load(&Weights::load(p.as_ref())?)?),
+            None => None,
+        },
         metrics: Mutex::default(),
     });
     println!(
@@ -212,6 +219,7 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
         "agent_models": models,
         "requires_v7": app.require_v7,
         "requires_v8": app.require_v8,
+        "ranges": app.ranges.is_some(),
     }))
 }
 
@@ -279,7 +287,11 @@ async fn searched(
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        search(&app.nets, &app.search, &o.view(), &ranked, seed, Some(deadline))
+        let v = o.view();
+        match &app.ranges {
+            Some(net) => search_in(&app.nets, &app.search, &v, &ranked, seed, Some(deadline), &mut net.dealer(&v)),
+            None => search(&app.nets, &app.search, &v, &ranked, seed, Some(deadline)),
+        }
     })
     .await
     .map_err(|e| e.to_string())
