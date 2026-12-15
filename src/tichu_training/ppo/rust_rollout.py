@@ -131,8 +131,10 @@ def _decide(nets: _Nets, g: dict):
 
 
 def collect_rollout_rust(positions, policy, *, opponent_policy=None, learner_team: int = 0,
-                         skip_forced_play: bool = True) -> list[Trajectory]:
-    """`rollout.collect_rollout` on the Rust engine; see the module docstring."""
+                         skip_forced_play: bool = True, keep_table: list | None = None
+                         ) -> list[Trajectory]:
+    """`rollout.collect_rollout` on the Rust engine; see the module docstring.
+    `keep_table` (a list) receives the played Table, for checks of its logs."""
     import tichu_rust
 
     if not skip_forced_play:
@@ -165,6 +167,8 @@ def collect_rollout_rust(positions, policy, *, opponent_policy=None, learner_tea
                 trajs[int(g["rounds"][r])][int(g["seats"][r])].steps.append(TrajectoryStep(
                     intent, lp, value, feats, mask, crit, decision_type=kind, bomb_window=window))
         table.answer_choices(answers)
+    if keep_table is not None:
+        keep_table.append(table)
     out = table.outcomes()
     result = []
     for i, by_seat in enumerate(trajs):

@@ -75,3 +75,122 @@ def test_the_critic_grid_is_featurize_perfect_info():
     got = _critic_input(torch.from_numpy(obs[None]), np.array(hands, dtype=np.uint64),
                         np.array([seat]))
     assert torch.equal(got[0], torch.from_numpy(featurize_perfect_info(gs, seat)))
+
+
+def _replay_against_steps(log, pos, by_seat, learner_team):
+    """Replay a Table log in the Python engine and check, at every learner
+    Decision, that the recorded step is the one the Python rollout would record
+    there and that the move Rust applied is the recorded choice. Returns the
+    learner team's score difference."""
+    import sys
+    from dataclasses import replace
+
+    import numpy as np
+    import tichu_rust
+    from tichu_engine.bomb_windows import BombWindows
+    from tichu_engine.card_slots import card_slot, slot_to_card
+    from tichu_engine.legality import Pass, SchupfenPass, legal_actions, legal_actions_for
+    from tichu_engine.state import (DragonGivePending, MahjongWishPending, SchupfenPending,
+                                    grand_tichu_decision_state)
+    from tichu_training.action_space import play_intent_index
+    from tichu_training.concrete_resolver import resolution_cost_fn
+    from tichu_training.featurizer import featurize
+    from tichu_training.ppo.cotrain import _dragon_give_for_index, _wish_rank_for_index
+    sys.path.insert(0, str(tichu_rust.RUST_DIR / "parity"))
+    import trace
+
+    steps = {s: list(t.steps) for s, t in by_seat.items()}
+    learner = lambda seat: seat % 2 == learner_team  # noqa: E731
+
+    def take(seat, kind, gs, private, window=False):
+        step = steps[seat].pop(0)
+        assert step.decision_type == kind
+        assert bool(step.bomb_window) == window
+        np.testing.assert_array_equal(step.features.numpy(), featurize(private))
+        np.testing.assert_array_equal(step.critic_features.numpy(),
+                                      featurize_perfect_info(gs, seat))
+        return step
+
+    called_tichu = {e[0]: e[2] for e in log if len(e) == 3 and e[1] == "tichu"}
+    grand = set()
+    for seat, _kind, called in (e for e in log if len(e) == 3 and e[1] == "grand"):
+        if learner(seat):
+            gs = grand_tichu_decision_state(pos.grand_prefixes, seat,
+                                            grand_tichu_callers=frozenset(grand),
+                                            start_scores=pos.state.public.scores_at_round_start)
+            assert take(seat, "grand", gs, gs.private_view(seat)).intent_index == int(called)
+        if called:
+            grand.add(seat)
+    state = replace(pos.state, public=replace(pos.state.public, grand_tichu_callers=frozenset(grand)))
+    windows, asked, done = BombWindows(), set(), False
+    for entry in (e for e in log if len(e) == 2):
+        seat, code = entry
+        actor, window = windows.next_actor(state)
+        assert actor == seat and not done
+        private = state.private_view(actor)
+        pending = state.public.pending_decision
+        if isinstance(pending, SchupfenPending):
+            action = SchupfenPass(*(slot_to_card(c) for c in code[1:4]))
+            if learner(seat):
+                step = take(seat, "schupfen", state, private)
+                assert [int(i) for i in step.intent_index] == list(code[1:4])
+                assert step.legal_mask.tolist() == [any(card_slot(c) == k for c in private.hand)
+                                                     for k in range(56)]
+            state, done, _ = windows.apply(state, action, actor, window)
+            continue
+        by_code = {trace.encode(a): a for a in legal_actions_for(private)}
+        assert code in by_code
+        action = by_code[code]
+        if isinstance(pending, MahjongWishPending):
+            if learner(seat):
+                step = take(seat, "wish", state, private)
+                assert _wish_rank_for_index(step.intent_index) == action.rank
+        elif isinstance(pending, DragonGivePending):
+            if learner(seat):
+                step = take(seat, "dragon", state, private)
+                assert _dragon_give_for_index(step.intent_index, pending.winner) == action
+        else:
+            forced = not window and len(legal_actions(state)) == 1
+            if learner(seat) and not forced:
+                step = take(seat, "play", state, private, window)
+                legal = {}
+                for a in legal_actions_for(private):
+                    try:  # as `act_play_batch`: shapes outside Action Space v1 are skipped
+                        legal.setdefault(play_intent_index(a), []).append(a)
+                    except ValueError:
+                        pass
+                assert sorted(np.nonzero(step.legal_mask.numpy())[0].tolist()) == sorted(legal)
+                assert play_intent_index(action) == step.intent_index
+                cost = resolution_cost_fn(private.hand)
+                assert cost(action) == min(cost(a) for a in legal[step.intent_index])
+            if (not isinstance(action, Pass) and seat not in asked):
+                asked.add(seat)
+                if seat not in grand:
+                    called = called_tichu[seat]
+                    if learner(seat):
+                        assert take(seat, "tichu", state, private).intent_index == int(called)
+                    if called:
+                        callers = frozenset(state.public.tichu_callers | {seat})
+                        state = replace(state, public=replace(state.public, tichu_callers=callers))
+        state, done, _ = windows.apply(state, action, actor, window)
+    assert done
+    assert all(not s for s in steps.values()), "steps Rust recorded that Python would not"
+    start, end = pos.state.public.scores, state.public.scores
+    return (end[learner_team] - start[learner_team]) - (end[1 - learner_team] - start[1 - learner_team])
+
+
+@pytest.mark.parametrize("team", [0, 1])
+def test_every_recorded_step_is_the_move_rust_played(team):
+    pos = generate_full_position_pool(seed=40 + team, n=150)
+    keep = []
+    trajs = collect_rollout_rust(pos, _policy(team), opponent_policy=_policy(7),
+                                 learner_team=team, keep_table=keep)
+    by_round = [dict() for _ in pos]
+    for k, t in enumerate(trajs):
+        by_round[k // 2][t.seat] = t
+    kinds = set()
+    for i, p in enumerate(pos):
+        kinds |= {s.decision_type for t in by_round[i].values() for s in t.steps}
+        diff = _replay_against_steps(keep[0].log(i), p, by_round[i], team)
+        assert all(t.reward == diff for t in by_round[i].values())
+    assert kinds == {"grand", "schupfen", "tichu", "play", "wish", "dragon"}
