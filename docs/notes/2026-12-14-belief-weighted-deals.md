@@ -310,3 +310,6 @@ Passes. The rank-by-rank net beats plain weighing (gap -3.5 to -0.1 points).
 Grandmaster searching in deals of the rank-by-rank ranges net (37,376) against Grandmaster
 as served, net 37,376, 5,000 deals, seed 20261216, desktop. Same bar: better if the 95%
 interval lies above zero.
+
+**Second match (asked by Andries, registered before it ran).** The same ranges Grandmaster
+against Master (the net without search), 5,000 deals, seed 20261217, desktop.
