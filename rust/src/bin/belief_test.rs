@@ -515,7 +515,35 @@ fn price_ranges(
     played.extend(draw(&soften(&weights), draws, rng).into_iter().map(|d| worlds[d].clone()));
     played.extend(drawn.iter().map(|d| worlds[*d].clone()));
     let mut stay = Vec::new();
-    for &set in sets {
+    for &set in sets.iter().filter(|s| **s >= 12) {
+        // 12: each slot split as often as in the weighted deals, ignoring the others.
+        // 13: as often as in the weighted deals that agree on the slots before (12 when
+        // none do).
+        let keys: Vec<Vec<[u8; 3]>> =
+            worlds.iter().map(|w| slots().map(|c| split(&w.hands, m.seat, c)).to_vec()).collect();
+        for _ in 0..draws {
+            let g = deal_by_slots(&v, rng, |slot, options, chosen| {
+                let tally = |deals: &mut dyn Iterator<Item = usize>| {
+                    let mut t = vec![0.0; options.len()];
+                    for d in deals {
+                        if let Some(j) = options.iter().position(|o| *o == keys[d][slot]) {
+                            t[j] += strong[d];
+                        }
+                    }
+                    t
+                };
+                let marginal = tally(&mut (0..n));
+                if set == 12 {
+                    return marginal;
+                }
+                let same = tally(&mut (0..n).filter(|d| keys[*d][..slot] == *chosen));
+                if same.iter().sum::<f64>() > 0.0 { same } else { marginal }
+            });
+            played.push(g);
+        }
+        stay.push("0".into());
+    }
+    for &set in sets.iter().filter(|s| **s < 12) {
         let (mut kept, mut all) = (0, 0);
         for d in &drawn {
             let g = redeal(&v, &worlds[*d], set, swaps, rng);

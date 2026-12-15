@@ -2,12 +2,12 @@
 //! docs/notes/2026-12-14-belief-weighted-deals.md).
 
 use crate::bot::{Nets, Question};
-use crate::cards::Cards;
+use crate::cards::*;
 use crate::engine::{Action, Game, Pending, Public, Round, View};
 use crate::features::featurize;
 use crate::kernels::MAX_BATCH;
 use crate::net::{Query, Scratch, SparseInput};
-use crate::search::{play_out, sample_world, Config, Rng};
+use crate::search::{play_out, sample_world, world, Config, Rng};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 
 /// One on-turn play or pass, and the public state it was made in.
@@ -285,4 +285,94 @@ fn lead(drawn: &[usize], played: &HashMap<usize, Vec<f64>>, c: usize) -> (f64, f
     let var: f64 = times.iter().map(|(d, w)| w * (gain(d) - mean).powi(2)).sum::<f64>() / (1.0 - squares);
     let se = (var * squares).sqrt();
     (mean, if se > 0.0 { mean / se } else { f64::INFINITY })
+}
+
+/// The order in which a deal is made: Dragon, Phoenix, Mahjong, Dog, then the ranks from
+/// ace down to 2.
+pub fn slots() -> [Cards; 17] {
+    let mut out = [0; 17];
+    for (i, c) in [DRAGON, PHOENIX, MAHJONG, DOG].iter().enumerate() {
+        out[i] = 1 << c;
+    }
+    for r in 2..=14u8 {
+        out[4 + (14 - r) as usize] = of_rank(ALL_CARDS, r);
+    }
+    out
+}
+
+/// How many cards of `cards` each other seat holds, next seat first.
+pub fn split(hands: &[Cards; 4], seat: u8, cards: Cards) -> [u8; 3] {
+    [1, 2, 3].map(|o| (hands[((seat + o) % 4) as usize] & cards).count_ones() as u8)
+}
+
+/// A deal made slot by slot: for every slot `choose` gets the splits of its unseen
+/// cards that still fit (hand sizes, known passed cards, wishes not followed) and the
+/// splits chosen so far, and returns a weight for each. Suits are dealt at random.
+pub fn deal_by_slots(
+    v: &View, rng: &mut Rng, mut choose: impl FnMut(usize, &[[u8; 3]], &[[u8; 3]]) -> Vec<f64>,
+) -> Game {
+    let p = v.public;
+    let others = [1u8, 2, 3].map(|o| ((v.seat + o) % 4) as usize);
+    let unseen = ALL_CARDS & !v.hand & !p.played();
+    let mut pinned = [0; 3];
+    for (k, card) in v.given.iter().enumerate() {
+        if *card != NO_CARD && unseen >> card & 1 == 1 {
+            pinned[k] |= 1 << card;
+        }
+    }
+    let void = others.map(|s| {
+        (2..=14u8).filter(|r| p.history.wish_void[s] >> (r - 2) & 1 == 1)
+            .fold(0, |m, r| m | of_rank(ALL_CARDS, r))
+    });
+    let mut room = others.map(|s| p.hand_sizes[s] as i32);
+    let mut hands = [0; 4];
+    hands[v.seat as usize] = v.hand;
+    let mut chosen: Vec<[u8; 3]> = Vec::new();
+    let all = slots();
+    for (i, cards) in all.iter().enumerate() {
+        let here = unseen & cards;
+        let n = here.count_ones() as u8;
+        // What each seat may still get after this slot: unseen, not a wished rank it
+        // did not play, not passed to another seat.
+        let later = all[i + 1..].iter().fold(0, |m, c| m | c) & unseen;
+        let pins = pinned.iter().fold(0, |m, p| m | p);
+        let allowed = [0, 1, 2].map(|k| later & !void[k] & (!pins | pinned[k]));
+        let mut options = Vec::new();
+        for a in 0..=n {
+            for b in 0..=n - a {
+                let x = [a, b, n - a - b];
+                let fits = (0..3).all(|k| {
+                    let need = (pinned[k] & here).count_ones() as u8;
+                    x[k] as i32 <= room[k] && x[k] >= need && (x[k] == 0 || void[k] & here == 0)
+                }) && (1..8).all(|set: usize| {
+                    // Hall: the seats in `set` can still be filled from what they may get.
+                    let seats = (0..3).filter(|k| set >> k & 1 == 1);
+                    let want: i32 = seats.clone().map(|k| room[k] - x[k] as i32).sum();
+                    want <= seats.fold(0, |m, k| m | allowed[k]).count_ones() as i32
+                });
+                if fits {
+                    options.push(x);
+                }
+            }
+        }
+        assert!(!options.is_empty(), "no split fits");
+        let mut w = choose(i, &options, &chosen);
+        if w.iter().sum::<f64>() <= 0.0 {
+            w = vec![1.0; options.len()];
+        }
+        let mut at = rng.below(1 << 30) as f64 / (1u64 << 30) as f64 * w.iter().sum::<f64>();
+        let pick = (0..options.len()).find(|j| { at -= w[*j]; at < 0.0 }).unwrap_or(options.len() - 1);
+        let x = options[pick];
+        let mut free: Vec<u8> = iter(here & !pinned.iter().fold(0, |m, p| m | p)).collect();
+        rng.shuffle(&mut free);
+        for k in 0..3 {
+            let mine = pinned[k] & here;
+            let take = x[k] as usize - mine.count_ones() as usize;
+            hands[others[k]] |= mine | free.drain(..take).fold(0, |m: Cards, c| m | 1 << c);
+            room[k] -= x[k] as i32;
+        }
+        chosen.push(x);
+    }
+    assert!(room == [0; 3] && hands.iter().map(|h| h.count_ones()).sum::<u32>() == hands.iter().fold(0, |m: Cards, h| m | h).count_ones());
+    world(v, hands)
 }

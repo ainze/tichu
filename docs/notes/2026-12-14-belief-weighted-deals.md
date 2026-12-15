@@ -249,3 +249,18 @@ gap is in points per changed move against set 11, odd deals, 95% interval:
   straight and low singles together.
 - Recommendation: set 4, or set 11 if a net predicts it as well. Which a net can learn is
   the next test.
+
+**Rank by rank, or each rank alone? (registered before it ran).** A net would deal slot by
+slot: Dragon, Phoenix, Mahjong, Dog, then aces down to 2s; per slot it gives a chance to
+every split of its unseen cards over the three hands that still fits (hand sizes, passed
+cards, wishes), and suits are dealt at random (`belief::deal_by_slots`). Fourth run, fresh
+deals (seed 10, 8,000 deals), 8 deals per move each:
+
+- set 11: as before (ranks kept together, from the weighted deals).
+- set 13: each slot split as often as in the weighted deals that agree on the slots before:
+  a perfect net that sees what was dealt so far. Should match set 11; checks the dealer.
+- set 12: each slot split as often as in all weighted deals, whatever was dealt before:
+  a perfect net that predicts each rank alone.
+
+Train the simple net (each rank alone) if set 12 keeps at least 80% and the 95% interval
+of its gap to set 13 holds zero. Else train the net that sees the slots before.
