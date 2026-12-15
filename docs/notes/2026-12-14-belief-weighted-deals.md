@@ -264,3 +264,30 @@ deals (seed 10, 8,000 deals), 8 deals per move each:
 
 Train the simple net (each rank alone) if set 12 keeps at least 80% and the 95% interval
 of its gap to set 13 holds zero. Else train the net that sees the slots before.
+
+**Result of the fourth run (27,227 moves).** Share kept of the gain of plain weighing:
+set 11 0.99 [0.89, 1.09]; set 13 (rank by rank, sees what was dealt) 1.06 [0.93, 1.22];
+set 12 (each rank alone) 0.93 [0.80, 1.10], gap to set 13 [-0.13, +1.54] points. By the
+rule: the simple net (each rank alone) is good enough. Both were trained anyway.
+
+# The ranges net (2026-12-15)
+
+`scripts/train_ranges_net.py`, served by `rust/src/ranges.rs` (Rust and PyTorch give the
+same NLL to 7 digits). Trunk 965-512-512-512, head per slot 256, 35 splits. 2,000,000 rows
+of net 37,376 self-play (8 searched Decisions of 250,000 rounds), 5% of rounds held out.
+
+| | Rank by rank | Each rank alone |
+|---|---|---|
+| Held-out NLL a position (uniform dealing 15.03) | 10.64 | 11.62 |
+| Bot rounds: gain over uniform, nats | 3.52 ± 0.11 | 2.52 ± 0.10 |
+| Human rounds (8,752 positions): gain over uniform | 1.86 ± 0.07 | 1.15 ± 0.07 |
+| 64 deals, one busy desktop core | 14 ms (p95 20) | 14 ms |
+
+The truth is e^1.86 = 6.4 times as likely under the net as under random dealing in human
+rounds (the slow weighing: median 3.7 times, a different measure). Rank by rank is clearly
+better at predicting, though the pricing check found little difference.
+
+**Pricing test (registered before it ran).** The flips of Test 2a come from net 26,496, so
+a ranges net is trained on 26,496 self-play the same way (2,000,000 rows), both variants.
+Fresh deals (seed 12, 3,000 deals). A net passes if it keeps at least 2/3 of the gain of
+plain weighing and at most halves the uniform error.
