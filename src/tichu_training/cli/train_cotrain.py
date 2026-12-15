@@ -937,9 +937,17 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     # dispatches chunks to a persistent spawn pool.
     parallel = None
     rollout_collect = None
+    # rollout_engine: rust plays the rollout's Rounds in the Rust engine in this
+    # process, nets on rollout_device (ADR-0050 phase 4). It has no worker pool, so
+    # a gate set to share the rollout pool gets its own (or use greedy_engine: rust).
+    rollout_engine = str(config.get("rollout_engine", "python"))
+    if rollout_engine not in ("python", "rust"):
+        raise ValueError(f"rollout_engine must be python or rust, got {rollout_engine!r}")
     if rollout_workers > 1:
         from tichu_training.ppo.rollout_parallel import ParallelRollout, save_rollout_weights
         arch_cfg = _arch_cfg(config)
+        if rollout_engine == "rust":
+            from tichu_training.ppo.rust_rollout import RustRollout as ParallelRollout  # noqa: N814
         parallel = ParallelRollout(
             arch_cfg, critic_hidden=int(config.get("critic", {}).get("hidden", 512)),
             critic_depth=int(config.get("critic", {}).get("depth", 1)),
