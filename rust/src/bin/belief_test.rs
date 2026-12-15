@@ -278,8 +278,22 @@ fn main() {
                         for i in picked.into_iter().take(per_deal) {
                             let m = &moments[i];
                             let truth: Vec<[u8; 3]> = slots().map(|c| split(&m.game.hands, m.seat, c)).to_vec();
-                            let lp = net.log_chance(&m.game.view(m.seat), &truth, &mut rng);
-                            lines.push(format!("{{\"deal\":{deal},\"nll\":{:.5}}}", -lp));
+                            let v = m.game.view(m.seat);
+                            let start = Instant::now();
+                            net.deals(&v, 64, &mut Rng(rng.next()));
+                            let secs = start.elapsed().as_secs_f64();
+                            let lp = net.log_chance(&v, &truth, &mut rng);
+                            // The same chance when the unseen cards are dealt at random.
+                            let mut uniform = 0.0;
+                            let sizes = [1, 2, 3].map(|o| v.public.hand_sizes[((m.seat + o) % 4) as usize] as f64);
+                            deal_by_slots(&v, &mut rng, |slot, options, chosen| {
+                                let room = [0, 1, 2].map(|k| sizes[k] - chosen.iter().map(|c| c[k] as f64).sum::<f64>());
+                                let w: Vec<f64> = options.iter().map(|o| (0..3).map(|k| choose(room[k], o[k] as f64)).product()).collect();
+                                let j = options.iter().position(|o| *o == truth[slot]).unwrap();
+                                uniform += (w[j] / w.iter().sum::<f64>()).ln();
+                                options.iter().map(|o| (*o == truth[slot]) as u8 as f64).collect()
+                            });
+                            lines.push(format!("{{\"deal\":{deal},\"nll\":{:.5},\"uniform\":{:.5},\"secs64\":{secs:.5}}}", -lp, -uniform));
                         }
                     }
                     "gen" => {
@@ -626,4 +640,9 @@ fn training_row(m: &Moment, deal: u32, rng: &mut Rng, out: &mut Vec<u8>) {
         out.extend((*i as u16).to_le_bytes());
         out.extend(x.to_le_bytes());
     }
+}
+
+/// n choose k.
+fn choose(n: f64, k: f64) -> f64 {
+    (0..k as usize).map(|i| (n - i as f64) / (i as f64 + 1.0)).product()
 }
