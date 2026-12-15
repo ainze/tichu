@@ -2,7 +2,7 @@
 //! from. A port of `tichu_inference.ml_agent`.
 
 use crate::actions::{play_index, ACTION_SPACE_VERSION, PASS_INDEX};
-use crate::cards::{iter, resolution_cost, Combo, NO_CARD};
+use crate::cards::{iter, resolution_cost, Cards, Combo, NO_CARD};
 use crate::engine::{Action, Pending, View};
 use crate::features::{featurize, FEATURES, FEATURIZER_VERSION};
 use crate::net::{Head, Policy, Query, Scratch, SmallNet, SparseInput, Weights};
@@ -58,23 +58,11 @@ impl Nets {
         Some(q.best(v, &out))
     }
 
-    /// Greedy: the best card per receiver, without using a card twice.
     fn schupfen(&self, v: &View, decile: usize) -> Option<Action> {
         if v.hand.count_ones() < 3 {
             return None;
         }
-        let logits = self.small(&self.schupfen, v, v.seat, decile);
-        let mut left = v.hand;
-        let pass = [0, 1, 2].map(|slot| {
-            let card = iter(left)
-                .max_by(|a, b| {
-                    logits[slot * 56 + *a as usize].total_cmp(&logits[slot * 56 + *b as usize])
-                })
-                .unwrap_or(NO_CARD);
-            left &= !(1 << card);
-            card
-        });
-        Some(Action::Schupfen(pass))
+        Some(schupfen_from_logits(v.hand, &self.small(&self.schupfen, v, v.seat, decile)))
     }
 
     pub fn calls_tichu(&self, v: &View, decile: usize) -> bool {
@@ -94,6 +82,20 @@ impl Nets {
         assert!(out.iter().all(|x| x.is_finite()), "non-finite logits");
         out
     }
+}
+
+/// Greedy Schupfen from the three 56-wide heads (next, partner, previous):
+/// the best card per receiver, without using a card twice.
+pub fn schupfen_from_logits(hand: Cards, logits: &[f32]) -> Action {
+    let mut left = hand;
+    let pass = [0, 1, 2].map(|slot| {
+        let card = iter(left)
+            .max_by(|a, b| logits[slot * 56 + *a as usize].total_cmp(&logits[slot * 56 + *b as usize]))
+            .unwrap_or(NO_CARD);
+        left &= !(1 << card);
+        card
+    });
+    Action::Schupfen(pass)
 }
 
 /// `logits` is [skip, call].
@@ -160,6 +162,16 @@ impl Question {
 
     pub fn query(&self) -> Query<'_> {
         Query { input: &self.input, head: self.head.expect("asked"), wanted: &self.wanted }
+    }
+
+    /// The head this Decision reads, once asked.
+    pub fn head(&self) -> Head {
+        self.head.expect("asked")
+    }
+
+    /// The logits of this Decision out of a head's full output row.
+    pub fn gather(&self, row: &[f32]) -> Vec<f32> {
+        self.wanted.iter().map(|i| row[*i as usize]).collect()
     }
 
     /// How many options share the logits.
