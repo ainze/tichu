@@ -73,6 +73,7 @@ def _worker_loop(
     skip_forced_play: bool,
     queue: "mp.Queue",
     stop_event,
+    engine: str = "python",
 ) -> None:
     """Per-worker entry point. Iterates the worker's slice of the archive,
     replays each in-manifest round, yields BCExamples through `queue`.
@@ -102,6 +103,19 @@ def _worker_loop(
             sample_weight = _sample_weight_for(
                 stem, recency_cutoff, recency_weight,
             )
+            if engine == "rust":
+                from tichu_training.bsw.rust_replay import bc_examples
+                for example in bc_examples(
+                        game, manifest_subset[stem], skip_forced_play=skip_forced_play,
+                        skill_lookup=skill_lookup, neutral_decile=neutral_decile,
+                        sample_weight=sample_weight):
+                    while not stop_event.is_set():
+                        try:
+                            queue.put(example, timeout=0.5)
+                            break
+                        except queue_module.Full:
+                            continue
+                continue
             # Computed once per game; per-row game_won is team-relative from
             # the acting player's seat. None for an Incomplete Session.
             team_totals = game_team_totals(game)
@@ -234,6 +248,7 @@ class ParallelParquetBCDataset:
         skip_forced_play: bool = False,
         num_workers: int | None = None,
         queue_maxsize: int | None = None,
+        engine: str = "python",
     ) -> None:
         # Reuse ParquetBCDataset for the (relatively cheap) one-time
         # manifest build + ratings load + version-pin verification.
@@ -247,6 +262,7 @@ class ParallelParquetBCDataset:
             recency_weight=recency_weight,
             skill_buckets=skill_buckets,
             skip_forced_play=skip_forced_play,
+            engine=engine,
         )
         if num_workers is None:
             num_workers = max(1, (os.cpu_count() or 2) - 1)
@@ -301,6 +317,7 @@ class ParallelParquetBCDataset:
                     self._sequential.skip_forced_play,
                     queue,
                     stop_event,
+                    self._sequential.engine,
                 ),
                 daemon=True,
             )

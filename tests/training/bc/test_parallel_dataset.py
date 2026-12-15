@@ -175,3 +175,37 @@ def test_parallel_early_termination_does_not_leak_workers(fixture):
     )
     second_count = sum(1 for _ in parallel2)
     assert second_count > 0
+
+
+def _rust_or_skip():
+    import tichu_rust
+    try:
+        tichu_rust.load()
+    except ImportError as e:
+        pytest.skip(f"tichu_rs unavailable: {e}")
+
+
+@pytest.mark.parametrize("skip_forced_play", [False, True])
+def test_rust_engine_yields_the_same_examples_in_order(fixture, skip_forced_play):
+    """ADR-0050 phase 5: `engine="rust"` (the Rust replay) yields exactly the
+    Python replay's BCExamples, every field, in the same order."""
+    _rust_or_skip()
+    kw = dict(archive_path=fixture["archive"],
+              expected_featurizer_version=FEATURIZER_VERSION,
+              expected_action_space_version=ACTION_SPACE_VERSION,
+              skip_forced_play=skip_forced_play)
+    python = [_fingerprint(e) for e in ParquetBCDataset(fixture["shards_dir"], **kw)]
+    rust = [_fingerprint(e) for e in ParquetBCDataset(fixture["shards_dir"], engine="rust", **kw)]
+    assert len(python) > 0
+    assert rust == python
+
+
+def test_rust_engine_in_parallel_workers(fixture):
+    _rust_or_skip()
+    kw = dict(archive_path=fixture["archive"],
+              expected_featurizer_version=FEATURIZER_VERSION,
+              expected_action_space_version=ACTION_SPACE_VERSION)
+    python = sorted(_fingerprint(e) for e in ParquetBCDataset(fixture["shards_dir"], **kw))
+    rust = sorted(_fingerprint(e) for e in ParallelParquetBCDataset(
+        fixture["shards_dir"], num_workers=2, engine="rust", **kw))
+    assert rust == python

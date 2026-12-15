@@ -187,7 +187,13 @@ class ParquetBCDataset(Iterable[BCExample]):
         recency_weight: float = _DEFAULT_RECENCY_WEIGHT,
         skill_buckets: int = 10,
         skip_forced_play: bool = False,
+        engine: str = "python",
     ) -> None:
+        # engine="rust": the Rust replay (`bsw.rust_replay`, ADR-0050 phase 5)
+        # replays the games and builds the rows; the same rows, about 10x faster.
+        if engine not in ("python", "rust"):
+            raise ValueError(f"engine must be python or rust, got {engine!r}")
+        self.engine = engine
         # v7 (ADR-0044): drop Forced Play Decisions (exactly one legal INTENT).
         # They carry zero BC gradient by construction, inflate top-1, and cost
         # ~39% of the bundle's disk. EMISSION-only — replay still steps them, so
@@ -317,6 +323,13 @@ class ParquetBCDataset(Iterable[BCExample]):
             except Exception:  # noqa: BLE001
                 continue
             sample_weight = self._sample_weight_for(stem)
+            if self.engine == "rust":
+                from tichu_training.bsw.rust_replay import bc_examples
+                yield from bc_examples(
+                    game, self._manifest[stem], skip_forced_play=self.skip_forced_play,
+                    skill_lookup=self._skill_lookup, neutral_decile=self._neutral_decile,
+                    sample_weight=sample_weight)
+                continue
             # Computed once per game; per-row game_won is team-relative from
             # the row's acting player's seat. None for an Incomplete Session.
             team_totals = game_team_totals(game)

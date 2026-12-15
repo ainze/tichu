@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod belief;
 pub mod bot;
+pub mod bsw;
 pub mod cards;
 pub mod codec;
 pub mod engine;

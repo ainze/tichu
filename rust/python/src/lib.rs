@@ -427,6 +427,120 @@ impl Table {
     }
 }
 
+/// Replay recorded BSW Rounds (`tichu_core::bsw`, the port of
+/// `bsw.replay.replay_round`) and return every stepped Decision as a training row.
+///
+/// A Round is (hands [4 bit sets], start scores (team 0, team 1), Grand callers
+/// bits, pre-exchange Tichu callers bits, Schupfen submissions [(next, partner,
+/// previous) card slots], lines [(code, seat, cards bits, arg)]) with codes 0 Tichu,
+/// 1 Grand, 2 Pass, 3 Play, 4 Wish (arg = rank, 0 = none), 5 Dragon (arg = target,
+/// -1 = not logged).
+///
+/// Per Round: a str saying why it failed, or a dict: kind u8[n] (0 Play or Pass,
+/// 1 Wish, 2 Dragon, 3 Schupfen), seat u8[n], target i32[n] (the head's index;
+/// -1 outside the Action Space or for Schupfen), features f32[n, FEATURES] (the
+/// seat's Feature Vector before the Decision), mask bool[n, PLAY_ACTIONS] (legal
+/// Intents of a Play row: on turn every legal play and the Pass, out of turn the
+/// bombs it may drop; other rows all False) and scores (the game score at the end).
+#[pyfunction]
+fn replay_bsw<'py>(py: Python<'py>, rounds: Vec<(
+    [u64; 4], (i32, i32), u8, u8, Vec<(u8, u8, u8)>, Vec<(u8, u8, u64, i16)>,
+)>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    use tichu_core::actions::{play_index, PASS_INDEX};
+    use tichu_core::bsw::{bomb_interrupts, replay, Kind, Line, Recorded};
+    let mut out = Vec::with_capacity(rounds.len());
+    for (hands, scores, grand, tichu, schupfen, lines) in rounds {
+        if hands.iter().any(|h| *h >> 56 != 0) {
+            return Err(PyValueError::new_err("hands are 56-bit card sets"));
+        }
+        let mut parsed = Vec::with_capacity(lines.len());
+        for (code, seat, cards, arg) in lines {
+            if seat > 3 {
+                return Err(PyValueError::new_err("a seat is 0..3"));
+            }
+            parsed.push(match code {
+                0 => Line::Tichu(seat),
+                1 => Line::Grand(seat),
+                2 => Line::Pass(seat),
+                3 => Line::Play(seat, cards),
+                4 => Line::Wish(seat, arg.clamp(0, 255) as u8),
+                5 => Line::Dragon(seat, (arg >= 0).then_some(arg.min(255) as u8)),
+                _ => return Err(PyValueError::new_err(format!("unknown line code {code}"))),
+            });
+        }
+        let rec = Recorded {
+            hands,
+            scores: [scores.0, scores.1],
+            grand,
+            tichu,
+            schupfen: schupfen.iter().map(|(a, b, c)| [*a, *b, *c]).collect(),
+            lines: parsed,
+        };
+        let r = replay(&rec);
+        if let Some((at, why)) = r.failed {
+            let at = at.map_or("the exchange".to_string(), |i| format!("line {i}"));
+            out.push(pyo3::types::PyString::new(py, &format!("{at}: {why}")).into_any());
+            continue;
+        }
+        let n = r.decisions.len();
+        let mut kind = Vec::with_capacity(n);
+        let mut seat = Vec::with_capacity(n);
+        let mut target = Vec::with_capacity(n);
+        let mut features = Array2::<f32>::zeros((n, FEATURES));
+        let mut mask = Array2::<bool>::from_elem((n, PLAY_ACTIONS), false);
+        let mut x = SparseInput::default();
+        let mut combos = Vec::new();
+        for (i, d) in r.decisions.iter().enumerate() {
+            let g = &d.before;
+            let v = g.view(d.seat);
+            featurize(&v, g.public.current, &mut x);
+            for (k, val) in x.index.iter().zip(&x.value) {
+                features[[i, *k as usize]] += val;
+            }
+            seat.push(d.seat);
+            kind.push(match d.kind { Kind::Play => 0u8, Kind::Wish => 1, Kind::Dragon => 2, Kind::Schupfen => 3 });
+            target.push(match d.action {
+                Action::Pass => PASS_INDEX as i32,
+                Action::Play(c) | Action::Bomb(_, c) => play_index(&c).map_or(-1, |i| i as i32),
+                Action::Wish(r) => if r == 0 { 0 } else { r as i32 - 1 },
+                Action::Dragon(t) => match g.public.pending {
+                    Pending::Dragon { winner, .. } => if t == (winner + 3) % 4 { 0 } else { 1 },
+                    _ => -1,
+                },
+                Action::Schupfen(_) => -1,
+            });
+            if d.kind == Kind::Play {
+                let mut set = |c: &tichu_core::cards::Combo| {
+                    if let Some(k) = play_index(c) {
+                        mask[[i, k as usize]] = true;
+                    }
+                };
+                if g.public.is_bomb_window_seat(d.seat) {
+                    bomb_interrupts(g, d.seat).iter().for_each(&mut set);
+                } else {
+                    let p = &g.public;
+                    let pass = tichu_core::cards::legal_plays(
+                        g.hands[p.current as usize], p.trick.top.as_ref(), p.wish, &mut combos);
+                    combos.iter().for_each(&mut set);
+                    if pass {
+                        mask[[i, PASS_INDEX as usize]] = true;
+                    }
+                }
+            }
+        }
+        let end = r.end.expect("a replay that did not fail ends");
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("kind", PyArray1::from_vec(py, kind))?;
+        d.set_item("seat", PyArray1::from_vec(py, seat))?;
+        d.set_item("target", PyArray1::from_vec(py, target))?;
+        d.set_item("features", features.into_pyarray(py))?;
+        d.set_item("mask", mask.into_pyarray(py))?;
+        d.set_item("scores", (end.public.scores[0], end.public.scores[1]))?;
+        out.push(d.into_any());
+    }
+    Ok(out)
+}
+
 /// The cards of a bit set, for tests.
 #[pyfunction]
 fn cards_of(bits: u64) -> Vec<u8> {
@@ -443,5 +557,6 @@ fn tichu_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Round>()?;
     m.add_class::<Table>()?;
     m.add_function(wrap_pyfunction!(cards_of, m)?)?;
+    m.add_function(wrap_pyfunction!(replay_bsw, m)?)?;
     Ok(())
 }

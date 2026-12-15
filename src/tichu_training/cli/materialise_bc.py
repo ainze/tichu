@@ -83,6 +83,10 @@ def main(argv: list[str] | None = None) -> int:
                         "them, so wish/dragon rows are unaffected. This is a "
                         "MATERIALISE-time drop - the rows cannot be recovered "
                         "without re-materialising.")
+    p.add_argument("--engine", choices=("python", "rust"), default="python",
+                   help="Which engine replays the games (ADR-0050 phase 5). rust "
+                        "gives the same rows, about 10x faster; needs a current "
+                        "build of the tichu_rs module (scripts/build_rust.py).")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -108,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_action_space_version=ACTION_SPACE_VERSION,
         num_workers=args.workers,
         skip_forced_play=args.skip_forced_play,
+        engine=args.engine,
     )
 
     counts = materialise(
