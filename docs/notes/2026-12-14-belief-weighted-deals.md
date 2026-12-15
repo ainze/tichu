@@ -291,3 +291,22 @@ better at predicting, though the pricing check found little difference.
 a ranges net is trained on 26,496 self-play the same way (2,000,000 rows), both variants.
 Fresh deals (seed 12, 3,000 deals). A net passes if it keeps at least 2/3 of the gain of
 plain weighing and at most halves the uniform error.
+
+**Pricing test result (9,992 moves, seed 12).** Error against the real hands (-4.7), and
+share kept of the gain of plain weighing:
+
+| Deals | Error | Share kept |
+|---|---|---|
+| Uniform | +9.5 | |
+| Softened weighing (the running match) | +6.3 | 0.47 |
+| Plain weighing, softness 0.5 | +2.7 | 1 |
+| Net 26,496, rank by rank | +0.9 | 1.27 [1.01, 1.63] |
+| Net 26,496, each rank alone | +2.4 | 1.05 [0.83, 1.36] |
+| Net 37,376, rank by rank (other bot) | +1.5 | 1.17 [0.94, 1.51] |
+
+Passes. The rank-by-rank net beats plain weighing (gap -3.5 to -0.1 points).
+
+**Match (registered before it ran).** `match --ranges net_cond --b-stages 4,8,16,32,64`:
+Grandmaster searching in deals of the rank-by-rank ranges net (37,376) against Grandmaster
+as served, net 37,376, 5,000 deals, seed 20261216, desktop. Same bar: better if the 95%
+interval lies above zero.

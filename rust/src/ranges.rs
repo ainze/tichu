@@ -66,6 +66,12 @@ impl RangesNet {
         })
     }
 
+    /// Deals for the seat of `v`, one per call.
+    pub fn dealer<'a>(&'a self, v: &'a View) -> impl FnMut(&mut Rng) -> Game + 'a {
+        let mut chance = self.chances(v);
+        move |rng| deal_by_slots(v, rng, &mut chance)
+    }
+
     /// `n` deals for the seat of `v`.
     pub fn deals(&self, v: &View, n: usize, rng: &mut Rng) -> Vec<Game> {
         let mut chance = self.chances(v);

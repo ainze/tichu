@@ -53,13 +53,21 @@ pub fn is_searched(v: &View) -> bool {
 pub fn search(
     nets: &Nets, cfg: &Config, v: &View, ranked: &[Action], seed: u64, deadline: Option<Instant>,
 ) -> Option<Action> {
+    search_in(nets, cfg, v, ranked, seed, deadline, &mut |rng| sample_world(v, rng))
+}
+
+/// `search` in deals made by `deal`.
+pub fn search_in(
+    nets: &Nets, cfg: &Config, v: &View, ranked: &[Action], seed: u64, deadline: Option<Instant>,
+    deal: &mut dyn FnMut(&mut Rng) -> Game,
+) -> Option<Action> {
     let candidates = &ranked[..ranked.len().min(cfg.alternatives + 1)];
     let mut rng = Rng(seed);
     let mut live: Vec<usize> = (0..candidates.len()).collect();
     let mut values = vec![Vec::new(); candidates.len()];
     let mut done = 0;
     for (i, stage) in cfg.stages.iter().enumerate() {
-        let worlds: Vec<Game> = (done..*stage).map(|_| sample_world(v, &mut rng)).collect();
+        let worlds: Vec<Game> = (done..*stage).map(|_| deal(&mut rng)).collect();
         let moves: Vec<Action> = live.iter().map(|c| candidates[*c]).collect();
         let block = play_out(nets, cfg, v.seat, &moves, &worlds, deadline)?;
         for (c, block) in live.iter().zip(block) {

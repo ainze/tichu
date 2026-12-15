@@ -4,10 +4,11 @@
 //!     match --weights FILE --deals 1000 [--threads 8] [--seed 0]
 //!           [--stages 4,8,16] [--b-stages 4,8,16] [--full-net] [--b-full-net]
 //!
-//!           [--pools 256,2048] [--start 0] [--out FILE]
+//!           [--pools 256,2048] [--ranges NET] [--start 0] [--out FILE]
 //!
 //! --b-stages gives the other team a search too, to compare two settings. --pools lets
-//! the first team search in weighted deals, one step per pool. --out appends a line per
+//! the first team search in weighted deals, one step per pool; --ranges in deals
+//! made by a ranges net. --out appends a line per
 //! deal; --start skips the deals of an earlier run.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -18,7 +19,8 @@ use tichu_service::bot::Nets;
 use tichu_service::cards::Cards;
 use tichu_service::engine::{Game, Pending, Public};
 use tichu_service::net::Weights;
-use tichu_service::search::{is_searched, search, Config, Rng};
+use tichu_service::ranges::RangesNet;
+use tichu_service::search::{is_searched, search, search_in, Config, Rng};
 
 const MASTER: usize = 9;
 
@@ -36,6 +38,7 @@ struct Tally {
 struct Bot {
     cfg: Config,
     pools: Vec<usize>,
+    ranges: Option<RangesNet>,
 }
 
 /// Points of team 0 minus team 1. `bots[team]` is that team's search, if any.
@@ -57,20 +60,23 @@ fn play_round(nets: &Nets, bots: [Option<&Bot>; 2], deck: &[u8], seed: u64, t: &
         let v = table.round.game.view(actor);
         let mut ranked = Vec::new();
         let mut action = nets.act(&v, MASTER, Some(&mut ranked)).expect("a legal move");
-        if let Some(Bot { cfg, pools }) = bots[actor as usize % 2] {
+        if let Some(Bot { cfg, pools, ranges }) = bots[actor as usize % 2] {
             if is_searched(&v) {
                 let start = Instant::now();
                 let uniform = || search(nets, cfg, &v, &ranked, seed ^ step, None).unwrap();
-                let best = if pools.is_empty() {
+                let special = !pools.is_empty() || ranges.is_some();
+                let best = if let Some(net) = ranges {
+                    search_in(nets, cfg, &v, &ranked, seed ^ step, None, &mut net.dealer(&v)).unwrap()
+                } else if pools.is_empty() {
                     uniform()
                 } else {
                     search_weighted(nets, cfg, pools, &v, &ranked, &table.log, seed ^ step)
                 };
-                if bots.iter().flatten().all(|b| b.pools.is_empty()) || !pools.is_empty() {
+                if bots.iter().flatten().all(|b| b.pools.is_empty() && b.ranges.is_none()) || special {
                     t.search_ms.push(start.elapsed().as_secs_f64() * 1e3);
                     t.changed += (best != action) as usize;
                 }
-                if !pools.is_empty() {
+                if special {
                     t.differs += (best != uniform()) as usize;
                 }
                 action = best;
@@ -97,8 +103,9 @@ fn main() {
         })
     };
     let pools = get("--pools").map_or(vec![], |s| s.split(',').map(|n| n.parse().expect("a number")).collect());
-    let a = Bot { cfg: config("--stages", "--full-net").unwrap_or_default(), pools };
-    let b = config("--b-stages", "--b-full-net").map(|cfg| Bot { cfg, pools: vec![] });
+    let ranges = get("--ranges").map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap());
+    let a = Bot { cfg: config("--stages", "--full-net").unwrap_or_default(), pools, ranges };
+    let b = config("--b-stages", "--b-full-net").map(|cfg| Bot { cfg, pools: vec![], ranges: None });
     let file = get("--out").map(|p| Mutex::new(std::fs::File::options().create(true).append(true).open(p).unwrap()));
     let (n, seed) = (num("--deals", 1000), num("--seed", 0) as u64);
     let next = AtomicUsize::new(num("--start", 0));
