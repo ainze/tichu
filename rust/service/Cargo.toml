@@ -1,0 +1,12 @@
+[package]
+name = "tichu-service"
+version = "0.1.0"
+edition = "2021"
+description = "The bot service: /act, /call, /health, /metrics"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+crc32fast = "1"
+serde_json = "1"
+tichu-core = { path = "../core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }

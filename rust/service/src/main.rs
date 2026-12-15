@@ -25,15 +25,15 @@ use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tichu_service::actions::ACTION_SPACE_VERSION;
-use tichu_service::bot::Nets;
-use tichu_service::engine::Action;
-use tichu_service::features::FEATURIZER_VERSION;
-use tichu_service::net::Weights;
-use tichu_service::ranges::RangesNet;
-use tichu_service::search::{inconsistent, is_searched, search, search_in, Config};
-use tichu_service::wire::{action_to_json, observation, Observation};
-use tichu_service::{kernels, rule};
+use tichu_core::actions::ACTION_SPACE_VERSION;
+use tichu_core::bot::Nets;
+use tichu_core::engine::Action;
+use tichu_core::features::FEATURIZER_VERSION;
+use tichu_core::net::Weights;
+use tichu_core::ranges::RangesNet;
+use tichu_core::search::{inconsistent, is_searched, search, search_in, Config};
+use tichu_core::wire::{action_to_json, observation, Observation};
+use tichu_core::{kernels, rule};
 use tokio::sync::Semaphore;
 
 /// Each Difficulty and the Skill Decile its net plays at (None = the rule bot).

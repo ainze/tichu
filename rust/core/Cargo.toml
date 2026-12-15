@@ -1,0 +1,9 @@
+[package]
+name = "tichu-core"
+version = "0.1.0"
+edition = "2021"
+description = "Rules, Featurizer, Action Space, nets and search: the one engine (ADR-0050)"
+
+[dependencies]
+crc32fast = "1"
+serde_json = "1"

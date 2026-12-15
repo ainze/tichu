@@ -3,7 +3,7 @@
 //!
 //!     replaybench t.bin [w.safetensors]
 use std::{hint::black_box, time::Instant};
-use tichu_service::{actions::*, bot::Question, cards::*, engine::*, features::featurize, net::*};
+use tichu_core::{actions::*, bot::Question, cards::*, engine::*, features::featurize, net::*};
 const KINDS: [Kind; 8] = [
     Kind::Single,
     Kind::Pair,
