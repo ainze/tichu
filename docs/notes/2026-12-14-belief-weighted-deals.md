@@ -224,3 +224,28 @@ Pick the set that keeps the most on the even deals and compare it with the other
 odd ones, paired. A simpler set that is not worse there (95% interval of the gap holds
 zero, and at least 80% kept) is preferred. Set 11 is close to the whole hand, so it shows
 what any ranges could reach; whether a net can predict that much is a separate question.
+
+**Result of the third run (47,679 moves).** Share of the gain of plain weighing kept; the
+gap is in points per changed move against set 11, odd deals, 95% interval:
+
+| Set | All | Even | Odd | Odd: gap to set 11 |
+|---|---|---|---|---|
+| Weighted as in the match | 0.56 | 0.56 | 0.57 | |
+| 1 top cards | 0.40 | 0.43 | 0.37 | [+2.2, +4.2] |
+| 5 + straight | 0.51 | 0.54 | 0.49 | [+1.6, +3.5] |
+| 6 + low singles | 0.64 | 0.76 | 0.51 | [+1.5, +3.4] |
+| 8 + bands | 0.64 | 0.64 | 0.64 | [+0.9, +2.7] |
+| 9 + highest pair, triple | 0.67 | 0.67 | 0.67 | [+0.7, +2.5] |
+| 10 + plays to go out | 0.79 | 0.79 | 0.80 | [-0.1, +1.8] |
+| 7 + straight, low singles | 0.80 | 0.82 | 0.78 | [+0.0, +1.9] |
+| 3 = 7 + bomb | 0.80 | 0.77 | 0.82 | [-0.2, +1.6] |
+| 4 = 3 + kings, queens, pairs, triples | 0.91 | 0.85 | 0.98 | [-1.0, +0.7] |
+| 11 count of every rank | 0.95 | 0.95 | 0.95 | |
+
+- Set 11 is best on the even deals. On the odd ones sets 3, 4 and 10 are not shown worse
+  and keep at least 80%, so by the rule each may replace it. Over all deals sets 3, 7 and
+  10 are about 0.9 points worse than set 11 (interval above zero); set 4 is not.
+- The bomb adds nothing (3 against 7). Plays to go out, one number, does as well as
+  straight and low singles together.
+- Recommendation: set 4, or set 11 if a net predicts it as well. Which a net can learn is
+  the next test.
