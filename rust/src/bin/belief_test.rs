@@ -3,7 +3,7 @@
 //!     belief_test check   --weights W --deals N
 //!     belief_test survive --weights W --deals N --per-deal K --worlds 256,1024,...
 //!     belief_test reprice --weights W --tuned T --deals N --worlds N --share S
-//!     belief_test ranges  --weights W --tuned T --deals N --worlds N --share S --sets 1,3,11
+//!     belief_test ranges  --weights W --tuned T --deals N --worlds N --share S --sets 1,3,11 [--ranges NET]
 //!     belief_test gen     --weights W --deals N --per-deal K --out FILE (writes FILE and FILE.feat)
 //!     belief_test agree   --weights W --deals N --per-deal K
 //!     belief_test rounds  --weights W --rounds FILE --per-deal K --worlds N
@@ -18,6 +18,7 @@ use tichu_service::bot::Nets;
 use tichu_service::cards::*;
 use tichu_service::engine::*;
 use tichu_service::features::featurize;
+use tichu_service::ranges::{index, RangesNet};
 use tichu_service::net::{SparseInput, Weights};
 use tichu_service::search::*;
 
@@ -207,6 +208,8 @@ fn main() {
     let draws = args.num("--draws", 4);
     let sets: Vec<usize> = args.get("--sets").unwrap_or("0,1,2,3,4".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
+    let ranges_net = args.get("--ranges")
+        .map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap());
     let swaps = args.num("--swaps", 3000);
     let share = args.num("--share", 100) as u64;
     let next = AtomicUsize::new(0);
@@ -264,7 +267,19 @@ fn main() {
                                 continue;
                             }
                             lines.push(format!("{{\"deal\":{deal},{}}}",
-                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &sets, &mut rng)));
+                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &sets, ranges_net.as_ref(), &mut rng)));
+                        }
+                    }
+                    "nll" => {
+                        // The rows `gen` writes with the same seed, scored by --ranges.
+                        let net = ranges_net.as_ref().expect("--ranges");
+                        let mut picked: Vec<usize> = (0..moments.len()).collect();
+                        rng.shuffle(&mut picked);
+                        for i in picked.into_iter().take(per_deal) {
+                            let m = &moments[i];
+                            let truth: Vec<[u8; 3]> = slots().map(|c| split(&m.game.hands, m.seat, c)).to_vec();
+                            let lp = net.log_chance(&m.game.view(m.seat), &truth, &mut rng);
+                            lines.push(format!("{{\"deal\":{deal},\"nll\":{:.5}}}", -lp));
                         }
                     }
                     "gen" => {
@@ -516,7 +531,7 @@ fn redeal(v: &View, start: &Game, set: usize, swaps: usize, rng: &mut Rng) -> Ga
 #[allow(clippy::too_many_arguments)]
 fn price_ranges(
     nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, swaps: usize,
-    sets: &[usize], rng: &mut Rng,
+    sets: &[usize], ranges_net: Option<&RangesNet>, rng: &mut Rng,
 ) -> String {
     let v = m.game.view(m.seat);
     let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
@@ -556,6 +571,10 @@ fn price_ranges(
         }
         stay.push("0".into());
     }
+    if let Some(net) = ranges_net {
+        played.extend(net.deals(&v, draws, rng));
+        stay.push("0".into());
+    }
     for &set in sets.iter().filter(|s| **s < 12) {
         let (mut kept, mut all) = (0, 0);
         for d in &drawn {
@@ -576,13 +595,6 @@ fn price_ranges(
             m.past, gain[0], means.join(","), stay.join(","))
 }
 
-/// Index of a split of n cards among the 35 splits of 0 to 4 cards.
-fn split_index(x: [u8; 3]) -> usize {
-    let n = (x[0] + x[1] + x[2]) as usize;
-    let before = [0, 1, 4, 10, 20][n];
-    before + (0..x[0] as usize).map(|a| n - a + 1).sum::<usize>() + x[1] as usize
-}
-
 /// One training row: the net input of the seat to move, and per slot the true split, the
 /// splits that fit and the room left in each hand. Layout, little-endian: deal u32,
 /// features u16, labels 17 x u8, room 17 x 3 x u8, masks 17 x u64, then per feature an
@@ -594,9 +606,9 @@ fn training_row(m: &Moment, deal: u32, rng: &mut Rng, out: &mut Vec<u8>) {
     let (mut labels, mut rooms, mut masks) = (Vec::new(), Vec::new(), Vec::new());
     let g = deal_by_slots(&v, rng, |slot, options, chosen| {
         let mut mask = 0u64;
-        options.iter().for_each(|o| mask |= 1 << split_index(*o));
+        options.iter().for_each(|o| mask |= 1 << index(*o));
         masks.push(mask);
-        labels.push(split_index(truth[slot]) as u8);
+        labels.push(index(truth[slot]) as u8);
         for k in 0..3 {
             rooms.push(sizes[k] - chosen.iter().map(|c| c[k]).sum::<u8>());
         }
