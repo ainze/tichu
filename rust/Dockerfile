@@ -26,7 +26,11 @@ FROM scratch
 COPY --from=build /build/target/x86_64-unknown-linux-gnu/release/tichu-service /tichu-service
 COPY --from=weights /weights.safetensors /app/weights.safetensors
 ARG MODEL
+# Grandmaster deals its imagined hands with the ranges net trained for this model
+# (ADR-0051). The build fails if the export dir has none.
+COPY --from=models ${MODEL}/ranges.safetensors /app/ranges.safetensors
 ENV TICHU_MODEL_ID=${MODEL}
+ENV TICHU_RANGES=/app/ranges.safetensors
 USER 10001
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 CMD ["/tichu-service", "health"]

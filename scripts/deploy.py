@@ -41,7 +41,9 @@ TAG_KEY = "TICHU_INFERENCE_TAG"
 # The weights live in the MAIN checkout's data/, not in a worktree.
 DEFAULT_EXPORT_ROOT = Path(r"C:\workbench\tichu\data\export")
 # policy.pt + the 3 standalone nets; rust/Dockerfile turns them into one file.
-REQUIRED_WEIGHTS = ("policy.pt", "schupfen.pt", "tichu_call.pt", "grand_tichu_call.pt")
+# ranges.safetensors: the ranges net Grandmaster deals its imagined hands with (ADR-0051),
+# trained by scripts/train_ranges_net.py on self-play of the same net.
+REQUIRED_WEIGHTS = ("policy.pt", "schupfen.pt", "tichu_call.pt", "grand_tichu_call.pt", "ranges.safetensors")
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 
 ROOT = Path(__file__).resolve().parent.parent
