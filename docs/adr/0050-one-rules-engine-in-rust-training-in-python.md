@@ -1,6 +1,6 @@
 # ADR-0050: One rules engine, in Rust; training stays in Python
 
-- **Status:** Proposed.
+- **Status:** Accepted 2026-12-15 (Andries: "Implement all 6"). Being built; phase 0 done.
 - **Date:** 2026-12-14
 - **Amends:** [ADR-0049](0049-grandmaster-search-in-a-rust-service.md) §3 ("Training, evaluation and the rules they use stay in Python"). Once built, it also replaces the process pool of [ADR-0026](0026-full-strength-tournament-runs-in-parallel-processes.md) for our own nets.
 - **Related:** [migration plan](../notes/2026-12-14-rust-migration-plan.md) (measurements, phases, estimates), [co-train profile](../notes/2026-12-10-rust-cotrain-profile.md)

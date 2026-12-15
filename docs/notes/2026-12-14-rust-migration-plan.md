@@ -1,6 +1,6 @@
 # 2026-12-14: Plan for moving the hot path to Rust
 
-Decision record: [ADR-0050](../adr/0050-one-rules-engine-in-rust-training-in-python.md) (Proposed). Nothing here is built yet.
+Decision record: [ADR-0050](../adr/0050-one-rules-engine-in-rust-training-in-python.md) (Accepted 2026-12-15). Being built phase by phase.
 
 ## Short answers
 
