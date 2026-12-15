@@ -24,13 +24,15 @@ _NUM_CARDS = 56
 PERFECT_INFO_DIM: int = FEATURIZER_OUTPUT_DIM + _NUM_OPPONENTS * _NUM_CARDS
 
 
-def featurize_perfect_info(game_state, seat: int) -> np.ndarray:
+def featurize_perfect_info(game_state, seat: int, observable: np.ndarray | None = None) -> np.ndarray:
     """`(PERFECT_INFO_DIM,)` float32: the observable Feature Vector for `seat`
     followed by the three opponents' true hands on the `(3, 56)` relative-seat
     grid (next / partner / previous), flattened. Reuses `card_slot` so the grid
     indexing matches `own_hand` / `seen_cards` and `belief.emit`.
+    `observable`, when given, must be `featurize(game_state.private_view(seat))`.
     """
-    observable = featurize(game_state.private_view(seat))
+    if observable is None:  # callers that already featurized the seat pass it in
+        observable = featurize(game_state.private_view(seat))
     grid = np.zeros((_NUM_OPPONENTS, _NUM_CARDS), dtype=np.float32)
     rel_seats = ((seat + 1) % 4, (seat + 2) % 4, (seat + 3) % 4)
     for opp_idx, opp_seat in enumerate(rel_seats):

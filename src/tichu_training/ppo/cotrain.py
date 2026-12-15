@@ -408,7 +408,8 @@ class BatchedCoTrainPolicy:
         feats = [featurize(ps) for _seat, ps, _gs in decisions]
         features = torch.from_numpy(np.stack(feats))
         if self._perfect_info:
-            pi = [featurize_perfect_info(gs, seat) for seat, _ps, gs in decisions]
+            pi = [featurize_perfect_info(gs, seat, f)
+                  for (seat, _ps, gs), f in zip(decisions, feats)]
             crit_in = torch.from_numpy(np.stack(pi))
         else:
             crit_in = features

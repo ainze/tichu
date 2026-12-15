@@ -306,6 +306,9 @@ def _drive(
         dragon_groups: dict[RolloutPolicy, _PlayGroup] = {
             policy: _PlayGroup(), opponent_policy: _PlayGroup(),
         }
+        # This tick's Plays, stepped together after their Tichu Calls are asked in
+        # one batch per model (each game appears once per tick, so order is free).
+        plays: list[_PendingPlay] = []
         for run in runs:
             if run.done:
                 continue
@@ -329,8 +332,7 @@ def _drive(
                     legal = legal_actions(run.state)
                     if len(legal) == 1:
                         forced = next(iter(legal))
-                        _maybe_solicit_tichu(run, current, forced, model)
-                        _advance(run, forced, current, legal=legal)
+                        plays.append(_PendingPlay(run, current, forced, model, legal, False))
                         continue
                 group = groups[model]
                 group.meta.append((run, current, False, legal))
@@ -372,12 +374,13 @@ def _drive(
                     # decline of a closing-Pass window steps the deferred Pass.
                     _advance(run, choice.concrete_action, seat, in_window=True)
                     continue
-                # Tichu Call: solicited once per seat at its first non-Pass Play
-                # (ADR-0018). A call-capable model decides + records it via
-                # `act_call_batch`; a play-only model falls back to `should_call`. The
-                # +/-100 bonus lands in `round_outcome` either way.
-                _maybe_solicit_tichu(run, seat, choice.concrete_action, model)
-                _advance(run, choice.concrete_action, seat, legal=legal, in_window=in_window)
+                plays.append(
+                    _PendingPlay(run, seat, choice.concrete_action, model, legal, in_window))
+        # Tichu Call: solicited once per seat at its first non-Pass Play (ADR-0018),
+        # before the Play is stepped. The +/-100 bonus lands in `round_outcome`.
+        _solicit_tichu_batch(plays)
+        for p in plays:
+            _advance(p.run, p.action, p.seat, legal=p.legal, in_window=p.in_window)
         for model, group in schupfen_groups.items():
             if not group.batch:
                 continue
@@ -536,34 +539,48 @@ def _advance(
         run.done = True
 
 
-def _maybe_solicit_tichu(
-    run: _GameRun, seat: int, action: ConcreteAction, model: RolloutPolicy
-) -> None:
-    """Ask `seat` for a regular Tichu Call at its first non-Pass Play (ADR-0018) and
-    inject the caller into the state (preserving any Grand-Tichu callers). A
-    call-capable `model` decides (and a learner seat records) via `act_call_batch`;
-    otherwise the seat's frozen agent `should_call` decides. Grand-Tichu callers are
-    never asked Tichu (grand supersedes). A no-op on Pass and already-asked seats —
-    mirrors `tichu_eval.play_full.play_full_round`."""
-    if isinstance(action, Pass) or seat in run.asked_tichu:
-        return
-    run.asked_tichu.add(seat)
-    if seat in run.state.public.grand_tichu_callers:
-        return
-    private = run.state.private_view(seat)
-    if _supports_calls(model):
-        choice = model.act_call_batch("tichu", [(seat, private, run.state)])[0]
-        _record_call(run, seat, choice, "tichu")
-        called = bool(choice.called)
-    else:
-        called = _calls(run.seat_agents[seat], private, "tichu")
-    if called:
-        callers = frozenset(run.state.public.tichu_callers | {seat})
-        # `replace` keeps every GameState field — notably `schupfen_received`,
-        # which a bare GameState(hands, public) would reset to None for all seats.
-        run.state = replace(
-            run.state, public=replace(run.state.public, tichu_callers=callers),
-        )
+class _PendingPlay(NamedTuple):
+    run: "_GameRun"
+    seat: int
+    action: ConcreteAction
+    model: "RolloutPolicy"
+    legal: frozenset | None
+    in_window: bool
+
+
+def _solicit_tichu_batch(plays: list[_PendingPlay]) -> None:
+    """Ask Tichu Calls for a whole tick (ADR-0018): every seat making its first
+    non-Pass Play is asked in one `act_call_batch("tichu", ...)` per call-capable
+    model (asking one row at a time cost ~15% of a rollout); play-only models fall
+    back to the seat agent's `should_call`. Callers are injected before the Plays
+    are stepped."""
+    asks: dict[int, tuple] = {}
+    for p in plays:
+        run, seat = p.run, p.seat
+        if isinstance(p.action, Pass) or seat in run.asked_tichu:
+            continue
+        run.asked_tichu.add(seat)
+        if seat in run.state.public.grand_tichu_callers:
+            continue
+        model = p.model
+        if not _supports_calls(model):
+            if _calls(run.seat_agents[seat], run.state.private_view(seat), "tichu"):
+                _add_tichu_caller(run, seat)
+            continue
+        asks.setdefault(id(model), (model, []))[1].append(p)
+    for model, items in asks.values():
+        choices = model.act_call_batch(
+            "tichu", [(p.seat, p.run.state.private_view(p.seat), p.run.state) for p in items])
+        for p, choice in zip(items, choices):
+            _record_call(p.run, p.seat, choice, "tichu")
+            if choice.called:
+                _add_tichu_caller(p.run, p.seat)
+
+
+def _add_tichu_caller(run: _GameRun, seat: int) -> None:
+    callers = frozenset(run.state.public.tichu_callers | {seat})
+    # `replace` keeps every GameState field — notably `schupfen_received`.
+    run.state = replace(run.state, public=replace(run.state.public, tichu_callers=callers))
 
 
 def _calls(agent: Agent, private_state, kind: str) -> bool:

@@ -168,7 +168,7 @@ def test_catches_a_grand_state_without_the_start_score(monkeypatch):
 def test_catches_a_skipped_tichu_ask(monkeypatch):
     import tichu_training.ppo.rollout as rollout
 
-    monkeypatch.setattr(rollout, "_maybe_solicit_tichu", lambda *a, **k: None)
+    monkeypatch.setattr(rollout, "_solicit_tichu_batch", lambda *a, **k: None)
     _assert_caught("actor")
 
 

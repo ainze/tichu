@@ -89,7 +89,7 @@ class BatchedPolicy:
         for row, (seat, private_state, game_state) in enumerate(decisions):
             feats.append(featurize(private_state))
             if self._perfect_info:
-                pi_feats.append(featurize_perfect_info(game_state, seat))
+                pi_feats.append(featurize_perfect_info(game_state, seat, feats[-1]))
             candidates: dict[int, list] = {}
             for action in legal_actions_for(private_state):
                 try:
