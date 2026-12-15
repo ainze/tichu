@@ -208,8 +208,10 @@ fn main() {
     let draws = args.num("--draws", 4);
     let sets: Vec<usize> = args.get("--sets").unwrap_or("0,1,2,3,4".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
-    let ranges_net = args.get("--ranges")
-        .map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap());
+    let ranges_nets: Vec<RangesNet> = args.get("--ranges").map_or(vec![], |list| {
+        list.split(',').map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap()).collect()
+    });
+    let ranges_net = ranges_nets.first();
     let swaps = args.num("--swaps", 3000);
     let share = args.num("--share", 100) as u64;
     let next = AtomicUsize::new(0);
@@ -267,12 +269,12 @@ fn main() {
                                 continue;
                             }
                             lines.push(format!("{{\"deal\":{deal},{}}}",
-                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &sets, ranges_net.as_ref(), &mut rng)));
+                                price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &sets, &ranges_nets, &mut rng)));
                         }
                     }
                     "nll" => {
                         // The rows `gen` writes with the same seed, scored by --ranges.
-                        let net = ranges_net.as_ref().expect("--ranges");
+                        let net = ranges_net.expect("--ranges");
                         let mut picked: Vec<usize> = (0..moments.len()).collect();
                         rng.shuffle(&mut picked);
                         for i in picked.into_iter().take(per_deal) {
@@ -545,7 +547,7 @@ fn redeal(v: &View, start: &Game, set: usize, swaps: usize, rng: &mut Rng) -> Ga
 #[allow(clippy::too_many_arguments)]
 fn price_ranges(
     nets: &Nets, log: &[Event], m: &Moment, other: Action, n: usize, draws: usize, swaps: usize,
-    sets: &[usize], ranges_net: Option<&RangesNet>, rng: &mut Rng,
+    sets: &[usize], ranges_nets: &[RangesNet], rng: &mut Rng,
 ) -> String {
     let v = m.game.view(m.seat);
     let worlds: Vec<Game> = (0..n).map(|_| sample_world(&v, rng)).collect();
@@ -585,7 +587,7 @@ fn price_ranges(
         }
         stay.push("0".into());
     }
-    if let Some(net) = ranges_net {
+    for net in ranges_nets {
         played.extend(net.deals(&v, draws, rng));
         stay.push("0".into());
     }
