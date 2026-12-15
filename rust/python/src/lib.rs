@@ -14,6 +14,7 @@ use tichu_core::net::SparseInput;
 /// One Round, for tests and tools. Actions are the 14-byte format of
 /// `rust/parity/trace.py` (`trace.encode`).
 #[pyclass(module = "tichu_rs")]
+#[derive(Clone)]
 struct Round {
     round: EngineRound,
     done: bool,
@@ -47,15 +48,21 @@ fn legal_actions(round: &EngineRound, seat: u8) -> Vec<Action> {
 impl Round {
     /// Cards are bit sets over the 56 card slots (`card_slots.card_slot`).
     #[new]
-    #[pyo3(signature = (hands, scores=(0, 0), grand=0))]
-    fn new(hands: [u64; 4], scores: (i32, i32), grand: u8) -> PyResult<Self> {
+    /// `grand` and `tichu` are seat bit sets of the calls made before the exchange.
+    #[pyo3(signature = (hands, scores=(0, 0), grand=0, tichu=0))]
+    fn new(hands: [u64; 4], scores: (i32, i32), grand: u8, tichu: u8) -> PyResult<Self> {
         if hands.iter().fold(0u64, |a, h| a | h).count_ones() != 56
             || hands.iter().map(|h| h.count_ones()).sum::<u32>() != 56
         {
             return Err(PyValueError::new_err("the four hands must hold each of the 56 cards once"));
         }
-        let game = Game::at_schupfen(hands, [scores.0, scores.1], grand & 15);
+        let mut game = Game::at_schupfen(hands, [scores.0, scores.1], grand & 15);
+        game.public.tichu = tichu & 15;
         Ok(Round { round: EngineRound::new(game), done: false })
+    }
+
+    fn copy(&self) -> Self {
+        self.clone()
     }
 
     /// (seat, whether it is asked in a Bomb Window).
@@ -121,6 +128,29 @@ impl Round {
         Ok(self.done)
     }
 
+    /// A bomb by any seat while a trick is open, outside a Bomb Window: recorded
+    /// human Rounds do this. Raises ValueError unless the seat holds the bomb and
+    /// it beats the top.
+    fn interrupt(&mut self, action: &[u8]) -> PyResult<bool> {
+        if self.done || action.len() != 14 || action[0] > 7 || action[4] != 1 {
+            return Err(PyValueError::new_err("an out-of-turn bomb, in the trace format"));
+        }
+        let cards = u64::from_le_bytes(action[6..14].try_into().unwrap());
+        let seat = (0..4u8).find(|s| self.round.game.hands[*s as usize] & cards == cards && cards != 0);
+        let Some(seat) = seat else {
+            return Err(PyValueError::new_err("nobody holds that bomb"));
+        };
+        let a = decode(action, seat);
+        let Action::Bomb(_, c) = a else { unreachable!() };
+        let p = &self.round.game.public;
+        let beats = p.trick.top.as_ref().is_some_and(|top| c.beats(top));
+        if p.pending != Pending::None || !beats {
+            return Err(PyValueError::new_err(format!("seat {seat} may not bomb with {a:?} now")));
+        }
+        self.done = self.round.interrupt(a);
+        Ok(self.done)
+    }
+
     /// `seat` calls Tichu (the driver asks at its first non-Pass Play).
     fn call_tichu(&mut self, seat: u8) -> PyResult<()> {
         if seat > 3 {
@@ -145,6 +175,11 @@ impl Round {
     #[getter]
     fn hands(&self) -> [u64; 4] {
         self.round.game.hands
+    }
+
+    /// Everything the parity trace compares, as `trace.state_bytes` writes it.
+    fn state_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &state_bytes(&self.round.game))
     }
 
     /// crc32 of everything the parity trace compares (`trace.state_bytes`).
