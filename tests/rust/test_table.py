@@ -120,3 +120,24 @@ def test_bad_deals_are_refused():
         rs.Table([h], [[x >> 1 for x in p]], [(0, 0)], [(0, 1, 0, 1)])
     with pytest.raises(ValueError):
         rs.Table([h, h], [p], [(0, 0)], [(0, 1, 0, 1)])
+
+
+def test_the_gate_plays_through_rust_when_asked(tmp_path, monkeypatch):
+    """`greedy_pair_margins(engine="rust")` goes to `play_positions_rust`; an
+    opponent of an older featurizer generation stays on the Python path."""
+    import tichu_eval.rust_match as rm
+    from tichu_training.ppo import greedy_gate
+
+    calls = []
+    monkeypatch.setattr(rm, "load_match_nets", lambda **kw: kw["checkpoint_path"])
+    monkeypatch.setattr(rm, "play_positions_rust",
+                        lambda a, b, pos, **kw: calls.append((a, b)) or (np.zeros(2), np.zeros(2)))
+    kw = dict(checkpoint_path="L", schupfen_path="s", tichu_call_path="t", grand_call_path="g")
+    greedy_gate.greedy_pair_margins(kw, {**kw, "checkpoint_path": "O"}, [None],
+                                    skill_decile=9, engine="rust")
+    assert calls == [("L", "O")]
+    monkeypatch.setattr(greedy_gate, "collect_pair_deltas",
+                        lambda *a, **k: calls.append("python") or (np.zeros(2), np.zeros(2)))
+    greedy_gate.greedy_pair_margins(kw, kw, [None], skill_decile=9, engine="rust",
+                                    opp_featurizer_version="v7")
+    assert calls[-1] == "python"

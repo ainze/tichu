@@ -585,6 +585,14 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             # per opponent; with rollout_device on a GPU, no second set of CUDA
             # contexts). Chunks = rollout_workers; greedy_workers is then unused.
             greedy_shared_pool = bool(gate_cfg.get("greedy_shared_pool", False))
+            # greedy_engine: rust plays the gate's Rounds in the Rust engine, in this
+            # process, nets batched on greedy_rust_device (ADR-0050 phase 3). Opponents
+            # of an older featurizer generation still play through Python.
+            greedy_engine = str(gate_cfg.get("greedy_engine", "python"))
+            if greedy_engine not in ("python", "rust"):
+                raise ValueError(f"promotion_gate.greedy_engine must be python or rust, got {greedy_engine!r}")
+            greedy_rust_device = (resolve_device(gate_cfg.get("greedy_rust_device", "cuda"))
+                                  if greedy_engine == "rust" else "cpu")
             gate_arch_cfg = _arch_cfg(config)
             from tichu_training.ppo.promotion_gate import PromotionGate
             from tichu_training.ppo.rollout_parallel import save_rollout_weights as _save_champion
@@ -761,6 +769,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             workers=n_workers, export_root=run_dir / "_gate_export",
             featurizer_versions=gate_featurizer_versions,
             lockstep=greedy_lockstep, device=greedy_device, pool=shared,
+            engine=greedy_engine, rust_device=greedy_rust_device,
         )
         if progress:
             # Report the POOL DEPTH each opponent now carries, not just "done". Under
