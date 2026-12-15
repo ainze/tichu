@@ -346,3 +346,12 @@ Runs, in order:
 If a control misses, the bridge is suspect and 3 is not reported as a result. The ranges
 net and the play-outs both assume opponents play like 37,376; iter15360 plays somewhat
 differently, so 3 is not expected to equal 23.4 plus the Master gap.
+
+**Results (2026-12-15).** Both controls pass: ranges Grandmaster against Python Master
++21.46 [+17.52, +25.27] (holds +23.4); Rust Master against iter15360 +9.21 [+5.73,
++12.42] (holds +10). **Ranges Grandmaster against iter15360: +28.11 [+24.76, +31.25]**,
+play +16.80, calls +11.31. Grandmaster as served against iter15360, same deals: +14.80
+[+11.26, +18.11]. The weighing match on the tower ended at +13.28 [+11.36, +15.20]
+(5,000 deals), the same as the ranges net at 40 times the cost.
+
+Decision: ADR-0051, ranges on by default in the image.

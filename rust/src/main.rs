@@ -6,7 +6,8 @@
 //!   TICHU_SEARCH_WORKERS     searches at once (default: one per core)
 //!   TICHU_SEARCH_TIME_LIMIT  seconds before Grandmaster plays Master's move (10)
 //!   TICHU_REQUIRE_V7, _V8    1 = refuse states without the newer fields
-//!   TICHU_RANGES             ranges net: Grandmaster searches in its deals (unset: uniform)
+//!   TICHU_RANGES             ranges net: Grandmaster searches in its deals (unset: uniform
+//!                            deals; the image sets it, ADR-0051)
 //!   PORT                     default 8000
 //!
 //! `tichu-service health` prints a running service's /health and fails if it is not
@@ -169,7 +170,8 @@ impl App {
             "easy" => Some("rule".into()),
             "grandmaster" => {
                 let worlds = self.search.stages.last()?;
-                self.model_id.as_ref().map(|m| format!("{m}+search{worlds}"))
+                let ranges = if self.ranges.is_some() { "+ranges" } else { "" };
+                self.model_id.as_ref().map(|m| format!("{m}+search{worlds}{ranges}"))
             }
             _ => self.model_id.clone(),
         }

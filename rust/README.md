@@ -2,8 +2,10 @@
 
 The bot service in Rust: the same `/act`, `/call`, `/health` and `/metrics` as
 `src/tichu_inference`, with all five Difficulties. Medium, Hard and Master play what
-Python plays. Grandmaster runs the same Value Search (ADR-0049), but its imagined
-deals and its int8 net differ from PyTorch's, so it picks a different move now and then.
+Python plays. Grandmaster runs the Value Search of ADR-0049, but deals its imagined
+hands with a ranges net (ADR-0051, `ranges.rs`) instead of at random, and plays them
+out with an int8 net. The export dir must hold `ranges.safetensors` next to the four
+nets; `scripts/train_ranges_net.py` trains it on self-play of the same net.
 
 ```text
 src/
@@ -12,8 +14,9 @@ src/
 ├── kernels.rs, net.rs      # float and int8 matrix code (AVX2 / AVX-512), the four nets
 ├── bot.rs, rule.rs         # one answer from the nets; the Easy bot
 ├── search.rs               # Value Search, all play-outs of a stage in one batch
+├── ranges.rs, belief.rs    # the ranges net and dealing by it; weighing past moves
 ├── wire.rs, main.rs        # JSON and the web service
-└── bin/                    # netbench, trace_check, answer_check, match
+└── bin/                    # netbench, trace_check, answer_check, match, belief_test
 ```
 
 Needs a CPU with AVX2. A new featurizer, action space or net shape needs code here too;
