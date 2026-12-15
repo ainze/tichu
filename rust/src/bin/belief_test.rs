@@ -207,7 +207,7 @@ fn main() {
         .split(',').map(|s| s.parse().unwrap()).collect();
     let draws = args.num("--draws", 4);
     let sets: Vec<usize> = args.get("--sets").unwrap_or("0,1,2,3,4".into())
-        .split(',').map(|s| s.parse().unwrap()).collect();
+        .split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     let ranges_nets: Vec<RangesNet> = args.get("--ranges").map_or(vec![], |list| {
         list.split(',').map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap()).collect()
     });
