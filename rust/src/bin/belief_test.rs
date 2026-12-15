@@ -4,6 +4,7 @@
 //!     belief_test survive --weights W --deals N --per-deal K --worlds 256,1024,...
 //!     belief_test reprice --weights W --tuned T --deals N --worlds N --share S
 //!     belief_test ranges  --weights W --tuned T --deals N --worlds N --share S --sets 1,3,11
+//!     belief_test gen     --weights W --deals N --per-deal K --out FILE (writes FILE and FILE.feat)
 //!     belief_test agree   --weights W --deals N --per-deal K
 //!     belief_test rounds  --weights W --rounds FILE --per-deal K --worlds N
 //!
@@ -16,7 +17,8 @@ use tichu_service::belief::*;
 use tichu_service::bot::Nets;
 use tichu_service::cards::*;
 use tichu_service::engine::*;
-use tichu_service::net::Weights;
+use tichu_service::features::featurize;
+use tichu_service::net::{SparseInput, Weights};
 use tichu_service::search::*;
 
 const MASTER: usize = 9;
@@ -264,6 +266,17 @@ fn main() {
                             lines.push(format!("{{\"deal\":{deal},{}}}",
                                 price_ranges(&nets, &log, m, other, counts[0], draws, swaps, &sets, &mut rng)));
                         }
+                    }
+                    "gen" => {
+                        let mut picked: Vec<usize> = (0..moments.len()).collect();
+                        rng.shuffle(&mut picked);
+                        let mut bytes = Vec::new();
+                        for i in picked.into_iter().take(per_deal) {
+                            training_row(&moments[i], deal as u32, &mut rng, &mut bytes);
+                        }
+                        let mut out = out.lock().unwrap();
+                        out.write_all(&bytes).unwrap();
+                        continue;
                     }
                     "agree" => {
                         for _ in 0..per_deal.min(moments.len()) {
@@ -561,4 +574,44 @@ fn price_ranges(
         .map(|g| format!("{:.3}", g.iter().sum::<f64>() / draws as f64)).collect();
     format!("\"events\":{},\"real\":{},\"drawn\":[{}],\"stay\":[{}]",
             m.past, gain[0], means.join(","), stay.join(","))
+}
+
+/// Index of a split of n cards among the 35 splits of 0 to 4 cards.
+fn split_index(x: [u8; 3]) -> usize {
+    let n = (x[0] + x[1] + x[2]) as usize;
+    let before = [0, 1, 4, 10, 20][n];
+    before + (0..x[0] as usize).map(|a| n - a + 1).sum::<usize>() + x[1] as usize
+}
+
+/// One training row: the net input of the seat to move, and per slot the true split, the
+/// splits that fit and the room left in each hand. Layout, little-endian: deal u32,
+/// features u16, labels 17 x u8, room 17 x 3 x u8, masks 17 x u64, then per feature an
+/// index u16 and a value f32.
+fn training_row(m: &Moment, deal: u32, rng: &mut Rng, out: &mut Vec<u8>) {
+    let v = m.game.view(m.seat);
+    let truth: Vec<[u8; 3]> = slots().map(|c| split(&m.game.hands, m.seat, c)).to_vec();
+    let sizes = [1, 2, 3].map(|o| v.public.hand_sizes[((m.seat + o) % 4) as usize]);
+    let (mut labels, mut rooms, mut masks) = (Vec::new(), Vec::new(), Vec::new());
+    let g = deal_by_slots(&v, rng, |slot, options, chosen| {
+        let mut mask = 0u64;
+        options.iter().for_each(|o| mask |= 1 << split_index(*o));
+        masks.push(mask);
+        labels.push(split_index(truth[slot]) as u8);
+        for k in 0..3 {
+            rooms.push(sizes[k] - chosen.iter().map(|c| c[k]).sum::<u8>());
+        }
+        options.iter().map(|o| (*o == truth[slot]) as u8 as f64).collect()
+    });
+    assert!(slots().map(|c| split(&g.hands, m.seat, c)).to_vec() == truth, "the truth must fit");
+    let mut input = SparseInput::default();
+    featurize(&v, m.seat, &mut input);
+    out.extend(deal.to_le_bytes());
+    out.extend((input.index.len() as u16).to_le_bytes());
+    out.extend(&labels);
+    out.extend(&rooms);
+    masks.iter().for_each(|m| out.extend(m.to_le_bytes()));
+    for (i, x) in input.index.iter().zip(&input.value) {
+        out.extend((*i as u16).to_le_bytes());
+        out.extend(x.to_le_bytes());
+    }
 }
