@@ -317,3 +317,5 @@ against Master (the net without search), 5,000 deals, seed 20261217, desktop.
 **Result: ranges Grandmaster against Grandmaster as served: +13.08 points a round
 [+10.90, +15.25], 5,000 deals.** 3.6% of 187,460 searched moves changed; search 78 ms mean,
 390 ms p95 on a busy desktop core (served search: about 60 ms).
+
+**Result: ranges Grandmaster against Master: 5000 deals: +23.43 points a round [+21.64, +25.22], 3.2% of 188605 searched moves changed (4.0% not as in uniform deals), search mean 75 p95 380 ms, 2764 s**
