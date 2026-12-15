@@ -17,7 +17,7 @@ use tichu_core::net::SparseInput;
 
 /// One Round, for tests and tools. Actions are the 14-byte format of
 /// `rust/parity/trace.py` (`trace.encode`).
-#[pyclass(module = "tichu_rs")]
+#[pyclass(module = "tichu_rs", skip_from_py_object)]
 #[derive(Clone)]
 struct Round {
     round: EngineRound,
@@ -194,7 +194,7 @@ impl Round {
 
 /// Many Rounds played at once by nets in Python (ADR-0050 phase 3): see
 /// `tichu_core::table` and `tichu_eval.rust_match`.
-#[pyclass(module = "tichu_rs")]
+#[pyclass(module = "tichu_rs", skip_from_py_object)]
 struct Table {
     rounds: Vec<TableRound>,
     pending: Vec<Option<Ask>>,
@@ -274,6 +274,81 @@ impl Table {
             self.groups.push((net, rows));
         }
         Ok(out)
+    }
+
+    /// `asks` with what a learner records besides the net input: a list of dicts
+    /// with keys net, agent, rounds, seats, window (bool[B]), head (u8[B]: 0 play,
+    /// 1 wish, 2 Dragon; policy only), features, mask (the trunk mask, policy
+    /// only), legal (bool[B, PLAY_ACTIONS]: the Intents to sample from, the Pass
+    /// included in a Bomb Window; play rows only, else all False) and hands
+    /// (u64[B, 4]: every seat's cards, for a perfect-information critic).
+    fn asks_full<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        let plain = self.asks(py)?;
+        let mut out = Vec::new();
+        for (g, t) in plain.iter().enumerate() {
+            let d = pyo3::types::PyDict::new(py);
+            for (k, key) in ["net", "agent", "rounds", "features", "mask"].iter().enumerate() {
+                d.set_item(key, t.get_item(k)?)?;
+            }
+            let (net, rows) = &self.groups[g];
+            let b = rows.len();
+            let mut seats = Vec::with_capacity(b);
+            let mut window = Vec::with_capacity(b);
+            let mut head = Vec::with_capacity(b);
+            let mut legal = Array2::<bool>::from_elem((b, PLAY_ACTIONS), false);
+            let mut hands = Array2::<u64>::zeros((b, 4));
+            for (r, i) in rows.iter().enumerate() {
+                let a = self.pending[*i].as_ref().unwrap();
+                seats.push(a.seat);
+                window.push(a.window);
+                let h = self.rounds[*i].hands_now();
+                for s in 0..4 {
+                    hands[[r, s]] = h[s];
+                }
+                if *net == Net::Policy {
+                    let hd = self.rounds[*i].policy_head();
+                    head.push(hd as u8);
+                    if hd == Head::Play {
+                        for w in self.rounds[*i].policy_options() {
+                            legal[[r, *w as usize]] = true;
+                        }
+                    }
+                }
+            }
+            d.set_item("seats", PyArray1::from_vec(py, seats))?;
+            d.set_item("window", PyArray1::from_vec(py, window))?;
+            d.set_item("head", PyArray1::from_vec(py, head))?;
+            d.set_item("legal", legal.into_pyarray(py))?;
+            d.set_item("hands", hands.into_pyarray(py))?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    /// Answers to the last `asks` as choices made in Python, one int array per
+    /// group: [B] for the policy (the index in its head) and the Calls (0 / 1),
+    /// [B, 3] card slots for Schupfen. ValueError on an illegal choice.
+    fn answer_choices(&mut self, answers: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        if answers.len() != self.groups.len() {
+            return Err(PyValueError::new_err("one answer per group of the last asks()"));
+        }
+        let groups = std::mem::take(&mut self.groups);
+        for ((net, rows), ans) in groups.iter().zip(answers) {
+            let a: numpy::PyReadonlyArrayDyn<i64> = ans.extract()?;
+            let a = a.as_array();
+            if a.shape()[0] != rows.len() {
+                return Err(PyValueError::new_err("an answer needs one row per asked Round"));
+            }
+            for (r, i) in rows.iter().enumerate() {
+                let choice: Vec<i64> = if a.ndim() == 1 { vec![a[[r]]] } else {
+                    (0..a.shape()[1]).map(|k| a[[r, k]]).collect()
+                };
+                self.pending[*i] = self.rounds[*i]
+                    .answer_choice(*i, *net, &choice)
+                    .map_err(|e| PyValueError::new_err(format!("Round {i}: {e}")))?;
+            }
+        }
+        Ok(())
     }
 
     /// The nets' answers to the last `asks`, one per group in order: the logits
