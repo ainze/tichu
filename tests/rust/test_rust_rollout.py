@@ -194,3 +194,21 @@ def test_every_recorded_step_is_the_move_rust_played(team):
         diff = _replay_against_steps(keep[0].log(i), p, by_round[i], team)
         assert all(t.reward == diff for t in by_round[i].values())
     assert kinds == {"grand", "schupfen", "tichu", "play", "wish", "dragon"}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_nets_on_the_gpu_sample_there_and_still_record_rust_moves():
+    from tichu_training.ppo.on_device import OnDevice
+    pol = _policy(3)
+    for name in ("play_model", "schupfen_model", "critic"):
+        setattr(pol, name, OnDevice(getattr(pol, name), "cuda"))
+    pol.call_models = {k: OnDevice(m, "cuda") for k, m in pol.call_models.items()}
+    pos = generate_full_position_pool(seed=77, n=60)
+    keep = []
+    trajs = collect_rollout_rust(pos, pol, learner_team=0, keep_table=keep)
+    by_round = [dict() for _ in pos]
+    for k, t in enumerate(trajs):
+        by_round[k // 2][t.seat] = t
+    for i, p in enumerate(pos):
+        diff = _replay_against_steps(keep[0].log(i), p, by_round[i], 0)
+        assert all(t.reward == diff for t in by_round[i].values())

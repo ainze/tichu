@@ -65,6 +65,23 @@ class _Nets:
         self.skill = int(policy._skill)
         self.perfect_info = bool(policy._perfect_info)
         self.gen = policy._gen
+        # A net behind `OnDevice` is called here on its device directly, and
+        # sampled there: only the chosen indices come back, not [B, 1809] logits.
+        self.play_on, self.device = _unwrap(self.play)
+        self.calls_on = {k: _unwrap(m)[0] for k, m in self.calls.items()}
+        if self.device.type == "cpu":
+            self.dev_gen = self.gen
+        else:
+            seed = int(torch.randint(0, 2**62, (1,), generator=self.gen))
+            self.dev_gen = torch.Generator(device=self.device).manual_seed(seed)
+
+
+def _unwrap(model):
+    from tichu_training.ppo.on_device import OnDevice
+
+    if isinstance(model, OnDevice):
+        return model.inner, model.device
+    return model, torch.device("cpu")
 
 
 def _sample(logits: torch.Tensor, legal: torch.Tensor | None, gen) -> tuple[torch.Tensor, torch.Tensor]:
@@ -75,7 +92,7 @@ def _sample(logits: torch.Tensor, legal: torch.Tensor | None, gen) -> tuple[torc
     if legal is not None:
         logits = logits.masked_fill(~legal, float("-inf"))
     logp = torch.log_softmax(logits, dim=-1)
-    u = torch.rand(logp.shape, generator=gen).clamp_(min=1e-12)
+    u = torch.rand(logp.shape, generator=gen, device=logp.device).clamp_(min=1e-12)
     idx = torch.argmax(logp - torch.log(-torch.log(u)), dim=-1)
     return idx, logp.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
 
@@ -96,16 +113,20 @@ def _decide(nets: _Nets, g: dict):
         head = g["head"]
         trunk = trunk_play_masks(legal, window)
         trunk[torch.from_numpy(head != 0)] = False  # zeros off a Play (wish / Dragon)
-        out = forward_play_model(nets.play, features, skill, trunk)
+        dev = nets.device
+        legal_d = legal.to(dev, non_blocking=True)
+        out = forward_play_model(nets.play_on, features.to(dev, non_blocking=True),
+                                 skill.to(dev), trunk.to(dev, non_blocking=True))
         choice = torch.empty(n, dtype=torch.long)
         logp = torch.empty(n)
         for h, name in _HEADS.items():
             sel = torch.from_numpy(np.nonzero(head == h)[0])
             if len(sel) == 0:
                 continue
-            logits = out[_OUT[name]][sel].float()
-            idx, lp = _sample(logits, legal[sel] if name == "play" else None, nets.gen)
-            choice[sel], logp[sel] = idx, lp
+            sel_d = sel.to(dev)
+            logits = out[_OUT[name]][sel_d].float()
+            idx, lp = _sample(logits, legal_d[sel_d] if name == "play" else None, nets.dev_gen)
+            choice[sel], logp[sel] = idx.cpu(), lp.cpu()
         cl, ll, vl, wl = choice.tolist(), logp.tolist(), values.tolist(), g["window"].tolist()
         for r in range(n):
             name = _HEADS[int(head[r])]
@@ -122,7 +143,9 @@ def _decide(nets: _Nets, g: dict):
             rows.append(("schupfen", idx[r], ll[r], vl[r], features[r],
                          hand_masks[r], crit_in[r] if nets.perfect_info else None, False))
         return idx.numpy().astype(np.int64), rows
-    idx, lp = _sample(nets.calls[net](features, skill).float(), None, nets.gen)
+    call_logits = nets.calls_on[net](features.to(nets.device), skill.to(nets.device)).float()
+    idx, lp = _sample(call_logits, None, nets.dev_gen)
+    idx, lp = idx.cpu(), lp.cpu()
     il, ll, vl = idx.tolist(), lp.tolist(), values.tolist()
     for r in range(n):
         rows.append((net, il[r], ll[r], vl[r], features[r], None,
