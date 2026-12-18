@@ -495,16 +495,14 @@ def test_pooled_gate_accumulates_across_greedy_windows_in_the_csv(tmp_path):
     assert all(r["promoted"] == "0" for r in rows)
 
 
-def test_vine_reference_requires_the_promotion_gate(tmp_path):
-    # vine.reference: champion makes the gate's champion file the Reference Field
-    # (ADR-0040) — without the gate there is no champion file and no promotion to
-    # advance it, so the config must be rejected loudly at startup.
+def test_a_vine_config_is_refused(tmp_path):
+    # Vine play advantages were removed in phase 6 of ADR-0050: a config that
+    # still asks for them must fail at startup, not train without them.
     import pytest
     config = _config(tmp_path, threshold=0.0)
-    config["promotion_gate"]["enabled"] = False
     config["vine"] = {"enabled": True, "reference": "champion"}
 
-    with pytest.raises(ValueError, match="vine.reference"):
+    with pytest.raises(ValueError, match="vine"):
         run_cotrain_training(config, progress=False)
 
 
