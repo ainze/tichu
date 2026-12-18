@@ -6,6 +6,7 @@
 //! at the same states (ADR-0050 phase 5).
 
 use crate::cards::*;
+use crate::actions::{play_index, PASS_INDEX};
 use crate::engine::{Action, Game, Pending};
 
 /// One line of a recorded Round after the exchange.
@@ -53,6 +54,49 @@ pub struct Decision {
     pub seat: u8,
     pub action: Action,
     pub before: Game,
+    /// The line the Decision answers (None for the exchange). A Wish decline the
+    /// replay adds sits before this line and is `synthetic`.
+    pub line: Option<usize>,
+    pub synthetic: bool,
+}
+
+impl Decision {
+    /// The training target: for a Play the Action Index (-1 for a shape the
+    /// Action Space cannot hold), for a Wish 0 (none) or rank - 1, for a Dragon
+    /// give 0 (the winner's left opponent) or 1; -1 for Schupfen.
+    pub fn target(&self) -> i32 {
+        match self.action {
+            Action::Pass => PASS_INDEX as i32,
+            Action::Play(c) | Action::Bomb(_, c) => play_index(&c).map_or(-1, |i| i as i32),
+            Action::Wish(r) => if r == 0 { 0 } else { r as i32 - 1 },
+            Action::Dragon(t) => match self.before.public.pending {
+                Pending::Dragon { winner, .. } => if t == (winner + 3) % 4 { 0 } else { 1 },
+                _ => -1,
+            },
+            Action::Schupfen(_) => -1,
+        }
+    }
+
+    /// The Action Indexes a Play Decision could have chosen: on turn every legal
+    /// play and the Pass, at a Bomb Window the bombs the seat may drop.
+    pub fn play_mask(&self, combos: &mut Vec<Combo>, mut set: impl FnMut(usize)) {
+        let g = &self.before;
+        let mut add = |c: &Combo| {
+            if let Some(k) = play_index(c) {
+                set(k as usize);
+            }
+        };
+        if g.public.is_bomb_window_seat(self.seat) {
+            bomb_interrupts(g, self.seat).iter().for_each(&mut add);
+        } else {
+            let p = &g.public;
+            let pass = legal_plays(g.hands[p.current as usize], p.trick.top.as_ref(), p.wish, combos);
+            combos.iter().for_each(&mut add);
+            if pass {
+                set(PASS_INDEX as usize);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -103,8 +147,8 @@ impl Run {
         self.r.steps += 1;
     }
 
-    fn record(&mut self, kind: Kind, seat: u8, action: Action, before: Game) {
-        self.r.decisions.push(Decision { kind, seat, action, before });
+    fn record(&mut self, kind: Kind, seat: u8, action: Action, before: Game, line: Option<usize>, synthetic: bool) {
+        self.r.decisions.push(Decision { kind, seat, action, before, line, synthetic });
     }
 
     /// `_sync_for`: steps (Passes, Wish declines) that bring the state to one
@@ -159,7 +203,7 @@ pub fn replay(rec: &Recorded) -> Replay {
         }
         let before = run.g.clone();
         run.step(Action::Schupfen(*cards));
-        run.record(Kind::Schupfen, seat, Action::Schupfen(*cards), before);
+        run.record(Kind::Schupfen, seat, Action::Schupfen(*cards), before, None, false);
     }
 
     // The state before the last Pass that closed a trick, while only call lines
@@ -177,7 +221,7 @@ pub fn replay(rec: &Recorded) -> Replay {
         // A Wish not logged before the next line: the wisher declined.
         if let (Pending::Wish(wisher), false) = (run.g.public.pending, matches!(line, Line::Wish(..))) {
             let before = run.g.clone();
-            run.record(Kind::Wish, wisher, Action::Wish(0), before);
+            run.record(Kind::Wish, wisher, Action::Wish(0), before, Some(at), true);
             run.step(Action::Wish(0));
         }
         // A Pass that is no Decision: not this seat's turn, or no Pass allowed.
@@ -214,7 +258,7 @@ pub fn replay(rec: &Recorded) -> Replay {
                 };
                 let before = run.g.clone();
                 run.step(Action::Bomb(seat, bomb));
-                run.record(Kind::Play, seat, Action::Bomb(seat, bomb), before);
+                run.record(Kind::Play, seat, Action::Bomb(seat, bomb), before, Some(at), false);
                 continue;
             }
         }
@@ -260,7 +304,7 @@ pub fn replay(rec: &Recorded) -> Replay {
         let closed = action == Action::Pass
             && before.public.trick.top.is_some()
             && (run.g.public.trick.top.is_none() || matches!(run.g.public.pending, Pending::Dragon { .. }));
-        run.record(kind, seat, action, before);
+        run.record(kind, seat, action, before, Some(at), false);
         pre_close = if closed { run.r.decisions.last().map(|d| d.before.clone()) } else { None };
     }
     if matches!(run.g.public.pending, Pending::Wish(_)) {

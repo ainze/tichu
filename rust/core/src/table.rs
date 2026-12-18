@@ -294,6 +294,22 @@ impl TableRound {
         }
     }
 
+    /// The Behavioral Drift Benchmark's rows of this finished Round (`drift::record`).
+    pub fn drift(&self) -> (Vec<crate::drift::Row>, crate::drift::Outcome) {
+        use crate::drift::{record, Move};
+        let mut grand = [false; 4];
+        let mut moves = Vec::new();
+        let mut tichu = None;
+        for l in &self.log {
+            match *l {
+                Logged::Call { seat, grand: true, called } => grand[seat as usize] = called,
+                Logged::Call { grand: false, called, .. } => tichu = Some(called),
+                Logged::Move(_, action) => moves.push(Move { action, tichu: tichu.take() }),
+            }
+        }
+        record(self.hands, self.prefixes, self.start, grand, &moves)
+    }
+
     /// Every seat's cards now; during the Grand Tichu Calls, the first 8 cards.
     pub fn hands_now(&self) -> [Cards; 4] {
         self.round.as_ref().map_or(self.prefixes, |r| r.game.hands)

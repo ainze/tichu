@@ -102,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workers", type=int, default=1, metavar="N",
                    help="Number of replay worker processes (default 1 = single-threaded). "
                         "Forced to 1 when --game-id is set so debug output remains in-process.")
+    p.add_argument("--engine", choices=("python", "rust"), default="python",
+                   help="Engine that replays the Rounds (ADR-0050). rust builds the records and "
+                        "the bc, calls and schupfen bundles row for row as python does, ~10x faster; "
+                        "the belief task needs python.")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -207,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_forced_play=args.skip_forced_play,
             bundle_resume=args.bundle_resume,
             on_game_done=_on_game_done,
+            engine=args.engine,
         )
     finally:
         bar.close()

@@ -11,7 +11,7 @@ use pyo3::types::PyBytes;
 use tichu_core::actions::{ACTION_SPACE_VERSION, PLAY_ACTIONS};
 use tichu_core::cards::{iter, NO_CARD};
 use tichu_core::codec::{decode, encode, state_bytes};
-use tichu_core::engine::{Action, Game, Pending, Round as EngineRound};
+use tichu_core::engine::{Action, Game, Pending, Public, Round as EngineRound};
 use tichu_core::features::{featurize, FEATURES, FEATURIZER_VERSION};
 use tichu_core::net::SparseInput;
 
@@ -394,6 +394,17 @@ impl Table {
 
     /// The Decisions of Round `i` in order, for checks: (seat, action in the
     /// trace format), or (seat, "grand" / "tichu", called) for a Call.
+    /// The Behavioral Drift Benchmark's rows of finished Round `i`: (a dict per
+    /// Decision, the Round's outcome dict), as `drift_recorder` writes them.
+    fn drift<'py>(&self, py: Python<'py>, i: usize) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let r = self.rounds.get(i).ok_or_else(|| PyValueError::new_err("no such Round"))?;
+        if !r.done() {
+            return Err(PyValueError::new_err("the Round is not over"));
+        }
+        let (rows, outcome) = r.drift();
+        drift_py(py, &rows, &outcome)
+    }
+
     fn log<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Vec<Bound<'py, PyTuple>>> {
         use tichu_core::table::Logged;
         let r = self.rounds.get(i).ok_or_else(|| PyValueError::new_err("no such Round"))?;
@@ -446,8 +457,7 @@ impl Table {
 fn replay_bsw<'py>(py: Python<'py>, rounds: Vec<(
     [u64; 4], (i32, i32), u8, u8, Vec<(u8, u8, u8)>, Vec<(u8, u8, u64, i16)>,
 )>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    use tichu_core::actions::{play_index, PASS_INDEX};
-    use tichu_core::bsw::{bomb_interrupts, replay, Kind, Line, Recorded};
+    use tichu_core::bsw::{replay, Kind, Line, Recorded};
     let mut out = Vec::with_capacity(rounds.len());
     for (hands, scores, grand, tichu, schupfen, lines) in rounds {
         if hands.iter().any(|h| *h >> 56 != 0) {
@@ -486,6 +496,8 @@ fn replay_bsw<'py>(py: Python<'py>, rounds: Vec<(
         let mut kind = Vec::with_capacity(n);
         let mut seat = Vec::with_capacity(n);
         let mut target = Vec::with_capacity(n);
+        let mut line = Vec::with_capacity(n);
+        let mut synthetic = Vec::with_capacity(n);
         let mut features = Array2::<f32>::zeros((n, FEATURES));
         let mut mask = Array2::<bool>::from_elem((n, PLAY_ACTIONS), false);
         let mut x = SparseInput::default();
@@ -498,34 +510,12 @@ fn replay_bsw<'py>(py: Python<'py>, rounds: Vec<(
                 features[[i, *k as usize]] += val;
             }
             seat.push(d.seat);
+            line.push(d.line.map_or(-1, |l| l as i64));
+            synthetic.push(d.synthetic);
             kind.push(match d.kind { Kind::Play => 0u8, Kind::Wish => 1, Kind::Dragon => 2, Kind::Schupfen => 3 });
-            target.push(match d.action {
-                Action::Pass => PASS_INDEX as i32,
-                Action::Play(c) | Action::Bomb(_, c) => play_index(&c).map_or(-1, |i| i as i32),
-                Action::Wish(r) => if r == 0 { 0 } else { r as i32 - 1 },
-                Action::Dragon(t) => match g.public.pending {
-                    Pending::Dragon { winner, .. } => if t == (winner + 3) % 4 { 0 } else { 1 },
-                    _ => -1,
-                },
-                Action::Schupfen(_) => -1,
-            });
+            target.push(d.target());
             if d.kind == Kind::Play {
-                let mut set = |c: &tichu_core::cards::Combo| {
-                    if let Some(k) = play_index(c) {
-                        mask[[i, k as usize]] = true;
-                    }
-                };
-                if g.public.is_bomb_window_seat(d.seat) {
-                    bomb_interrupts(g, d.seat).iter().for_each(&mut set);
-                } else {
-                    let p = &g.public;
-                    let pass = tichu_core::cards::legal_plays(
-                        g.hands[p.current as usize], p.trick.top.as_ref(), p.wish, &mut combos);
-                    combos.iter().for_each(&mut set);
-                    if pass {
-                        mask[[i, PASS_INDEX as usize]] = true;
-                    }
-                }
+                d.play_mask(&mut combos, |k| mask[[i, k]] = true);
             }
         }
         let end = r.end.expect("a replay that did not fail ends");
@@ -535,8 +525,148 @@ fn replay_bsw<'py>(py: Python<'py>, rounds: Vec<(
         d.set_item("target", PyArray1::from_vec(py, target))?;
         d.set_item("features", features.into_pyarray(py))?;
         d.set_item("mask", mask.into_pyarray(py))?;
+        d.set_item("line", PyArray1::from_vec(py, line))?;
+        d.set_item("synthetic", PyArray1::from_vec(py, synthetic))?;
         d.set_item("scores", (end.public.scores[0], end.public.scores[1]))?;
         out.push(d.into_any());
+    }
+    Ok(out)
+}
+
+/// Feature Vectors of the two Decisions taken before any card is played, as the
+/// call and Schupfen training rows need them. Each row is (kind, hands, seat,
+/// grand, tichu, scores): kind 0 is the Grand Tichu Call on the first 8 cards
+/// (`hands` are those 8-card hands, `grand` the callers this seat sees), kind 1
+/// the Schupfen on the 14-card hands (`grand` all Grand Tichu callers, `tichu`
+/// the Tichu callers before the exchange). `seat` decides; `scores` is the game
+/// score at the start of the Round.
+#[pyfunction]
+fn featurize_starts<'py>(py: Python<'py>, rows: Vec<(u8, [u64; 4], u8, u8, u8, (i32, i32))>)
+    -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let mut out = Array2::<f32>::zeros((rows.len(), FEATURES));
+    let mut x = SparseInput::default();
+    for (i, (kind, hands, seat, grand, tichu, scores)) in rows.into_iter().enumerate() {
+        if seat > 3 || hands.iter().any(|h| *h >> 56 != 0) {
+            return Err(PyValueError::new_err("a seat is 0..3 and hands are 56-bit card sets"));
+        }
+        let scores = [scores.0, scores.1];
+        let game = match kind {
+            0 => {
+                let sizes = hands.map(|h| h.count_ones() as u8);
+                let mut public = Public::new(seat, sizes, scores, Pending::None);
+                public.grand = grand;
+                public.tichu = tichu;
+                Game { hands, public, received: [[tichu_core::cards::NO_CARD; 3]; 4] }
+            }
+            1 => {
+                let mut g = Game::at_schupfen(hands, scores, grand);
+                g.public.current = seat;
+                g.public.tichu = tichu;
+                g
+            }
+            _ => return Err(PyValueError::new_err("kind is 0 (Grand Tichu) or 1 (Schupfen)")),
+        };
+        featurize(&game.view(seat), seat, &mut x);
+        for (k, val) in x.index.iter().zip(&x.value) {
+            out[[i, *k as usize]] += val;
+        }
+    }
+    Ok(out.into_pyarray(py))
+}
+
+fn fact_py<'py>(py: Python<'py>, f: &tichu_core::drift::F) -> PyResult<Bound<'py, PyAny>> {
+    use tichu_core::drift::F;
+    Ok(match f {
+        F::B(b) => pyo3::types::PyBool::new(py, *b).to_owned().into_any(),
+        F::I(i) => i.into_pyobject(py)?.into_any(),
+        F::X(x) => x.into_pyobject(py)?.into_any(),
+        F::S(s) => pyo3::types::PyString::new(py, s).into_any(),
+        F::Null => py.None().into_bound(py),
+    })
+}
+
+fn drift_py<'py>(py: Python<'py>, rows: &[tichu_core::drift::Row], o: &tichu_core::drift::Outcome)
+    -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    use pyo3::types::{PyDict, PyList};
+    let list = PyList::empty(py);
+    for r in rows {
+        let d = PyDict::new(py);
+        d.set_item("seat", r.seat)?;
+        d.set_item("kind", r.kind)?;
+        for (k, v) in &r.facts {
+            d.set_item(*k, fact_py(py, v)?)?;
+        }
+        list.append(d)?;
+    }
+    let d = PyDict::new(py);
+    d.set_item("totals", (o.totals[0], o.totals[1]))?;
+    d.set_item("call_bonus", (o.call_bonus[0], o.call_bonus[1]))?;
+    d.set_item("grand_callers", PyTuple::new(py, &o.grand)?)?;
+    d.set_item("tichu_callers", PyTuple::new(py, &o.tichu)?)?;
+    d.set_item("out_order", PyTuple::new(py, &o.out_order)?)?;
+    match o.tricks {
+        Some((won, total)) => {
+            d.set_item("tricks_won", PyTuple::new(py, won)?)?;
+            d.set_item("tricks_total", total)?;
+        }
+        None => {
+            d.set_item("tricks_won", py.None())?;
+            d.set_item("tricks_total", py.None())?;
+        }
+    }
+    d.set_item("wish_fulfilled", o.wish_fulfilled)?;
+    d.set_item("mahjong_played", o.mahjong_played)?;
+    d.set_item("dragon_played", o.dragon_played)?;
+    Ok((list.into_any(), d.into_any()))
+}
+
+/// Drift rows of Rounds given as their moves, for checks: per Round (hands,
+/// 8-card prefixes, scores, the four Grand Tichu answers, moves), each move
+/// (14-byte action, its seat, Tichu Call before it: -1 none, 0 declined, 1 called).
+#[pyfunction]
+fn drift_replay<'py>(py: Python<'py>, rounds: Vec<([u64; 4], [u64; 4], (i32, i32), [bool; 4], Vec<(Vec<u8>, u8, i8)>)>)
+    -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    use tichu_core::drift::{record, Move};
+    rounds.into_iter().map(|(hands, prefixes, scores, grand, moves)| {
+        let moves: Vec<Move> = moves.iter().map(|(b, seat, t)| Move {
+            action: decode(b, *seat),
+            tichu: (*t >= 0).then_some(*t == 1),
+        }).collect();
+        let (rows, o) = record(hands, prefixes, [scores.0, scores.1], grand, &moves);
+        drift_py(py, &rows, &o)
+    }).collect()
+}
+
+/// Drift rows of human BSW Rounds (`drift_human.record_human_round`): per Round
+/// the `replay_bsw` input, the 8-card prefixes, the recorded Round score and the
+/// Tichu callers. None for a Round that does not replay.
+#[pyfunction]
+fn drift_bsw<'py>(py: Python<'py>, rounds: Vec<(
+    ([u64; 4], (i32, i32), u8, u8, Vec<(u8, u8, u8)>, Vec<(u8, u8, u64, i16)>), [u64; 4], (i32, i32), u8,
+)>) -> PyResult<Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>> {
+    use tichu_core::bsw::{replay, Line, Recorded};
+    let mut out = Vec::with_capacity(rounds.len());
+    for ((hands, scores, grand, tichu, schupfen, lines), prefixes, ergebnis, tichu_callers) in rounds {
+        let rec = Recorded {
+            hands,
+            scores: [scores.0, scores.1],
+            grand,
+            tichu,
+            schupfen: schupfen.iter().map(|(a, b, c)| [*a, *b, *c]).collect(),
+            lines: lines.into_iter().map(|(code, seat, cards, arg)| match code {
+                0 => Line::Tichu(seat),
+                1 => Line::Grand(seat),
+                2 => Line::Pass(seat),
+                3 => Line::Play(seat, cards),
+                4 => Line::Wish(seat, arg.clamp(0, 255) as u8),
+                _ => Line::Dragon(seat, (arg >= 0).then_some(arg.min(255) as u8)),
+            }).collect(),
+        };
+        let r = replay(&rec);
+        out.push(match tichu_core::drift::record_bsw(&rec, &r, prefixes, [ergebnis.0, ergebnis.1], tichu_callers) {
+            Some((rows, o)) => Some(drift_py(py, &rows, &o)?),
+            None => None,
+        });
     }
     Ok(out)
 }
@@ -553,10 +683,14 @@ fn tichu_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ACTION_SPACE_VERSION", ACTION_SPACE_VERSION)?;
     m.add("FEATURES", FEATURES)?;
     m.add("PLAY_ACTIONS", PLAY_ACTIONS)?;
+    m.add("PASS_INDEX", tichu_core::actions::PASS_INDEX)?;
     m.add("SOURCE_HASH", env!("TICHU_SOURCE_HASH"))?;
     m.add_class::<Round>()?;
     m.add_class::<Table>()?;
     m.add_function(wrap_pyfunction!(cards_of, m)?)?;
     m.add_function(wrap_pyfunction!(replay_bsw, m)?)?;
+    m.add_function(wrap_pyfunction!(featurize_starts, m)?)?;
+    m.add_function(wrap_pyfunction!(drift_replay, m)?)?;
+    m.add_function(wrap_pyfunction!(drift_bsw, m)?)?;
     Ok(())
 }
