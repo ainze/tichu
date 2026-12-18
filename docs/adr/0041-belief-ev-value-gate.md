@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: closed
 ---
 
 # Price the opponent-modelling program with a Belief-Optimal Chooser, not a perfect-info policy
+
+> **Update 2026-12-18:** closed. The pre-gate showed the two arms play the same 98.6% of the time, so the build stopped (*Divergence pre-gate* below). That verdict is about choosing a move from belief marginals. Dealing whole imagined hands from a ranges net does pay: +13.1 a Round for Grandmaster ([ADR-0051](0051-grandmaster-deals-with-a-ranges-net.md)).
 
 The opponent-modelling / belief program has never had a number a ship decision can
 consume: every result ([ADR-0021](0021-belief-trains-on-a-replay-derived-bundle.md),
@@ -218,7 +220,7 @@ Decisions under a criterion with a measured 0.7% false-positive rate. That bound
   checkpoints/bundles are not loadable against v6"* — so there is no usable belief model,
   and the BSW route would need the full re-parse the handoff's Correction 1 flagged. Self-play
   carries ground-truth hands for free, so emitting `(features, labels, mask)` from live
-  `GameState`s ([selfplay_emit.py](../../src/tichu_training/belief/selfplay_emit.py)) needs no
+  `GameState`s ([selfplay_emit.py](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/belief/selfplay_emit.py)) needs no
   parse pass **and** removes the human-corpus/self-play skew that pre-check (a) exists to
   catch — the ReBeL warning the handoff itself quotes.
 - **Featurizer v6 already absorbed ADR-0028's B-core History block** (`declined_top`,

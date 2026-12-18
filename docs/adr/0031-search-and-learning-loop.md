@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: closed
 ---
 
 # Phase-2 search + learning: AlphaZero-style policy+value co-training on search targets
+
+> **Update 2026-12-18:** closed. Built and run; search targets made play worse even with a good value net (*Final synthesis* below). The code is at tag `pre-phase-6`.
 
 [ADR-0030](0030-phase-2-search-design.md) built the PIMC search stack and ran it on
 frozen nets. The decisive result, then firmed at n=120: **search-only on a frozen

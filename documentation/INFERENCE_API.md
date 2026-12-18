@@ -4,11 +4,22 @@ This is the spec a client (the tichu-nuxt website, a test harness) needs to driv
 
 The service is **stateless**. It keeps no game between requests. The client runs the game, and asks for one decision at a time by sending the deciding seat's full view.
 
-- **Source of truth.** Endpoints: `src/tichu_inference/app.py`. JSON shapes: `src/tichu_inference/codec.py`. Decision routing: `src/tichu_inference/ml_agent.py`. Where this document and the code disagree, the code wins; please fix this document.
-- **Launch** (PowerShell, from the repo root, with `$env:PYTHONPATH = "src"`):
-  `py -3.15 -m tichu_inference.cli.serve --config configs\serve_cotrain_v8_iter12160.yaml --port 8000`
-- **Served model.** That config serves featurizer **v8** (965 dims, ADR-0046) with strict input on (§3.4). Its header comment lists the client requirements.
+- **Source of truth.** Endpoints and settings: `rust/service/src/main.rs`. JSON shapes: `rust/core/src/wire.rs`. Decision routing: `rust/core/src/bot.rs`. Where this document and the code disagree, the code wins; please fix this document.
+- **Launch:** the Docker image, see [rust/README.md](../rust/README.md) and [docs/deploy.md](../docs/deploy.md).
+- **Model.** The service runs featurizer **v8** (965 dims, ADR-0046) only. Which export is live is in `model_id` on `/health`.
 - **Base URL:** `http://<host>:8000`.
+
+Settings are environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TICHU_WEIGHTS` | `/app/weights.safetensors` | The four nets. |
+| `TICHU_RANGES` | unset (the image sets it) | The ranges net Grandmaster deals its imagined hands with. Unset: uniform deals. |
+| `TICHU_MODEL_ID` | unset | Name of the served export, reported in answers. |
+| `TICHU_SEARCH_WORKERS` | one per core | Searches at once. |
+| `TICHU_SEARCH_TIME_LIMIT` | `10` | Seconds, waiting for a worker included, before Grandmaster plays Master's move. |
+| `TICHU_REQUIRE_V7`, `TICHU_REQUIRE_V8` | off | `1` turns strict input on (§3.4). |
+| `PORT` | `8000` | |
 
 ---
 
@@ -43,32 +54,44 @@ Teams are fixed: **team 0 = seats 0 and 2, team 1 = seats 1 and 3**. Partners si
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET  | `/health`  | Liveness, agent roster, model versions, strict-mode flags |
+| GET  | `/health`  | Liveness, Difficulties, model and versions, strict-mode flags |
 | POST | `/act`     | One Play, Bomb Window, Mahjong-wish, Dragon-give or Schupfen decision |
 | POST | `/call`    | Binary Tichu or Grand Tichu call decision |
 | GET  | `/metrics` | Prometheus text (counters and latency) |
 
-`difficulty` is one of `"easy" | "medium" | "hard" | "master"`. All four are configured at startup; any other value is a 400.
+`difficulty` is one of `"easy" | "medium" | "hard" | "master" | "grandmaster"`. Any other value is a 400.
 
 - `easy` is the rule-based baseline (ADR-0003). It serves legal `/act` moves and always declines `/call`.
 - `medium`, `hard` and `master` are the same networks read at Skill Decile 3, 6 and 9 (ADR-0027). The co-train optimised decile 9 only.
+- `grandmaster` is `master` plus Value Search (ADR-0049, ADR-0051). Only on-turn plays with a choice are searched; calls, the wish, the Dragon give, Schupfen and Bomb Window polls get Master's answer.
 
-Every response carries an `X-Process-Time-Ms` header.
+Every response carries an `X-Process-Time-Ms` header. Every error is a `400` with the body `{"detail": "..."}`, a body that is not JSON included.
 
 ### 2.1 `GET /health`
 
 ```json
 {
   "status": "ok",
-  "agents": ["easy", "hard", "master", "medium"],
+  "agents": ["easy", "grandmaster", "hard", "master", "medium"],
   "featurizer_version": "v8",
   "action_space_version": "v1",
-  "requires_v7": true,
-  "requires_v8": true
+  "model_id": "cotrain_v8_rulesfix_iter37376",
+  "agent_models": {
+    "easy": "rule",
+    "medium": "cotrain_v8_rulesfix_iter37376",
+    "hard": "cotrain_v8_rulesfix_iter37376",
+    "master": "cotrain_v8_rulesfix_iter37376",
+    "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges"
+  },
+  "requires_v7": false,
+  "requires_v8": false,
+  "ranges": true
 }
 ```
 
-A client should check `featurizer_version` and the two `requires_*` flags at startup, so that a mismatch fails there rather than as a 400 in the middle of a game.
+`model_id`, and the `agent_models` other than `easy`, are `null` when `TICHU_MODEL_ID` is not set. `ranges` says whether Grandmaster deals its imagined hands with the ranges net.
+
+A client should check `featurizer_version` at startup, so that a mismatch shows there and not in the middle of a game.
 
 ### 2.2 `POST /act`
 
@@ -79,12 +102,14 @@ A client should check `featurizer_version` and the two `requires_*` flags at sta
 Response `200`:
 
 ```json
-{ "action": { "kind": "...", ... }, "action_index": null, "fallback_used": false }
+{ "action": { "kind": "...", ... }, "action_index": null, "fallback_used": false, "search": null, "model_id": "..." }
 ```
 
 - `action` is described in §4.
 - `action_index` is always `null`.
-- `fallback_used: true` means the model failed on this request, and a legal action from the fallback was served instead (§6).
+- `fallback_used: true` means the model failed on this request, and the rule bot answered instead (§6).
+- `search` is `null` when nothing was searched. For a searched Grandmaster play it is `"kept"` (the search agreed with Master), `"changed"` (it found a better move), `"timeout"` or `"error"` (both serve Master's move).
+- `model_id` names what answered, as in `agent_models` on `/health`.
 
 The service works out the decision from the state you send (§5):
 
@@ -94,15 +119,15 @@ The service works out the decision from the state you send (§5):
 | `mahjong_wish` | any | Wish |
 | `dragon_give` | any | Dragon give |
 | `null` | equal | On-turn Play |
-| `null` | different | **Bomb Window** poll: answer is `Pass` or `BombInterrupt` |
+| `null` | different | **Bomb Window** poll: answer is `Pass` or `BombInterrupt` (also when the owner of a Dragon trick is polled at the closing Pass, §5.1) |
 
-For the three pending decisions the server sets `current_player` to `player` itself (review note S6). Training always sees the deciding seat on turn there, so the value the client sends for these is ignored.
+For the three pending decisions the server treats `player` as the seat to act, as in training, so the `current_player` the client sends for these is ignored.
 
 Errors, all `400`:
 
 - unknown `difficulty`;
 - missing `private_state`;
-- malformed `private_state`, including a strict-mode rejection (§3.4).
+- malformed `private_state`, including a strict-mode rejection (§3.4) and a state without any legal move.
 
 The `detail` field says which.
 
@@ -114,7 +139,7 @@ Tichu and Grand Tichu calls are not engine actions, so they have their own endpo
 { "difficulty": "master", "kind": "grand", "private_state": { ...PrivateState... } }
 ```
 
-`kind` is `"tichu"` or `"grand"`. Response `200`: `{ "call": true }` (true means the AI calls).
+`kind` is `"tichu"` or `"grand"`. Response `200`: `{ "call": true, "model_id": "..." }` (`true` means the AI calls).
 
 Errors, all `400`:
 
@@ -126,8 +151,8 @@ Errors, all `400`:
 Server-side rules:
 
 - **Partner's Grand.** A seat whose partner is already in `grand_tichu_callers` always declines Grand.
-- **Seat to act.** For Grand, `current_player` is set to `player`, as in training (ADR-0046 point 2).
-- **Failures.** `easy`, a tier without a call network, or a model error all return `{"call": false}`.
+- **Seat to act.** For Grand, the server treats `player` as the seat to act, as in training (ADR-0046 point 2). For Tichu it uses the `current_player` you send.
+- **Failures.** `easy` and any model error answer `"call": false`.
 
 ### 2.4 `GET /metrics`
 
@@ -135,7 +160,9 @@ Prometheus text:
 
 - `tichu_requests_total{difficulty=...}`
 - `tichu_fallback_total{difficulty=...}`
-- `tichu_latency_p50_ms`, `tichu_latency_p95_ms`, `tichu_latency_p99_ms`: rolling window over the last 200 `/act` requests.
+- `tichu_search_total{outcome=...}`: searched plays by outcome (`kept`, `changed`, `timeout`, `error`)
+- `tichu_latency_p50_ms`, `_p95_ms`, `_p99_ms`: rolling window over the last 200 `/act` requests that were not searched
+- `tichu_search_latency_p50_ms`, `_p95_ms`, `_p99_ms`: the same over the last 200 searched ones
 
 ---
 
@@ -190,7 +217,7 @@ All per-player arrays are indexed by **absolute seat** 0..3. The server re-order
 
 | Field | Meaning |
 |---|---|
-| `current_player` | The seat to act, 0..3. For a Bomb Window poll this stays the real seat to act, **not** the polled seat (§5.2). |
+| `current_player` | The seat to act, 0..3. For a Bomb Window poll this stays the real seat to act, **not** the polled seat (§5.1). |
 | `hand_sizes` | Cards left per seat. |
 | `scores` | `[team0, team1]`: the **game score at the start of this round**. This round's points are excluded (#104); the server adds them back from `round_points_by_player`. |
 | `trick` | The current trick (§3.2). |
@@ -206,12 +233,12 @@ All per-player arrays are indexed by **absolute seat** 0..3. The server re-order
 | `tichu_callers` | `[]` | Seats that called Tichu this round. |
 | `grand_tichu_callers` | `[]` | Seats that called Grand Tichu this round. |
 | `played_cards_by_player` | empty | v6. Card ids each seat has played this round. |
-| `declined_top_by_player` | zeros | v6. Per seat, six values: the highest primary rank the seat passed on rather than beat. The order is Single, Pair, Triple, FullHouse, PairStep, Straight. `0` means never. Bombs are not counted. |
+| `declined_top_by_player` | zeros | v6. Per seat, six values: the highest primary rank the seat passed on rather than beat. The order is Single, Pair, Triple, FullHouse, PairStep, Straight. `0` means never. Bombs are not counted. Featurizer v8 no longer reads it; only strict mode checks that it is there. |
 | `lead_summary_by_player` | zeros | v6. Per seat `[tricks_led, lowest_single_lead_rank]`; the rank is `0` until the seat leads a single. |
 | `pass_stats_by_player` | zeros | v6. Per seat `[n_passes, n_play_decisions]`. |
 | `rich_history` | empty | v7. The Rich History Block (§3.3). |
 
-All the accumulators are reset at the start of each round. The engine folds them in one place, `_fold_decision` in `src/tichu_engine/engine.py` (with `rich_history.py`), as each decision resolves. A client must fold them exactly the same way; the one-line meanings in this table are not a spec.
+All the accumulators are reset at the start of each round. The engine folds them in one place, `Public::record` in `rust/core/src/engine.rs`, as each decision resolves. A client must fold them exactly the same way; the one-line meanings in this table are not a spec.
 
 ### 3.2 `Trick`
 
@@ -243,19 +270,19 @@ Every array is indexed by absolute seat, except `card_play_order`, which is inde
 | `declined_stake` | 4 | Card points in the richest trick the seat declined. |
 | `declined_bomb` | 4 | How many times the seat declined to beat a bomb. |
 | `wish_void` | 4 × 13 | `[seat][rank-2]` = 1 if the seat is **proven** void in that rank: it led a fresh trick under that active wish without fulfilling it. |
-| `wish_soft` | 4 × 13 | `[seat][rank-2]` = 1 on weaker evidence that the seat lacks that wished rank, kept apart from `wish_void` so the proof stays clean (see `rich_history.py`). |
+| `wish_soft` | 4 × 13 | `[seat][rank-2]` = 1 on weaker evidence that the seat lacks that wished rank, kept apart from `wish_void` so the proof stays clean (see `Public::record` in `rust/core/src/engine.rs`). |
 | `lead_high_single` | 4 | The highest single the seat has led. |
 | `card_play_order` | 56 | `[card id]`: the 1-based index of the play that contained that card; 0 = not played. |
 | `plays_so_far` | int | The number of plays this round, which is the last index used in `card_play_order`. |
 
 ### 3.4 Strict input
 
-The served config turns on both strict modes. `/health` reports them as `requires_v7` and `requires_v8`.
+Strict input is **off by default**, and the image does not turn it on. Set `TICHU_REQUIRE_V7=1` and `TICHU_REQUIRE_V8=1` to turn it on; `/health` reports both as `requires_v7` and `requires_v8`.
 
 - **`require_v7`.** A 400 if `public.rich_history` is missing, or any of `round_points_by_player`, `played_cards_by_player`, `declined_top_by_player`, `lead_summary_by_player`, `pass_stats_by_player` is missing.
 - **`require_v8`.** A 400 if `schupfen_received` is populated (that is, after the exchange) but `schupfen_given` is missing or has a `null`. Before the exchange (Grand Tichu, Schupfen) both are legitimately all-`null`, and nothing is rejected.
 
-With strict mode off, a missing field decodes to zeros, and the model plays on inputs it never saw in training without any error. That is why strict mode is on.
+With strict mode off, a missing field decodes to zeros, and the model plays on inputs it never saw in training **without any error**. Send every field, or turn strict mode on.
 
 ### 3.5 `pending_decision` (one of three)
 
@@ -335,13 +362,13 @@ The model was trained at specific moments. Send the state as it is at that momen
 | Schupfen | `/act` | The card-pass phase. | `pending_decision.kind = "schupfen"`, 14-card hand. |
 | Tichu | `/call` `tichu` | Once per seat, **after the seat has chosen its first non-Pass play and before that play is applied** (ADR-0018). That play may be a Bomb Window bomb. Never ask a seat that called Grand. | The state the seat chose its play on, i.e. the state before the play. |
 | Play | `/act` | The seat is to act and nothing is pending. | `pending_decision: null`, `current_player = player`. |
-| Bomb Window | `/act` | The moments in §5.2. | `pending_decision: null`, `current_player` = the real seat to act, `player` = the polled seat. |
+| Bomb Window | `/act` | The moments in §5.1. | `pending_decision: null`, `current_player` = the real seat to act, `player` = the polled seat. |
 | Mahjong wish | `/act` | Right after the AI plays the Mahjong. | `pending_decision.kind = "mahjong_wish"`. |
 | Dragon give | `/act` | The AI won a trick with the Dragon. | `pending_decision.kind = "dragon_give"`. |
 
 The service does not check timing. It featurizes whatever state arrives, so a state sent at the wrong moment gets a badly calibrated answer.
 
-### 5.1 Bomb Window polls (ADR-0045, ADR-0047)
+### 5.1 Bomb Window polls (ADR-0045, ADR-0047, ADR-0048)
 
 A Bomb Window is an out-of-turn chance to bomb. Poll **honestly**:
 
@@ -362,7 +389,7 @@ Seats are polled at two moments.
      - the Pass is recorded (in `trick.passes` and in the pass accumulators);
      - the trick still holds its plays;
      - `current_player` is the trick's `leader` (its owner).
-   - Poll each seat that holds a beating bomb, in turn order from the passer's left, with **the passer last**. The owner is never polled.
+   - Poll each seat that holds a beating bomb, in turn order from the passer's left, with **the passer last**. The owner is polled only when the top play is a single Dragon, and then first: it may bomb its own Dragon instead of giving the trick away (ADR-0048).
    - If a seat bombs, apply its `BombInterrupt` on the Closing State. The bomber takes over the trick, so it wins the whole trick, and a Dragon trick is then not given away.
    - If every seat declines, resolve the trick on the original Pass as before.
 
@@ -373,25 +400,23 @@ Never poll:
 - **into an empty trick.** A bomb onto an empty trick is illegal; `/act` answers such a poll with `Pass`.
 - **while a decision is pending** (Wish, Dragon give, Schupfen). No bomb is legal then.
 
-The reference implementations are `engine.final_pass_window` and `tichu_engine.bomb_windows.BombWindows`.
+The reference implementation is `Round` with `final_pass_window` and `bomb_window_queue` in `rust/core/src/engine.rs`.
 
 ---
 
 ## 6. Guarantees and fallback
 
 - **`/act` is always legal.** Every response is a legal action for the state sent. The agent ranks only the engine's legal set.
-- **Fallback.** If the model raises or produces non-finite output:
-  - a play or Bomb Window decision is answered with a uniform-random legal action (for a Bomb Window: `Pass` or a legal bomb);
-  - a pending decision is answered by the rule agent;
-  - `fallback_used` is `true`.
-- **`/call` never fails.** On any model error it returns `false`; declining is always legal.
-- **No stalls.** Whatever goes wrong inside the model, a request that passes decoding gets an answer.
+- **Fallback.** If the model fails or produces non-finite output, the rule bot answers and `fallback_used` is `true`. In a Bomb Window the rule bot passes.
+- **Search.** Master's move is ready before a search starts. When the search runs out of time or fails, that move is served and `search` says so.
+- **`/call` never fails.** On any model error it answers `false`; declining is always legal.
+- **No stalls.** A request that passes decoding gets an answer, at most `TICHU_SEARCH_TIME_LIMIT` plus a play-out later.
 
 ---
 
 ## 7. Worked examples
 
-The `public` blocks below omit the v6/v7 fields for brevity. Against the served config (strict mode on), a real request must include them all (§3.4).
+The `public` blocks below omit the v6/v7 fields for brevity. A real request must include them all (§3.4).
 
 ### 7.1 Ask `master` for a play
 
@@ -416,7 +441,7 @@ curl -s http://localhost:8000/act -H 'content-type: application/json' -d '{
     }
   }
 }'
-# -> e.g. {"action":{"kind":"Single","card":52,"as_rank":null},"action_index":null,"fallback_used":false}
+# -> e.g. {"action":{"kind":"Single","card":52,"as_rank":null},"action_index":null,"fallback_used":false,"search":null,"model_id":"..."}
 ```
 
 ### 7.2 Poll seat 3 in a Bomb Window
@@ -455,7 +480,7 @@ curl -s http://localhost:8000/call -H 'content-type: application/json' -d '{
     }
   }
 }'
-# -> {"call": true}  or  {"call": false}
+# -> {"call": true, "model_id": "..."}  or  {"call": false, "model_id": "..."}
 ```
 
 ---
@@ -464,5 +489,4 @@ curl -s http://localhost:8000/call -H 'content-type: application/json' -d '{
 
 - **One export serves all ML tiers.** It contains the policy (play, wish and Dragon heads), the standalone Schupfen net, and the Tichu and Grand call nets.
 - **Featurizer v8**, 965 dims. Per-seat inputs arrive by absolute seat; the server re-orders them relative to the deciding seat.
-- **The live decision tape** (`serve --tape-log`) logs every served ML decision with ranked alternatives and a `replay:` line, which is the verbatim request body.
-- **Version check at startup.** The service refuses to start if an artifact's featurizer or action-space version disagrees with the code.
+- **Version check at startup.** The service refuses to start if the weights' featurizer or action-space version disagrees with the code.

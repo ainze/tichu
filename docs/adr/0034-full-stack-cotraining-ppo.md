@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Full-stack co-training PPO — sharpen play + Schupfen + Tichu/Grand calls together, all-in
+
+> **Update 2026-12-18:** accepted and built; every champion since June 2026 comes from this co-train. The June verdict below ("strength program closed") did not last: the v7 and v8 champions ([ADR-0044](0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md), [ADR-0046](0046-featurizer-v8-non-additive-seat-relative.md)) beat the model served since June. The wish and the Dragon give are now trained too (`cotrain_wish`, `cotrain_dragon`), and rollout and gate run in Rust ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6).
 
 [ADR-0033](0033-perfect-info-critic-escape.md) refuted its own ESCAPE hypothesis (the
 asymmetric Perfect-Info Critic did not unstick PPO — the ~6th flat RL result) and named
@@ -33,7 +35,7 @@ to a net without a second run.
 `play_full_round`).** Keep `rollout.py`'s lockstep batched-play hot path (the only hot
 decision — dozens/round; calls/schupfen are once/round). Port `play_full_round`'s
 solicitation rules (Grand at deal-time, Tichu at the seat's first non-Pass per
-[ADR-0018](0018-tichu-call-featurises-at-first-non-pass.md), Schupfen on `SchupfenPending`)
+[ADR-0018](0018-tichu-call-featurises-at-first-non-pass-play.md), Schupfen on `SchupfenPending`)
 as additional per-tick batched groups, each recording a trajectory for its net and
 **replacing the frozen RuleAgents** that currently serve them. Rejected building *on*
 `play_full_round`: its batch-1 single-game self-play is the AWR-painful pattern ADR-0029

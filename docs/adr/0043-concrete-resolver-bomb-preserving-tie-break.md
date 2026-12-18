@@ -4,6 +4,8 @@ status: accepted
 
 # Concrete Resolver — a bomb-preserving tie-break for intent-level actions
 
+> **Update 2026-12-18:** the tie-break now lives in Rust (`rust/core/src/actions.rs` and `bot.rs`), one copy for serving, matches and the co-train rollout ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6).
+
 The v1 Action Space is **intent-level** by design ([ADR-0011](0011-bc-training-replay-on-the-fly.md),
 `action_space.py`): concrete card-suit picks are excluded to keep the play head at
 1,809 slots instead of ~10k. `PlayPair(rank=5, with_phoenix=False)` is one slot

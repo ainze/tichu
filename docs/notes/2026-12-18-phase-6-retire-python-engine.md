@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-18
 - **ADR:** [ADR-0050](../adr/0050-one-rules-engine-in-rust-training-in-python.md), point 5
-- **Status:** Plan, not started. Nothing is deleted until Andries says go.
+- **Status:** Done 2026-12-18 (PRs 141 to 144). The plan below is kept as written; [ADR-0050](../adr/0050-one-rules-engine-in-rust-training-in-python.md) "Phase 6" says what replaced each part.
 
 ## Where we are
 

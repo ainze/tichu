@@ -1,6 +1,7 @@
 # ADR-0008: Every parsed BSW game is validated by full engine replay
 
 - **Status:** Accepted
+- **Update 2026-12-18:** the replay runs on the Rust engine ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6); `bsw/validate.py` and `bsw/replay.py` are gone. The check itself is unchanged.
 - **Date:** 2026-05-25
 - **Related:** [ADR-0002](0002-intent-level-action-space.md)
 

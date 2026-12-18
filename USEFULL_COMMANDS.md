@@ -31,3 +31,22 @@ python -m tichu_training.cli.train_bc `
     --config configs/bc_smoke_parquet.yaml `
     --run-dir C:\workbench\tichu\data\runs\bc_smoke_100k_par `
     --workers 11 -v
+
+
+# Build the Rust engine module (after any change under rust/)
+python scripts/build_rust.py
+
+
+# Tests
+python -m pytest -q
+cargo test --manifest-path rust/Cargo.toml --workspace --exclude tichu-py
+
+
+# Match between two exports
+python scripts/rust_match.py `
+    C:\workbench\tichu\data\export\cotrain_v8_rust_iter49408 `
+    C:\workbench\tichu\data\export\cotrain_v8_rulesfix_iter37376 --deals 80000
+
+
+# Build the service image, push it, then ask whether to deploy
+python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376

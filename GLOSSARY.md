@@ -1,13 +1,15 @@
 # Tichu AI
 
-Training and inference stack for a Tichu-playing AI. Learns from a corpus of human games (behavioural cloning), refines with offline RL, and serves predictions over HTTP. This document is the canonical glossary — every term here has exactly one meaning across the engine, training, eval, export, and inference layers.
+Training and inference stack for a Tichu-playing AI. Learns from a corpus of human games (behavioural cloning), gets stronger by self-play (co-training), and serves its moves over HTTP. This document is the canonical glossary — every term here has exactly one meaning across the engine, training, eval, export, and inference layers.
+
+Some terms name work that is closed (PIMC, piKL, the Belief Model, the Claim Solver, mining). They stay so the ADRs and notes can be read. Their code was deleted with the Python engine in [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md) phase 6 and is at git tag `pre-phase-6`.
 
 ## Language
 
 ### Game-layer terms
 
 **Round**:
-One full play-out from initial deal to scoring. Begins with `deal_initial_state`, ends when `_finalise_round` runs. Composed of an optional Grand-Tichu-call phase, a Schupfen, an optional Tichu-call phase, and a sequence of Tricks.
+One full play-out from initial deal to scoring. Begins when the cards are dealt, ends when it is scored. Composed of an optional Grand-Tichu-call phase, a Schupfen, an optional Tichu-call phase, and a sequence of Tricks.
 _Avoid_: deal, hand (as a noun for this unit).
 
 **Game**:
@@ -18,15 +20,15 @@ _Avoid_: match, session (except as the qualified term "Incomplete Session").
 The unit inside a Round, from one player leading a combination to everyone else passing (or to a winning bomb). Ends with cards going to the trick-winner's score pile.
 
 **Play**:
-A single action within a Trick — one Combination, by one player. Represented by `state.Play`.
+A single action within a Trick — one Combination, by one player.
 _Avoid_: move, action (those mean other things — see Action terms).
 
 **Hand**:
-The cards a player currently holds (`frozenset[Card]` on `GameState.hands`). Always a noun for the current card-set; never a unit of time.
+The cards a player currently holds. Always a noun for the current card-set; never a unit of time.
 _Avoid_: using "hand" for the Round-unit.
 
 **Deal**:
-**Verb only** — "to deal the cards" at the start of a Round (`deal_initial_state`, `deal_for_schupfen`). Not a noun for the Round-unit.
+**Verb only** — "to deal the cards" at the start of a Round. Not a noun for the Round-unit.
 _Avoid_: "a deal", "per deal", "deal-level".
 
 ### Decision terms
@@ -38,7 +40,7 @@ A player's choice-point — a moment at which the engine awaits an Action. Six t
 _Avoid_: move, choice, action (Action means the chosen value, not the choice-point).
 
 **Head**:
-One output layer of the shared-trunk BC model, mapping the trunk's 512-dim representation to a Decision-specific action distribution. Four exist.
+One output layer of the shared-trunk BC model, mapping the trunk's 512-dim representation to a Decision-specific action distribution. Three exist: Play, Wish and Dragon Assignment.
 _Avoid_: branch, output (when referring to the BC model).
 
 **Call Network**:
@@ -82,7 +84,7 @@ _Avoid_: dragon_give, dragon_pass.
 **Rule:** "State" used bare is banned. Always qualify which of the three engine types, or use Feature Vector / Wire PrivateState.
 
 **GameState**:
-Engine ground truth — all four players' hands plus the PublicState. Held by the engine internally and by the eval `play_round` runner. Never serialised to the wire and never given to an Agent.
+Engine ground truth — all four players' hands plus the PublicState. Held by the engine only. Never serialised to the wire and never given to an Agent.
 _Avoid_: world-state, full-state.
 
 **PublicState**:
@@ -97,11 +99,11 @@ _Avoid_: observation, view, perspective, info-set.
 A field on PublicState that marks the engine as mid-resolving a special Decision (`DragonGivePending` | `MahjongWishPending` | `SchupfenPending`). Not a separate state type — a flag inside PublicState.
 
 **Feature Vector**:
-The fixed-shape float32 tensor produced by `featurize(PrivateState)`. Width is set by `FEATURIZER_OUTPUT_DIM` (224 at v5; **591 at v6** — per-player `played_by` + self-only `schupfen_received` + cross-Trick negative-info channels + `trick_leader`, see [ADR-0038](docs/adr/0038-featurizer-v6-played-by-and-schupfen-received.md); **824 at v7 in design** — v6 plus the **Rich History Block**, appended so that `[:591]` stays byte-identical to v6, see [ADR-0044](docs/adr/0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md)). Version-pinned via the featurizer version stamped on every Checkpoint. Note the **Legal-Mask Trunk Input** is *not* part of it — that is a model-arch flag.
+The fixed-shape float32 vector the nets read, computed from a PrivateState by the **Featurizer**. 965 wide at v8, the current version ([ADR-0046](docs/adr/0046-featurizer-v8-non-additive-seat-relative.md)); earlier widths are 224 (v5), 591 (v6) and 824 (v7). The **Legal-Mask Trunk Input** is *not* part of it — that is a model-arch flag.
 _Avoid_: encoded state, observation, input, x, featurized state.
 
 **Wire PrivateState**:
-The JSON form of a PrivateState as transmitted to the inference HTTP endpoint, encoded by `private_state_to_json` and decoded by `private_state_from_json` in [tichu_inference/codec.py](src/tichu_inference/codec.py).
+The JSON form of a PrivateState as sent to the bot service, decoded in [rust/core/src/wire.rs](rust/core/src/wire.rs). The contract is [documentation/INFERENCE_API.md](documentation/INFERENCE_API.md).
 _Avoid_: request payload, blob, state JSON.
 
 **Observation**:
@@ -140,13 +142,13 @@ The intent-level peer of a Combination — `PlayPair`, `PlayStraight`, etc. Live
 _Avoid_: combo intent, abstract combo.
 
 **Resolver**:
-Maps an Intent + a Hand → a Concrete Action by picking specific cards (which two 7s; which suit holds the Phoenix). Every realisation of one Intent shares a single logit, so the pick is a **tie-break the network cannot express** — it is a design surface, not a detail. The tie-break policy is `resolution_cost_fn` in `tichu_training/concrete_resolver.py` (keep bombs, then keep same-suit runs; [ADR-0043](docs/adr/0043-concrete-resolver-bomb-preserving-tie-break.md)), consumed by **both** resolution sites: `_rank_legal_by_logits` in `tichu_inference/ml_agent.py` (serving) and `act_play_batch` in `tichu_training/ppo/policy.py` (co-train rollout). Both must use it or the rollout world plays the learner's own Hand worse than the exported agent does. The Resolver **never changes which Intent is played** — it orders only within a tie group. The **inverse direction** (Concrete Action → Intent index, plus the legal Intent mask at a decision point) is mechanical, not heuristic, and lives in `tichu_training/action_space.py` next to `encode` / `decode`. See [ADR-0011](docs/adr/0011-bc-training-replay-on-the-fly.md).
+Maps an Intent + a Hand → a Concrete Action by picking specific cards (which two 7s; which suit holds the Phoenix). Every realisation of one Intent shares a single logit, so the pick is a **tie-break the network cannot express** — it is a design surface, not a detail. The tie-break keeps bombs first, then same-suit runs ([ADR-0043](docs/adr/0043-concrete-resolver-bomb-preserving-tie-break.md)). It lives once, in `rust/core` (`resolution_cost`), so the service, matches and the co-train rollout all play an Intent with the same cards. The Resolver **never changes which Intent is played** — it orders only within a tie group. The **inverse direction** (Concrete Action → Intent index, plus the legal Intent mask at a decision point) is mechanical, not heuristic.
 _Avoid_: wrapper, mapper, decoder. _Avoid_: calling the tie-break "bomb preservation" — the bomb term only discriminates for straight-flush bombs (a four-of-a-kind spans all four suits, so every realisation breaks it equally), and measured overrides are ~99% suit-run preservation.
 
 ### Agent terms
 
 **Agent**:
-The interface every strategy implements (`Agent` ABC in `tichu_ml/agent.py`). One method: `act(PrivateState) -> Action`. The single integration point between the engine and any strategy.
+Any strategy that answers a PrivateState with an Action: a **Baseline Agent** or an **ML Agent**.
 _Avoid_: strategy, bot, player (Player is reserved for a seat 0–3).
 
 **Player**:
@@ -154,11 +156,11 @@ A seat at the table, identified by index `0..3`. Belongs to a Team (0 or 1).
 _Avoid_: agent, user (those mean other things).
 
 **Baseline Agent**:
-An Agent with no learned component — `RandomAgent`, `RuleAgent`. Hand-coded, deterministic given seed, no Checkpoint.
+An Agent with no learned component and no Checkpoint. One exists, the **RuleAgent** (`rust/core/src/rule.rs`): hand-coded and deterministic. It plays `easy`, and it answers when a net fails.
 _Avoid_: rule bot, hand-coded agent.
 
 **ML Agent**:
-An Agent that loads a Checkpoint and runs `Policy Network → Action Index → Resolver → Concrete Action` per Decision (plus Call Networks for Tichu/Grand-Tichu calls). Defined in `tichu_inference/ml_agent.py`.
+An Agent that loads a Checkpoint and runs `Policy Network → Action Index → Resolver → Concrete Action` per Decision (plus the Schupfen Network and the two Call Networks). Defined in `rust/core/src/bot.rs`.
 _Avoid_: learned agent, neural agent, model agent.
 
 **Policy Network**:
@@ -170,11 +172,11 @@ A standalone small network for a single call Decision (Tichu Call, Grand-Tichu C
 _Avoid_: call head.
 
 **Difficulty**:
-The wire-level enum exposed by the inference service: `"easy" | "medium" | "hard" | "master"`, plus `"grandmaster"` (the Policy plus search, Rust service only, [ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md)). Each value maps to a specific Agent via the Difficulty Spec. See [ADR-0003](docs/adr/0003-easy-difficulty-is-a-baseline.md).
+The wire-level enum exposed by the inference service: `"easy" | "medium" | "hard" | "master"`, plus `"grandmaster"` (the Policy Network plus **Value Search**, [ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md)). Each value maps to a specific Agent via the Difficulty Spec. See [ADR-0003](docs/adr/0003-easy-difficulty-is-a-baseline.md).
 _Avoid_: level, mode, tier.
 
 **Difficulty Spec**:
-The inference-service config dict that maps each Difficulty to an Agent factory (Baseline or ML Agent + Checkpoint path). Loaded at startup; not editable at request time.
+The fixed table in the bot service that maps each Difficulty to an Agent: the RuleAgent, or the served nets at a **Skill Decile** (3 / 6 / 9 / 9). One export serves every ML tier. Not editable at request time.
 _Avoid_: agent map, levels config.
 
 ### Training pipeline terms
@@ -182,7 +184,7 @@ _Avoid_: agent map, levels config.
 **Rules:** "Refinement" is banned bare — always **AWR Refine** (the stage) or **Refined Checkpoint** (the output). **Model** never means **Checkpoint** — a Model is in-memory, a Checkpoint is on-disk.
 
 **Checkpoint**:
-The versioned on-disk container ([tichu_training/checkpoint.py](src/tichu_training/checkpoint.py)). Stores `featurizer_version + action_space_version + payload bytes`. One file format; multiple payload kinds (BC, Refined, Call Network, Belief) share it. See [ADR-0004](docs/adr/0004-payload-agnostic-checkpoint.md).
+The versioned on-disk container ([tichu_training/checkpoint.py](src/tichu_training/checkpoint.py)). Stores `featurizer_version + action_space_version + payload bytes`. One file format; multiple payload kinds (BC, Refined, Call Network, Schupfen Network) share it. See [ADR-0004](docs/adr/0004-payload-agnostic-checkpoint.md).
 _Avoid_: model file, weights, .bin.
 
 **Model**:
@@ -190,7 +192,7 @@ The in-memory `torch.nn.Module` reconstructed from a Checkpoint's payload. Creat
 _Avoid_: using "Model" for the file on disk.
 
 **Featurizer**:
-The pure function `featurize(PrivateState) -> Feature Vector`. Version-pinned (currently `"v5"` at 224 dims; **`"v6"` in design at 591 dims** — replaces aggregate `seen_cards[56]` with per-player `played_by[4][56]` relative-seat planes, re-adds self-only `schupfen_received[3][56]`, and adds cross-Trick negative-info channels (B-core, 27) + `trick_leader[4]`, see [ADR-0038](docs/adr/0038-featurizer-v6-played-by-and-schupfen-received.md)); the version is stamped on every Checkpoint.
+The pure function from a PrivateState to a **Feature Vector**. Version-pinned, currently **`v8`** (965 dims, [ADR-0046](docs/adr/0046-featurizer-v8-non-additive-seat-relative.md)); the version is stamped on every Checkpoint and export, and a mismatch is a hard error. One implementation, in Rust; Python knows only the layout.
 _Avoid_: encoder, feature extractor.
 
 **Trunk**:
@@ -198,14 +200,18 @@ The shared 4-residual-block MLP body of the Policy Network (see [ADR-0001](docs/
 _Avoid_: backbone, body, base.
 
 **BC** (Behavioural Cloning):
-The supervised training stage on the BSW corpus. Output is a BC Checkpoint.
+The supervised training stage on the BSW Corpus. Output is a BC Checkpoint.
 _Avoid_: imitation, supervised, pretraining.
 
 **BC Training**:
-The act of running BC. CLI: `train_bc`. **Replay-on-the-fly, archive-driven**: the trainer iterates the BSW archive in offset order, replays each round once, featurizes at every decision boundary, and yields training examples. The parquet shards are a per-decision manifest (validated `(game_id, round_id)` set + label / metadata columns), not the training input — Feature Vectors and legal Intent masks are not stored. See [ADR-0011](docs/adr/0011-bc-training-replay-on-the-fly.md).
+The act of running BC. CLI: `train_bc`. Full runs read a **Bundle**; small runs can read the Parquet manifest and replay each Round from the archive instead ("replay-on-the-fly", [ADR-0011](docs/adr/0011-bc-training-replay-on-the-fly.md)). Both give the same rows.
+
+**Bundle**:
+The pre-featurised training rows of one task (`bc`, `calls` or `schupfen`) as memory-mapped files, stamped with the Featurizer and Action Space versions. Built from the BSW Corpus in one parse pass ([ADR-0014](docs/adr/0014-pre-featurise-bc-corpus.md), [ADR-0020](docs/adr/0020-one-parse-pass-many-task-bundles.md)).
+_Avoid_: feature cache, dataset (bare). Not the **Resume Bundle**, which is a run's training state.
 
 **BC Checkpoint**:
-A Checkpoint produced by BC Training. Payload = Trunk weights + four BC Head weights.
+A Checkpoint produced by BC Training. Payload = Trunk weights + three BC Head weights.
 
 **AWR** (Advantage-Weighted Regression):
 The offline-RL stage that re-weights BC samples by per-sample advantage and continues training from a BC Checkpoint.
@@ -238,7 +244,12 @@ The advantage-derived multiplier `exp(β · A(s,a))` computed per BSW decision d
 _Avoid_: advantage weight, exp-adv.
 
 **Belief Model**:
-A standalone network predicting each opponent's remaining cards from the acting Player's information set. Input is the same **Feature Vector** the Policy Network consumes (`featurize(PrivateState)`, 591 dims at v6); output is a `(3 opponents, 56 cards)` occupancy logit grid. Opponents are indexed in **relative-seat order** — next / partner / previous — the same convention as **Schupfen**, so the model is seat-invariant. Trained on the BSW corpus using the opponents' actual Hands at each sampled **Play** Decision as labels (these are visible at every decision during **Replay Validation**, not only post-game); the per-position **Belief Mask** excludes cards in the acting Player's own Hand or already played. **Not used in Phase 1 inference** — built now because the data scale supports it cheaply, and it bridges to Phase 2 search methods. The shipped `SyntheticBeliefDataset` is a smoke placeholder; the real replay-derived training source is materialised alongside the BC bundle (one parse pass, many outputs). **Belief Input.** [ADR-0028](docs/adr/0028-belief-input-compressed-history-projections.md) extended the belief input past the policy Feature Vector with a compact **History block** of per-opponent projections — `declined_top` (max rank each opponent has Passed on, per Intent-type — the cross-Trick negative-information signal the v5 policy featurizer discarded), `lead_summary`, `pass_pressure`, optional `play_time` — run as an A / B-core / B-full ablation. Outcome: **B-core won, H4 `play_time` was rejected.** Featurizer **v6** ([ADR-0038](docs/adr/0038-featurizer-v6-played-by-and-schupfen-received.md)) then folded B-core's three channels into the policy Feature Vector itself, so **at v6 the belief input is again exactly `featurize(PrivateState)`** — the History block and the tier machinery are deleted (`belief/input_spec.py`). Belief keeps its own `belief_input_version` stamp (`v2`) so a belief-input change invalidates belief bundles independently of the policy **Featurizer**. _Avoid_: "tier A / B-core / B-full" as live configuration — they name a settled 2026-06 ablation, not a switch that still exists.
+**Retired** (deleted in [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md) phase 6, never served). A standalone network that predicted each opponent's remaining cards, card by card, as a `(3 opponents, 56 cards)` grid from the acting Player's **Feature Vector**, trained on the BSW Corpus. Several closed terms below build on it. See [ADR-0021](docs/adr/0021-belief-trains-on-a-replay-derived-bundle.md) and [ADR-0028](docs/adr/0028-belief-input-compressed-history-projections.md). Its live successor is the **Ranges Net**.
+_Avoid_: "tier A / B-core / B-full" as live configuration — they name a settled 2026-06 ablation.
+
+**Ranges Net**:
+The standalone network that predicts how the hidden cards are split over the other three seats, as card counts per rank, from the acting Player's **Feature Vector**. It deals the **Determinized Worlds** that **Value Search** plays out. Trained on self-play of one specific Policy Network, so every new play net needs its own. See [ADR-0051](docs/adr/0051-grandmaster-deals-with-a-ranges-net.md).
+_Avoid_: belief net, Belief Model (the retired corpus-trained one).
 
 **BSW Corpus**:
 The full set of `.tch` game logs scraped from brettspielwelt.de. The raw input to the training pipeline. Physically packaged as a zstd archive (see [tools/README.md](tools/README.md)) but logically a flat collection of ~2.4M Games keyed by `game_id`. The Held-out Game Set is a slice of this; everything else feeds BC Training and AWR Refine. Ingested into per-decision parquet shards by `parse_bsw` — see [ADR-0009](docs/adr/0009-bsw-ingest-streaming-pipeline.md).
@@ -249,7 +260,7 @@ The corpus-scale check that every parsed BSW round can be re-played action-by-ac
 _Avoid_: parse check, sanity check, score check.
 
 **Call Network Checkpoint**:
-A Checkpoint whose payload is one Call Network (Tichu or Grand-Tichu). Smaller payload than a BC Checkpoint. An ML Agent loads three Checkpoints total: one BC-or-Refined + one Tichu Call + one Grand-Tichu Call.
+A Checkpoint whose payload is one Call Network (Tichu or Grand-Tichu). Smaller payload than a BC Checkpoint. An ML Agent loads four nets: the Policy Network, the Schupfen Network and two Call Networks.
 
 ### Skill terms
 
@@ -289,12 +300,12 @@ Per-handle ratio of "Tichu called and won / Tichu called" across the corpus. Use
 _Avoid_: tichu rate, success ratio.
 
 **Inference-time skill default**:
-The **Neutral Skill Decile** is the *default* Skill Conditioning a tier receives when its **Difficulty Spec** sets no `skill_decile` ([ADR-0005](docs/adr/0005-inference-time-skill-conditioning.md)) — it is **not** forced on every tier. Serve-time Skill Decile is a per-tier lever, threaded through `MLAgent(skill_decile=...)` by the Difficulty Spec builder: `master` pins Decile 9 ([ADR-0024](docs/adr/0024-master-tier-conditions-on-top-skill-decile.md)), and the Docker serving spec maps `medium / hard / master` onto ascending Deciles of a single **Checkpoint** ([ADR-0027](docs/adr/0027-docker-serving-decile-mapped-single-bc-checkpoint.md)).
+The **Neutral Skill Decile** is the *default* Skill Conditioning a tier receives when its **Difficulty Spec** sets no `skill_decile` ([ADR-0005](docs/adr/0005-inference-time-skill-conditioning.md)) — it is **not** forced on every tier. Serve-time Skill Decile is a per-tier lever set in the Difficulty Spec: `master` pins Decile 9 ([ADR-0024](docs/adr/0024-master-tier-conditions-on-top-skill-decile.md)), and the service maps `medium / hard / master` onto Deciles 3 / 6 / 9 of a single **Checkpoint** ([ADR-0027](docs/adr/0027-docker-serving-decile-mapped-single-bc-checkpoint.md)).
 
 ### Eval terms
 
 **Starting Position**:
-A single **pre-Schupfen, deal-time** `GameState` used as a Tournament starting point — all 56 cards dealt 14-per-player in **deal order**, `current_player = 0`, a `SchupfenPending` pending decision, no points or trick state. Produced by `deal_for_schupfen(seed + i)`. The deal order is preserved so the **Grand-Tichu Prefix** (each seat's first 8 cards) is a deterministic, genuine prefix of the same 14 cards that go on to Schupfen and Play in that round. Earlier the Tournament started post-Schupfen (`deal_initial_state`, Schupfen skipped) to isolate play strength; that variant is retired now that every Tournament is Full-strength.
+A single **pre-Schupfen, deal-time** `GameState` used as a Tournament starting point — all 56 cards dealt 14-per-player in **deal order**, `current_player = 0`, a `SchupfenPending` pending decision, no points or trick state. Deal `i` of a Pool is dealt from `seed + i`. The deal order is preserved so the **Grand-Tichu Prefix** (each seat's first 8 cards) is a deterministic, genuine prefix of the same 14 cards that go on to Schupfen and Play in that round. Earlier the Tournament started post-Schupfen (Schupfen skipped) to isolate play strength; that variant is retired now that every Tournament is Full-strength.
 _Avoid_: deal (noun), starting deal, hand (noun), post-schupfen position.
 
 **Grand-Tichu Prefix**:
@@ -306,7 +317,7 @@ The fixed-seeded list of Starting Positions used by all Tournaments. Identity is
 _Avoid_: deal pool, deal set.
 
 **Tournament**:
-All-vs-all match orchestration over a Pool: every unordered pair of Agents plays every Starting Position twice (Seat-Swap), yielding per-pair score deltas with bootstrap 95% CI. One variant only — **Full-strength**: the complete product stack (Grand-Tichu Call → Schupfen → Tichu Call → Play → Wish → Dragon), each Decision served by the Agent's own networks. (Historically there were two variants, Play-strength and Full-strength, per ADR-0006; the Play-strength variant — Schupfen skipped, calls declined — was retired in favour of measuring true end-to-end product strength. Calls, ±200 for Grand-Tichu, are the highest-variance Decisions and silently declining them is a systematic bias, not a neutral isolation.) See [ADR-0025](docs/adr/0025-full-strength-tournament-is-the-only-variant-and-includes-calls.md) (supersedes [ADR-0006](docs/adr/0006-tournament-play-strength-vs-full-strength.md)).
+A match between Agents over a Pool: each pair plays every Starting Position twice (Seat-Swap), yielding score deltas with a paired bootstrap 95% CI. Run today as a two-Agent match on the Rust engine (`scripts/rust_match.py`, and the co-train's promotion gate). One variant only — **Full-strength**: the complete product stack (Grand-Tichu Call → Schupfen → Tichu Call → Play → Wish → Dragon), each Decision served by the Agent's own networks. (Historically there were two variants, Play-strength and Full-strength, per ADR-0006; the Play-strength variant — Schupfen skipped, calls declined — was retired in favour of measuring true end-to-end product strength. Calls, ±200 for Grand-Tichu, are the highest-variance Decisions and silently declining them is a systematic bias, not a neutral isolation.) See [ADR-0025](docs/adr/0025-full-strength-tournament-is-the-only-variant-and-includes-calls.md) (supersedes [ADR-0006](docs/adr/0006-tournament-play-strength-vs-full-strength.md)).
 _Avoid_: matrix run, eval matrix, "play-strength tournament" (retired), "full-stack tournament" (the variant is **Full-strength**).
 
 **Seat-Swap** (or "Seat-Swap Variance Reduction"):
@@ -314,11 +325,11 @@ The technique of playing each Starting Position twice between two Agents A and B
 _Avoid_: seat-rotation, mirroring.
 
 **Tournament Matrix**:
-The Tournament's output table: per-pair mean score delta + bootstrap CI + observation count. The project's north-star quality metric.
+The output table of an all-vs-all Tournament: per-pair mean score delta + bootstrap CI + observation count. The harness that printed it was deleted in [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md) phase 6; a match now reports one pair, in the same units. Points per Round in a Tournament is still the project's north-star metric.
 _Avoid_: result matrix, score matrix.
 
 **Move Prediction Eval**:
-Held-out-BSW-games evaluation. For each decision the human made, score whether the Agent's ranked Actions agree with the human's actual move. Measures imitation fidelity (orthogonal to Tournament play strength).
+**Retired** with its harness in [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md) phase 6. Held-out-BSW-games evaluation. For each decision the human made, score whether the Agent's ranked Actions agree with the human's actual move. Measures imitation fidelity (orthogonal to Tournament play strength).
 _Avoid_: held-out eval, imitation eval, BSW eval.
 
 **Top-k Accuracy**:
@@ -329,7 +340,7 @@ _Avoid_: top-k score, agreement rate.
 The slice of BSW games reserved from BC Training for Move Prediction Eval. Real games, not synthetic. Distinct from Starting-Position Pool.
 _Avoid_: test set, eval set, held-out pool.
 
-**Eval double-bind**: Every Checkpoint that ships passes **both** a Tournament row (synthetic, measures self-play strength) **and** a Move Prediction Eval row (real BSW games, measures imitation fidelity). Pool and Held-out Game Set serve different purposes and are not interchangeable.
+**Ship check**: a Checkpoint ships on a Tournament against the current one (`scripts/rust_match.py`, up to 80,000 deals). The earlier double rule, which also asked for a Move Prediction Eval row, ended with that harness.
 
 ## Relationships
 
@@ -350,7 +361,7 @@ _Avoid_: test set, eval set, held-out pool.
 
 ### Action
 
-- A **Concrete Action** (engine) is what the engine consumes via `step(state, action)`.
+- A **Concrete Action** is what the engine consumes.
 - An **Intent** (training/inference) is what a Head emits as an Action Index.
 - The **Resolver** maps `Intent + Hand → Concrete Action`.
 - The 1,809-entry **Action Space** is the canonical Intent catalogue; its **Action Space Version** is stamped on every Checkpoint.
@@ -364,7 +375,8 @@ _Avoid_: test set, eval set, held-out pool.
 
 ### Training
 
-- **BC Training** consumes parquet shards (one per Decision type) → produces a **BC Checkpoint**.
+- **BC Training** consumes the `bc` **Bundle** → produces a **BC Checkpoint**. The Call and Schupfen Networks train from their own Bundles.
+- **Full-Stack Co-Training** starts from those four Checkpoints and improves all of them by self-play. Its champion is what ships.
 - **AWR Refine** consumes a BC Checkpoint + parquet shards + a Value Baseline → produces a **Refined Checkpoint** (byte-compatible with the BC Checkpoint).
 - **Skill Decile** is computed once per player from **TrueSkill** Player Ratings; it feeds into BC examples and AWR examples as Skill Conditioning input (never as Sample Weight in BC).
 - **Sample Weight** is `1.0` in BC; **AWR Refine** populates it with **AWR Weight** = `exp(β · advantage)`.
@@ -372,14 +384,15 @@ _Avoid_: test set, eval set, held-out pool.
 ### Eval
 
 - A **Tournament** is run over a **Starting-Position Pool** producing a **Tournament Matrix** via **Seat-Swap**.
-- A **Move Prediction Eval** is run over the **Held-out Game Set** producing **Top-k Accuracy** rows.
-- Every shipped Checkpoint has rows in **both** Tables.
+- A shipped Checkpoint has beaten or matched the current one in a Tournament.
+- (Retired) A **Move Prediction Eval** ran over the **Held-out Game Set** producing **Top-k Accuracy** rows.
 
 ### Difficulty
 
 - **Difficulty** is a wire-level enum mapped via the **Difficulty Spec** to concrete Agents.
 - `easy` → **RuleAgent** Baseline (not a weak ML Agent — see [ADR-0003](docs/adr/0003-easy-difficulty-is-a-baseline.md)).
-- `medium / hard / master` → **ML Agents** that may differ by **Checkpoint and/or Skill Decile conditioning**. Two valid shapes exist: differ-by-Checkpoint (e.g. `hard`=BC, `master`=Refined) and differ-by-Decile (one **Checkpoint**, tiers pinned to ascending Skill Deciles — the Docker serving image, [ADR-0027](docs/adr/0027-docker-serving-decile-mapped-single-bc-checkpoint.md)).
+- `medium / hard / master` → the same nets at **Skill Decile** 3 / 6 / 9 ([ADR-0027](docs/adr/0027-docker-serving-decile-mapped-single-bc-checkpoint.md)).
+- `grandmaster` → the `master` Agent plus **Value Search** on its card plays ([ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md), [ADR-0051](docs/adr/0051-grandmaster-deals-with-a-ranges-net.md)).
 - Serve-time **Skill Decile** is a per-tier lever set in the **Difficulty Spec**; the **Neutral Skill Decile** is only the default when a tier leaves it unset (see [ADR-0005](docs/adr/0005-inference-time-skill-conditioning.md), [ADR-0024](docs/adr/0024-master-tier-conditions-on-top-skill-decile.md)).
 
 ### Phase 2 / online-RL terms
@@ -388,40 +401,40 @@ _Avoid_: test set, eval set, held-out pool.
 The operational success bar for Phase 2 play strength: an Agent that (a) strongly dominates the entire BC/AWR agent zoo on the **Tournament Matrix** and (b) is no longer beatable by a strong human (the project owner) in direct play. Genuinely superhuman, DouZero-style — by construction unreachable by any offline method (BC caps at imitating top-decile humans; **AWR Refine** caps at re-weighting within **BSW Corpus** state-support). The bar that motivates leaving the offline regime for online self-play. Measurement instruments: the **Tournament Matrix** (high-throughput, self-relative) and owner human play-test (low-throughput, the only "exceeds-human" signal available).
 _Avoid_: "master tier" (that is the **Difficulty** enum value, a serve-time Decile-9 BC config — not the strength goal).
 
-**PPO Refine** (proposed):
+**PPO Refine** (built and closed, [ADR-0029](docs/adr/0029-ppo-refine-design.md)):
 The online-RL stage that **sharpens** a BC Checkpoint by on-policy self-play through the rules engine. PPO actor-critic, **warm-started from the BC Checkpoint**, with a **KL-anchor** to the frozen BC policy + an entropy bonus, so the policy stays human-plausible (does not crater the **Move-Prediction Eval**) while sharpening toward winning play. Chosen over DouZero-style **DMC** — the precedent ADR-0001 cites — because the goal is to sharpen an already-strong policy on single-machine compute, not to learn from scratch at cluster scale; and over AlphaZero-style search, which is Phase 2. Output is a **Sharpened Checkpoint**. Distinct from **AWR Refine** (offline, corpus-bounded, came back flat — see [docs/notes/2026-05-29-awr-game-target-flat.md]). The full locked design (scope, reward, opponent structure, single-process vectorized rollout, separate critic, hyperparam levers, kill-criteria) is [ADR-0029](docs/adr/0029-ppo-refine-design.md).
 _Avoid_: RL refine, fine-tune, online refine, "the PPO stage" (use **PPO Refine**).
 
-**Sharpened Checkpoint** (proposed):
+**Sharpened Checkpoint** (built and closed, [ADR-0029](docs/adr/0029-ppo-refine-design.md)):
 A Checkpoint produced by **PPO Refine**. Byte-compatible with a BC / Refined Checkpoint (same Trunk + Heads payload shape), so it is a drop-in **Difficulty**-tier swap — same property that makes BC↔Refined interchangeable.
 _Avoid_: PPO checkpoint, RL model.
 
-**Perfect-Info Critic** (proposed):
-An **asymmetric** value network for online self-play (the *Perfect-Training-Imperfect-Execution* / PTIE pattern from PerfectDou): the critic sees **all four hands** (ground-truth perfect information) at **training time only**, while the **Policy Network** sees only the **PrivateState** info-set and is the **only** thing run at inference. Strategy-fusion-immune by construction — the deployed policy is a single function of the info-set, so it cannot select per-hidden-world divergent actions (the defect that broke **PIMC** and the **Search + Learning loop**). The concrete input is the 224-dim **Feature Vector** + the opponents' true hands encoded on the **Belief Model**'s `(3 opponents × 56)` relative-seat grid (= 392 dims). Distinct from the **PPO Refine** v1 critic, which was symmetric (an MLP over the same 224 observable features as the policy) — the now-identified confound that makes the flat PPO v1 result weak evidence against this approach. See [ADR-0033](docs/adr/0033-perfect-info-critic-escape.md).
+**Perfect-Info Critic**:
+An **asymmetric** value network for online self-play (the *Perfect-Training-Imperfect-Execution* / PTIE pattern from PerfectDou): the critic sees **all four hands** (ground-truth perfect information) at **training time only**, while the **Policy Network** sees only the **PrivateState** info-set and is the **only** thing run at inference. Strategy-fusion-immune by construction — the deployed policy is a single function of the info-set, so it cannot select per-hidden-world divergent actions (the defect that broke **PIMC** and the **Search + Learning loop**). The concrete input is the **Feature Vector** + the opponents' true hands on a `(3 opponents × 56)` relative-seat grid (168 more inputs; 392 in all at v5). Distinct from the **PPO Refine** v1 critic, which was symmetric (an MLP over the same 224 observable features as the policy) — the now-identified confound that makes the flat PPO v1 result weak evidence against this approach. See [ADR-0033](docs/adr/0033-perfect-info-critic-escape.md).
 _Avoid_: cheating value, oracle critic, asymmetric value (use **Perfect-Info Critic**).
 
-**Perfect-Info Value-Ceiling Test** (proposed):
+**Perfect-Info Value-Ceiling Test** (run 2026-06, [ADR-0033](docs/adr/0033-perfect-info-critic-escape.md)):
 The cheap, decisive **gate** before any **Perfect-Info Critic** PPO build (the project's value-ceiling-sweep MO applied to the PTIE premise). On master self-play `(features, true-hands, round_outcome)`, fit **two** critics — observable-224 and perfect-info-392 — on the **same** data under the round-level split, and compare the **residual-variance ratio** ρ = `(1 − R²_perfect)/(1 − R²_observable)` (the share of policy-gradient advantage variance that survives once the critic sees all hands), reported **three ways**: overall, on **call-live states** (a seat that has called Tichu/Grand — the highest-variance, partnership-relevant sub-game and the build's #1 untested risk), and the rest. Pre-committed bands: **ρ ≤ 0.5 → build**; **ρ ≥ 0.8 → kill ESCAPE, route to ACCEPT**; **0.5 < ρ < 0.8 → short asymmetric-critic PPO smoke to break the tie**. ρ ≤ 0.5 is necessary-not-sufficient (it proves the symmetric-critic confound is real and removed, not that PPO reaches the goal). **Found structurally confounded on first run (2026-06-07)** — greedy-`master` determinism inflates the perfect-info ceiling, and round-unique opponent-hand features overfit under a held-out-rounds split while an *online* critic is used on-distribution; the offline held-out R² is the wrong instrument. Superseded as the decider by the **asymmetric-critic PPO smoke**; `featurize_perfect_info` is retained as the smoke's critic input. See [ADR-0033](docs/adr/0033-perfect-info-critic-escape.md) "Result".
 _Avoid_: value sweep (bare), critic test.
 
-**Full-Stack Co-Training** (proposed):
-The all-in PPO build that sharpens **play + the Schupfen Network + the Tichu Call Network + the Grand-Tichu Call Network together** in one self-play run — relaxing **PPO Refine**'s play-head-only scope ([ADR-0029](docs/adr/0029-ppo-refine-design.md) froze the subsystems). The **Belief Model** is excluded (a predictor, not a policy); wish / dragon ride the play Trunk and stay anchored-not-trained. It is the one structurally untested lever after [ADR-0033](docs/adr/0033-perfect-info-critic-escape.md) refuted the standalone **Perfect-Info Critic** and the coupling probes found schupfen↔call↔outcome coupled (necessary-not-sufficient). Driven by a full-stack extension of the batched `rollout.py` collector (parity-tested against `play_full_round`), a generic per-net PPO loss (clipped surrogate + own KL-anchor + entropy, grouped by net-type) over a **single shared Perfect-Info Critic**, warm-started from each net's v5 BC Checkpoint. Run all-in (no staging; per-net dials log attribution), no auto-kill, with the bar relaxed to **any** seat-swap **Tournament Matrix** 95% CI excluding 0. The full locked design is [ADR-0034](docs/adr/0034-full-stack-cotraining-ppo.md).
+**Full-Stack Co-Training**:
+The training stage every champion since June 2026 comes from ([ADR-0034](docs/adr/0034-full-stack-cotraining-ppo.md); CLI `train_cotrain`). The all-in PPO build that sharpens **play + the Schupfen Network + the Tichu Call Network + the Grand-Tichu Call Network together** in one self-play run — relaxing **PPO Refine**'s play-head-only scope ([ADR-0029](docs/adr/0029-ppo-refine-design.md) froze the subsystems). The **Belief Model** is excluded (a predictor, not a policy); wish / dragon ride the play Trunk and stay anchored-not-trained. It is the one structurally untested lever after [ADR-0033](docs/adr/0033-perfect-info-critic-escape.md) refuted the standalone **Perfect-Info Critic** and the coupling probes found schupfen↔call↔outcome coupled (necessary-not-sufficient). Driven by a full-stack extension of the batched `rollout.py` collector (parity-tested against `play_full_round`), a generic per-net PPO loss (clipped surrogate + own KL-anchor + entropy, grouped by net-type) over a **single shared Perfect-Info Critic**, warm-started from each net's v5 BC Checkpoint. Run all-in (no staging; per-net dials log attribution), no auto-kill, with the bar relaxed to **any** seat-swap **Tournament Matrix** 95% CI excluding 0. The full locked design is [ADR-0034](docs/adr/0034-full-stack-cotraining-ppo.md).
 _Avoid_: joint PPO, co-train (bare), full PPO (use **Full-Stack Co-Training**).
 
-**Resume Bundle** (proposed):
+**Resume Bundle**:
 The on-disk *whole-training-state* snapshot that makes a **Full-Stack Co-Training** run stop-and-continue losslessly — distinct from a serving-export **Checkpoint** (which carries only one net's weights for inference). It holds all four policy nets, the **Perfect-Info Critic**, all optimizer (Adam) state, the four KL-controller coefficients, the iteration counter (so the deal-pool seed sequence continues), the league, and RNG state. Written **atomically every iteration** (`tmp` → fsync → rename), keeping the last 2 for corruption safety, so a Ctrl-C at any moment loses ≤ 1 iteration. The training command is idempotent: a Resume Bundle in the run dir → continue; absent → fresh warm-start. See [ADR-0034](docs/adr/0034-full-stack-cotraining-ppo.md).
 _Avoid_: training checkpoint, full checkpoint, state dump (use **Resume Bundle**).
 
-**Run-time Policy Adaptation** (pMCPA, proposed):
+**Run-time Policy Adaptation** (pMCPA; built and closed, [ADR-0036](docs/adr/0036-pmcpa-runtime-policy-adaptation.md)):
 Inference-time, **per-Round** fine-tuning of the **Play** Head: at a Round's first Play Decision, sample K **Determinized Worlds** consistent with the acting Player's **Hand**, compute luck-cancelled paired advantages in them with the **frozen** offline policy on all four seats, take a few policy-gradient steps to a throwaway adapted policy θ_a, play that Round with θ_a, then **discard θ_a and restore θ_o** for the next Round — belief is baked into the world-sampling, not represented explicitly. Distinct from **PPO Refine** / **Full-Stack Co-Training** (those update the served **Checkpoint** permanently; pMCPA's adaptation is per-Round and never persisted) and from **PIMC** (no tree search, no per-decision search — one weight-update amortized over the Round). Built on the vine paired-advantage estimator ([ADR-0035](docs/adr/0035-vine-paired-advantage-ppo.md)) rather than Suphx's high-variance importance-weighted gradient. See [ADR-0036](docs/adr/0036-pmcpa-runtime-policy-adaptation.md).
 _Avoid_: pMCPA (bare — name it Run-time Policy Adaptation in prose), online fine-tune, test-time training, per-round PPO.
 
 **Behavioral Telemetry**:
-The per-Agent behavioral-rate panel — *how* an Agent plays, orthogonal to the strength the **Tournament Matrix** measures. Metrics: `bomb_per_round`, `bomb_when_legal_rate` (of Play decisions where a Bomb was legal, the fraction that Bombed — the headline soft-policy diagnostic), `tichu_call_rate` / `tichu_success_rate`, `grand_call_rate` / `grand_success_rate`, `trick_win_rate` (neutral 0.25 at a homogeneous 4-seat table), `out_first_rate` (neutral 0.25), `slam_rate`, `caller_passivity_rate` (as a Tichu/GT caller following an opponent with a legal beat, the fraction of tricks ceded by Passing) and its `caller_bomb_passivity_rate` subset (beat was a Bomb — a near-pure error rate). The caller-passivity metrics quantified the play-policy's bomb/strong-combo undervaluation — see [docs/notes/2026-06-03-caller-passivity-bomb-undervaluation.md]. **`slam_rate` read 0 on every run before 2026-09-26**: the telemetry dropped the Round-ending finisher (`_finalise_round` resets `out_order` in that same step), so a Slam's out order held one seat; fixed, with a regression test. Training, the gate and the Tournament never read it. Captured per-Round per-seat by `play_full_round(..., collect_telemetry=True)` (a zero-overhead opt-in side-channel; the Tournament hot path leaves it off), aggregated in self-play by [tichu_eval/behavioral.py](src/tichu_eval/behavioral.py), exposed as `eval_matrix --mode behavioral` ([configs/eval_behavioral_v5.yaml](configs/eval_behavioral_v5.yaml)). The engine surfaces the trick winner via the previously-unused `step` `info` dict (`{"trick_winner", "trick_points"}`) — also the reward-shaping hook for **PPO Refine**. Built first as the diagnostic instrument for the soft-policy / never-bombs hypothesis, reused later as the PPO Refine tuning dashboard (RL is tuned by watching behavior drift, not win-rate alone).
+The per-Agent behavioral-rate panel — *how* an Agent plays, orthogonal to the strength the **Tournament Matrix** measures. Metrics: `bomb_per_round`, `bomb_when_legal_rate` (of Play decisions where a Bomb was legal, the fraction that Bombed — the headline soft-policy diagnostic), `tichu_call_rate` / `tichu_success_rate`, `grand_call_rate` / `grand_success_rate`, `trick_win_rate` (neutral 0.25 at a homogeneous 4-seat table), `out_first_rate` (neutral 0.25), `slam_rate`, `caller_passivity_rate` (as a Tichu/GT caller following an opponent with a legal beat, the fraction of tricks ceded by Passing) and its `caller_bomb_passivity_rate` subset (beat was a Bomb — a near-pure error rate). The caller-passivity metrics quantified the play-policy's bomb/strong-combo undervaluation — see [docs/notes/2026-06-03-caller-passivity-bomb-undervaluation.md]. **`slam_rate` read 0 on every run before 2026-09-26**: the telemetry dropped the Round-ending finisher (`_finalise_round` resets `out_order` in that same step), so a Slam's out order held one seat; fixed, with a regression test. Training, the gate and the Tournament never read it. Its own harness ([behavioral.py](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_eval/behavioral.py)) was deleted with the Python engine; the same rates are now part of the **Behavioral Drift Benchmark**. Built first as the diagnostic instrument for the soft-policy / never-bombs hypothesis, reused later as the PPO Refine tuning dashboard (RL is tuned by watching behavior drift, not win-rate alone).
 _Avoid_: eval stats, metrics dump.
 
 **Behavioral Drift Benchmark**:
-A per-metric comparison of **how** a **Subject Agent** (e.g. the co-train champion) plays versus its **BC** origin — a descriptive map of where the policy drifted, not a blunder hunt and not a strength measure (the **Tournament Matrix** owns strength). Primary design is **Fixed-Opponent**: each Subject team (both partner seats = the Subject) plays the **same** BC opponent team over the **same** Starting-Position Pool deals with **Seat-Swap**, and only the Subject team's seats are measured — the BC arm is BC+BC vs BC+BC, the champion arm is Champion+Champion vs BC+BC. Identical opponents make any difference attributable to the Subject's own behavior, and shared deals give per-deal paired differences for the CI. A secondary **self-play** column (the Subject at a homogeneous four-seat table, as **Behavioral Telemetry** does) answers the different question "what table does this policy create?" and is never read as the primary comparison. "The BC" here means the Subject's own **warm-start stack** (every net exactly as the co-train run started from it — for the v7 champion that is the v7 play BC plus the widened Schupfen / Tichu / Grand nets), never a run's `_bc_opponent.pt`, so the table shows drift the training produced and nothing else. Both agents run greedy at the Subject's training **Skill Decile**, with the full Feature Vector. Every metric is reported as **Exposure** + **Conditional Rate** per arm plus a paired Δ, with a deal-cluster bootstrap 95% CI and a Benjamini–Hochberg survival flag across the whole panel. Metrics are computed **offline** from a per-Decision log (all 6 Decisions) plus a per-Round outcome log, never counted in the play loop. No real Subject is read until an **A/A Null Run** passes. Designed in the grilling session of 2026-09-26; built as `tichu_eval.drift_*` + `tichu_training.cli.drift_benchmark` ([configs/drift_v7_iter15360.yaml](configs/drift_v7_iter15360.yaml)).
+A per-metric comparison of **how** a **Subject Agent** (e.g. the co-train champion) plays versus its **BC** origin — a descriptive map of where the policy drifted, not a blunder hunt and not a strength measure (the **Tournament Matrix** owns strength). Primary design is **Fixed-Opponent**: each Subject team (both partner seats = the Subject) plays the **same** BC opponent team over the **same** Starting-Position Pool deals with **Seat-Swap**, and only the Subject team's seats are measured — the BC arm is BC+BC vs BC+BC, the champion arm is Champion+Champion vs BC+BC. Identical opponents make any difference attributable to the Subject's own behavior, and shared deals give per-deal paired differences for the CI. A secondary **self-play** column (the Subject at a homogeneous four-seat table, as **Behavioral Telemetry** does) answers the different question "what table does this policy create?" and is never read as the primary comparison. "The BC" here means the Subject's own **warm-start stack** (every net exactly as the co-train run started from it — for the v7 champion that is the v7 play BC plus the widened Schupfen / Tichu / Grand nets), never a run's `_bc_opponent.pt`, so the table shows drift the training produced and nothing else. Both agents run greedy at the Subject's training **Skill Decile**, with the full Feature Vector. Every metric is reported as **Exposure** + **Conditional Rate** per arm plus a paired Δ, with a deal-cluster bootstrap 95% CI and a Benjamini–Hochberg survival flag across the whole panel. Metrics are computed **offline** from a per-Decision log (all 6 Decisions) plus a per-Round outcome log, never counted in the play loop. No real Subject is read until an **A/A Null Run** passes. Designed in the grilling session of 2026-09-26; built as `tichu_eval.drift_*` + `tichu_training.cli.drift_benchmark` ([configs/drift_v8_iter12160.yaml](configs/drift_v8_iter12160.yaml)).
 _Avoid_: behavior diff, style benchmark, "reference field" for the BC opponents (**Reference Field** is the Vine continuation policy).
 
 **Exposure**:
@@ -433,7 +446,7 @@ Events ÷ opportunities for one metric, computed as a ratio of sums over all opp
 _Avoid_: rate (bare) when an Exposure is in play, percentage.
 
 **Synthetic Game**:
-A **Game** assembled by chaining independent benchmark Round results in Pool order until a team reaches 1000 (higher total wins; a tie plays on), rather than played by a game loop. **One Round per deal**: a deal's two Seat-Swap halves are near-mirror images (exact mirrors in the BC arm), and chaining both made consecutive Rounds cancel — games ran 10.67 Rounds against 9.49 in human BSW games (9.21 once fixed). Exact **only for score-blind Agents** — every current net sees round-local scores only (`round_local_team_scores`), so a Round plays out identically at 0–0 and 950–900. A score-aware Checkpoint invalidates it and must be benchmarked with a real game loop.
+A **Game** assembled by chaining independent benchmark Round results in Pool order until a team reaches 1000 (higher total wins; a tie plays on), rather than played by a game loop. **One Round per deal**: a deal's two Seat-Swap halves are near-mirror images (exact mirrors in the BC arm), and chaining both made consecutive Rounds cancel — games ran 10.67 Rounds against 9.49 in human BSW games (9.21 once fixed). Exact **only for score-blind Agents** — the nets up to v7, which saw round-local scores only, so a Round played out identically at 0–0 and 950–900. v8 nets see the game score, and the benchmark starts every Round at 0–0, so for them a Synthetic Game is an approximation. A score-aware Checkpoint invalidates it and must be benchmarked with a real game loop.
 _Avoid_: simulated game (bare), game loop (it isn't one).
 
 **Partner Overtake**:
@@ -445,7 +458,7 @@ The **Behavioral Drift Benchmark**'s acceptance gate: the BC arm played on two *
 _Avoid_: sanity run, null test (bare).
 
 **Behavior Sensitivity Probe**:
-The interventional follow-up to the **Behavioral Drift Benchmark**: which of a Subject's behaviors, nudged, change its strength? Each treatment arm is the Subject with a **Behavior Bias** on one **Lever**, at +δ or −δ; it and an unbiased reference arm each play the same opponents (the Subject's BC) over the same Pool deals with **Seat-Swap**, paired deal-for-deal, and are read through the drift benchmark's statistics (ΔEV per Round, Δ of the Lever's **Conditional Rate**, their ratio as the slope; Holm across arms). Never a regression of Round EV on the drift metrics — that measures deal quality. δ is frozen per Lever by a calibration pass over baseline logit gaps on a disjoint deal set, before any EV is read. Pre-registered 2026-09-27 ([note](docs/notes/2026-09-27-behavior-sensitivity-preregistration.md)); built as `tichu_eval.behavior_sensitivity` + `tichu_training.cli.behavior_sensitivity`.
+The interventional follow-up to the **Behavioral Drift Benchmark**: which of a Subject's behaviors, nudged, change its strength? Each treatment arm is the Subject with a **Behavior Bias** on one **Lever**, at +δ or −δ; it and an unbiased reference arm each play the same opponents (the Subject's BC) over the same Pool deals with **Seat-Swap**, paired deal-for-deal, and are read through the drift benchmark's statistics (ΔEV per Round, Δ of the Lever's **Conditional Rate**, their ratio as the slope; Holm across arms). Never a regression of Round EV on the drift metrics — that measures deal quality. δ is frozen per Lever by a calibration pass over baseline logit gaps on a disjoint deal set, before any EV is read. Pre-registered 2026-09-27 ([note](docs/notes/2026-09-27-behavior-sensitivity-preregistration.md)); its code (`tichu_eval.behavior_sensitivity`) is at tag `pre-phase-6`.
 _Avoid_: sensitivity analysis (bare), ablation, heuristic probe (those force one prescribed action).
 
 **Behavior Bias**:
@@ -453,7 +466,7 @@ _Avoid_: sensitivity analysis (bare), ablation, heuristic probe (those force one
 _Avoid_: logit bias (bare), nudge, forced action.
 
 **Shrink-and-Perturb Probe** (pre-registered 2026-10-10; CLOSED 2026-10-12: arm P v2 slid from −5.3 to −11.0 vs the source champion and never recovered, so training from random and reset-style levers are dead and the plateau is signal-limited):
-Tests whether the co-train plateau is set by **where training started** (a basin around the BC, or lost plasticity) or by the learning signal. It is the deciding experiment for training from random (tabula rasa), which only helps in the first case. Arm P blends the champion's play net toward a fresh init (`p ← α·p + β·p_fresh`) and re-trains with the co-train recipe, leash off, with the run's champion seeded as the unperturbed source. Arm C is the same run with the champion unperturbed (α=1). α is chosen by the **Blend Calibration** before training: the smallest α whose blend scores in [−15, −3] vs the source at iteration 0 (v7: α=0.9, −5.3; the uncalibrated α=0.6 scored −120.6 and confounded arm P v1). Read by a 40k-deal paired ship-check of each arm's final champion vs the source champion. [memo](docs/notes/2026-10-10-train-from-random-options-memo.md); built as `tichu_training.shrink_perturb` + `scripts/shrink_perturb_champion.py` + `scripts/calibrate_shrink_perturb.py`.
+Tests whether the co-train plateau is set by **where training started** (a basin around the BC, or lost plasticity) or by the learning signal. It is the deciding experiment for training from random (tabula rasa), which only helps in the first case. Arm P blends the champion's play net toward a fresh init (`p ← α·p + β·p_fresh`) and re-trains with the co-train recipe, leash off, with the run's champion seeded as the unperturbed source. Arm C is the same run with the champion unperturbed (α=1). α is chosen by the **Blend Calibration** before training: the smallest α whose blend scores in [−15, −3] vs the source at iteration 0 (v7: α=0.9, −5.3; the uncalibrated α=0.6 scored −120.6 and confounded arm P v1). Read by a 40k-deal paired ship-check of each arm's final champion vs the source champion. [memo](docs/notes/2026-10-10-train-from-random-options-memo.md); its scripts (`shrink_perturb_champion`, `calibrate_shrink_perturb`) are at tag `pre-phase-6`.
 _Avoid_: reset, re-init (a full reset is training from random; this keeps most of the weights).
 
 **Lever**:
@@ -462,17 +475,21 @@ _Avoid_: knob, metric (a metric measures; a Lever is what is perturbed).
 
 ### Phase 2 / search terms
 
-**Rule:** "search" used bare for the Phase-2 lever is banned — it is **PIMC** (the algorithm) producing a **Search Agent** (the strategy). All terms below are proposed in [ADR-0030](docs/adr/0030-phase-2-search-design.md); v1 is a latency-free offline strength experiment, not a served tier.
+**Rule:** "search" used bare is banned: say **Value Search** for what Grandmaster does, and **PIMC** for the closed 2026-06 tree search of [ADR-0030](docs/adr/0030-phase-2-search-design.md). The terms after **Value Search** are from that closed line, except **Determinized World**, which both use.
+
+**Value Search**:
+How `grandmaster` picks a card play: take the Policy Network's move and its next two choices, play each out in the same **Determinized Worlds** (up to 64) to the end of the Round with the Policy Network on every seat, and switch only to a choice that is clearly better on average. One move is chosen over all worlds together, there is no tree, and nothing is learned. On-turn Plays only. See [ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md) and [ADR-0051](docs/adr/0051-grandmaster-deals-with-a-ranges-net.md).
+_Avoid_: PIMC, MCTS, search (bare), lookahead.
 
 **PIMC** (Perfect-Information Monte-Carlo search):
 The Phase-2 algorithm. From an **Observation**, sample K **Determinized Worlds** from the **Belief Model**, run an independent **PUCT**-MCTS to completion in each, sum root visit counts across worlds, and pick the argmax **Intent**. Chosen over single-tree ISMCTS for v1 (simpler, parallelizes onto the [ADR-0026] process pool, consumes the Belief Model as designed); its strategy-fusion weakness is the documented ISMCTS escalation. Runs on **frozen** nets — no learning in v1 (AlphaZero-style self-play training is a later phase).
 _Avoid_: MCTS (bare), AlphaZero, tree search, lookahead.
 
 **Determinized World**:
-A perfect-information `GameState` sampled from an **Observation** — the acting Player's real **Hand** plus a constraint-respecting assignment of every unseen card to the three opponents (honoring their known `hand_sizes`, shown voids, and the Mahjong Wish obligation), drawn to match the **Belief Model**'s per-card marginals. The unit a single MCTS tree searches.
+A perfect-information `GameState` sampled from an **Observation** — the acting Player's real **Hand** plus a constraint-respecting assignment of every unseen card to the three opponents (honoring their known `hand_sizes`, shown voids, and the Mahjong Wish obligation), drawn by the **Ranges Net** in Value Search (the **Belief Model**'s marginals in PIMC).
 _Avoid_: world, sample, hypothesis, particle, determinization (use the noun "Determinized World").
 
-**Search Agent**:
+**Search Agent** (closed):
 An **Agent** whose `act` runs **PIMC** over the frozen `master` Policy Network (the **PUCT** prior), Belief Model (the **Determinized World** sampler), and rules engine (the simulator). The opponents and partner are simulated *in-tree* by the frozen `master` policy as environment dynamics — only the root seat's own Decisions branch. Leaf value is a **Leaf Rollout**. The strategy v1 measures against `master`.
 _Avoid_: MCTS agent, search bot, PIMC agent (use **Search Agent**).
 
@@ -492,11 +509,11 @@ _Avoid_: epoch, iteration, round (a Round is one deal — distinct).
 
 **Rule:** these are a **different family** from the **PIMC** line above — human/anchor-regularized planning (the Cicero / Suphx lineage), not perfect-information Monte-Carlo tree search. Never call **piKL** "search" bare (that bare word is reserved for PIMC) and never call it MCTS — it runs **no tree** and takes **no per-world argmax**. **CLOSED — built, run, and falsified** ([ADR-0037](docs/adr/0037-pikl-inference-time-anchored-search.md)): −58/round, the rollout `Q`'s τ-continuation is self-inconsistent with the deployed policy (the same family that closed the vine / pMCPA / search-and-learning levers). The vocabulary is retained for the closed record.
 
-**piKL** (KL-regularized better-response, proposed):
+**piKL** (KL-regularized better-response):
 The inference-time planning method `π_i(a) ∝ τ_i(a) · exp(Q_i(a) / λ_i)` — re-weight the **BC Anchor**'s action distribution by an advantage `Q`, leashed toward the anchor by `λ`. `λ→∞` = pure anchor (BC); `λ→0` = unregularized better-response. Converges to NE in 2-player-zero-sum, **CCE in general/many-player** games — the graceful degradation that lets it fit 4-player partnership Tichu where the **PIMC**/ReBeL/CFR lineage is mathematically restricted to 2p0s. **Structurally outside the closed-lever failure family** ([ADR-0031](docs/adr/0031-search-and-learning-loop.md)/[ADR-0035](docs/adr/0035-vine-paired-advantage-ppo.md)/[ADR-0036](docs/adr/0036-pmcpa-runtime-policy-adaptation.md)): the field is the **frozen** anchor (no self-play **co-drift**) and no weights are updated (no θ_a deviation) — it is the *inference-time realization* of the frozen-reference successor ADR-0035 left unbuilt. Distinct from **PIMC** (no tree, no per-world argmax → no strategy fusion; piKL emits a single info-set policy marginalized over **Determinized Worlds**). The full locked design (rollout-`Q`, Play-first, standardized-`Q` λ, coverage pre-gate, bands) is [ADR-0037](docs/adr/0037-pikl-inference-time-anchored-search.md). Source: Jacob et al., ICML 2022 (arXiv:2112.07544); Cicero/Diplomacy precedent.
 _Avoid_: search (bare — reserved for PIMC), MCTS, anchored softmax (that names only the closed form, not the method), KL-search.
 
-**BC Anchor** (τ, proposed):
+**BC Anchor** (τ):
 The **frozen** behaviour-cloned policy that **piKL** both regularizes toward (the `τ` in `π ∝ τ·exp(Q/λ)`) and simulates the field with (partner + opponents continue as τ in the `Q` rollout). Concretely the served **Policy Network** play head for v1 (the **Schupfen Network** when piKL extends to Schupfen). Its frozenness is **load-bearing safety, not a limitation** — the re-anchored vine's −23.59 ([ADR-0035](docs/adr/0035-vine-paired-advantage-ppo.md)) proved that letting the field drift is what breaks the estimator. Must **never** be a PPO / self-play / adapting policy (the Cicero off-convention failure).
 _Avoid_: prior, reference policy, frozen policy (bare), anchor (bare — qualify as BC Anchor).
 
@@ -504,7 +521,7 @@ _Avoid_: prior, reference policy, frozen policy (bare), anchor (bare — qualify
 The advantage `Q(a)` that **piKL** re-weights the **BC Anchor** by — for v1, the **Leaf-Rollout** estimator: from the post-action successor, play the **Determinized World** to terminal under the frozen **BC Anchor** on all four seats and average `round_outcome` over worlds (the **blunder-miner**'s luck-cancelled paired signal, the one value estimate proven to rank actions correctly). The **Perfect-Info Critic** / observable **Value Baseline** as a rollout-free leaf evaluator is the documented variance-reduction escalation, **gated** on a pre-check that it ranks the mined corrections correctly — not the v1 default.
 _Avoid_: Q-value (bare), value, advantage (bare — those collide with critic/AWR terms).
 
-**piKL Agent** (proposed):
+**piKL Agent**:
 The **Agent** whose `act` runs **piKL** over the frozen **BC Anchor** — the strategy v1 measures against `master` in the **Tournament**. A latency-bearing offline strength experiment first (like the **Search Agent**), not a served **Difficulty** tier in v1.
 _Avoid_: piKL bot, anchored agent.
 
@@ -527,7 +544,7 @@ _Avoid_: cumulative gate (bare), window pooling (bare), rolling verdict.
 **Rule:** these name an **evaluation-side** instrument and the training stage built on it. Never call a tier-2 verdict a **Leaf Rollout** or a **Vine** advantage — those are the same playout machinery used as a *value estimate*; a tier-2 verdict is a *label*. And never call **Preference Correction** "distillation" — that names the CE mechanism killed on 2026-06-11.
 
 **Blunder Miner**:
-The two-tier counterfactual-replay component ([tichu_training/search/blunder_miner.py](src/tichu_training/search/blunder_miner.py) + [scripts/mine_blunders.py](scripts/mine_blunders.py)). **Tier 1** forces each of the policy's top-4 alternative **Intents** in the **true** self-play world and records the hindsight `delta`; **Tier 2** re-plays chosen-vs-alternative across 24 **Determinized Worlds** sampled from the actor's **PrivateState**. Deterministic (argmax) agents make tier 1 exact rather than estimated.
+The two-tier counterfactual-replay component ([blunder_miner.py](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/search/blunder_miner.py) + [mine_blunders.py](https://github.com/ainze/tichu/blob/pre-phase-6/scripts/mine_blunders.py), tag `pre-phase-6`). **Tier 1** forces each of the policy's top-4 alternative **Intents** in the **true** self-play world and records the hindsight `delta`; **Tier 2** re-plays chosen-vs-alternative across 24 **Determinized Worlds** sampled from the actor's **PrivateState**. Deterministic (argmax) agents make tier 1 exact rather than estimated.
 _Avoid_: miner (bare), mistake finder, counterfactual search.
 
 **Delta Band**:
@@ -546,11 +563,11 @@ _Avoid_: negative (bare), rejected candidate, false positive (that names a Contr
 The Verified Corrections **and** Verified Non-Corrections from one tier-2 sweep of one policy. **Policy-relative**: valid only for the **Checkpoint** whose argmax produced `chosen`, and only under continuations by that same policy on all four seats. A Corpus mined against one Checkpoint is invalid for any other.
 _Avoid_: correction set, blunder corpus, training corrections.
 
-**Preference Correction** (proposed):
+**Preference Correction** (rejected, [ADR-0042](docs/adr/0042-preference-correction.md)):
 The training stage that consumes a Correction Corpus + a Checkpoint and applies a **sign-verified pairwise ordering** on the `(chosen, alternative)` logits — asserting an ordering on one pair per row, never a target distribution over the **Action Space**. Distinct from **AWR Refine** (offline, corpus-bounded), from **PPO Refine** / **Full-Stack Co-Training** (self-play gradient), and from the CE-distillation killed 2026-06-11 (which had no negative class and regularised the wrong distribution). See [ADR-0042](docs/adr/0042-preference-correction.md).
 _Avoid_: distillation, mine→distill, fine-tune, correction training.
 
-**Corrected Checkpoint** (proposed):
+**Corrected Checkpoint** (never built):
 A Checkpoint produced by **Preference Correction**. Byte-compatible with BC / **Refined** / **Sharpened** Checkpoints — same **Trunk** + Heads payload shape, so it is a drop-in **Difficulty**-tier swap.
 _Avoid_: distilled checkpoint, patched model.
 
@@ -608,7 +625,7 @@ _Avoid_: net2net, transfer, resize, upcast.
 
 ### Featurizer v8 terms
 
-**Rule:** v8 is **not additive**. Every per-seat section is re-indexed, so no prefix of a v8 **Feature Vector** reproduces a v6 or v7 one, and neither the **v6-View Prefix** nor **Net Widening** can carry an older **Checkpoint** into a v8 process — an older Checkpoint acts there only through a frozen v7 featurizer. Proposed in the grilling session of 2026-11-14; see [ADR-0046](docs/adr/0046-featurizer-v8-non-additive-seat-relative.md).
+**Rule:** v8 is **not additive**. Every per-seat section is re-indexed, so no prefix of a v8 **Feature Vector** reproduces a v6 or v7 one, and neither the **v6-View Prefix** nor **Net Widening** can carry an older **Checkpoint** into a v8 process — a v7 or older Checkpoint cannot play on the current engine at all. See [ADR-0046](docs/adr/0046-featurizer-v8-non-additive-seat-relative.md).
 
 **Seat-Relative Encoding**:
 Every per-seat section of the **Feature Vector** is ordered from the acting seat's point of view — me, next, partner, previous — and team sections as mine, theirs. The net is never told which absolute seat it occupies, so rotating all four seats of a **PrivateState** leaves its Feature Vector unchanged. Partly true since v6; true of every section from v8.
@@ -631,15 +648,15 @@ A **Bomb** played by a seat that is **not** the current player — either over a
 _Avoid_: out-of-turn play (bare), OOT action, interrupt (bare — say **Bomb Interrupt** or **Bomb Window**).
 
 **Bomb Window**:
-An out-of-turn chance to bomb, offered to one seat — "bomb now, or Pass?". Adopted verbatim from the `tichu-nuxt` arena contract (its GLOSSARY + ADR-0011, `docs/arena-log.md`) so training, the website and the arena play one game. Windows open after every **Play** (never after an ordinary Pass, never after the Dog, never while a Wish or Dragon give is pending, never into an empty Trick), for each seat that is not out, is neither the seat that just played nor the seat now to act, and holds a Bomb that beats the new top — in turn order from the player; the first Bomb taken ends that round of windows, which then re-open on the Bomb, in turn order from the bomber. A Bomb taken in a Bomb Window carries the seat's Tichu Call if it is that seat's first card play. A bomb on one's own turn is a Play, never a Bomb Window. Served through honest (non-spoofed `current_player`) polls to `/act`. Since [ADR-0047](docs/adr/0047-final-pass-bomb-window.md) a window also opens at the **closing Pass**: before the Pass that would close a Trick is stepped, every seat but the Trick's owner holding a beating Bomb is asked on the **Closing State**, in turn order from the passer's left (the passer last). Since [ADR-0048](docs/adr/0048-dragon-owner-bombs-own-dragon.md) the owner is asked too, first, when the Trick's top is a single Dragon, so it can bomb its own Dragon instead of giving the Trick away. Because that owner holds the turn, tell a window seat with `legality.is_bomb_window_seat`, never `seat != current_player`.
+An out-of-turn chance to bomb, offered to one seat — "bomb now, or Pass?". Adopted verbatim from the `tichu-nuxt` arena contract (its GLOSSARY + ADR-0011, `docs/arena-log.md`) so training, the website and the arena play one game. Windows open after every **Play** (never after an ordinary Pass, never after the Dog, never while a Wish or Dragon give is pending, never into an empty Trick), for each seat that is not out, is neither the seat that just played nor the seat now to act, and holds a Bomb that beats the new top — in turn order from the player; the first Bomb taken ends that round of windows, which then re-open on the Bomb, in turn order from the bomber. A Bomb taken in a Bomb Window carries the seat's Tichu Call if it is that seat's first card play. A bomb on one's own turn is a Play, never a Bomb Window. Served through honest (non-spoofed `current_player`) polls to `/act`. Since [ADR-0047](docs/adr/0047-final-pass-bomb-window.md) a window also opens at the **closing Pass**: before the Pass that would close a Trick is stepped, every seat but the Trick's owner holding a beating Bomb is asked on the **Closing State**, in turn order from the passer's left (the passer last). Since [ADR-0048](docs/adr/0048-dragon-owner-bombs-own-dragon.md) the owner is asked too, first, when the Trick's top is a single Dragon, so it can bomb its own Dragon instead of giving the Trick away. Because that owner holds the turn, tell a window seat with `is_bomb_window_seat` (`rust/core/src/engine.rs`), never by comparing it with the current player.
 _Avoid_: interrupt poll, bomb poll, bomb check, interrupt window.
 
 **Closing State**:
-The state after a Pass that closes a Trick, with the Trick still open and the turn back with its owner ([ADR-0047](docs/adr/0047-final-pass-bomb-window.md)). Exists only for the final-pass **Bomb Window**: a Bomb taken there wins the whole Trick; if every seat declines, the Pass is stepped and the Trick resolves as usual. Built by `engine.final_pass_window`.
+The state after a Pass that closes a Trick, with the Trick still open and the turn back with its owner ([ADR-0047](docs/adr/0047-final-pass-bomb-window.md)). Exists only for the final-pass **Bomb Window**: a Bomb taken there wins the whole Trick; if every seat declines, the Pass is stepped and the Trick resolves as usual. Built by `final_pass_window` in `rust/core/src/engine.rs`.
 _Avoid_: pending trick end, trick-over state.
 
 **Interrupt Cotrain**:
-The co-train lineage that polls non-current seats for **Bomb Interrupts** during rollout, on the **v7** Feature Vector and trunk. It is **not** a featurizer version: in this repo `vN` names the **Featurizer** only, so the informal "V8" of the 2026-11-09 handoff is this lineage, not a v8 featurizer.
+The co-train lineage that polls non-current seats for **Bomb Interrupts** during rollout, first on the **v7** Feature Vector and trunk. Every v8 co-train polls the same way. It is **not** a featurizer version: in this repo `vN` names the **Featurizer** only, so the informal "V8" of the 2026-11-09 handoff is this lineage, not a v8 featurizer.
 _Avoid_: V8, v8 agent, OOT model. See [ADR-0045](docs/adr/0045-interrupt-cotrain-bomb-windows-always-on.md).
 
 ### Endgame / claim terms
@@ -669,7 +686,7 @@ _Avoid_: endgame search, solver (bare), lookahead, claim search.
 ## Example dialogue
 
 > **Game designer:** "When the user picks `hard`, they get a stronger AI than `medium`, right?"
-> **Engineer:** "Yes — the gap comes from one of two levers the **Difficulty Spec** controls. Either a different **Checkpoint** (`hard`=**BC Checkpoint**, `master`=**Refined Checkpoint** — byte-compatible, same Trunk/Heads), or the *same* Checkpoint conditioned on a higher **Skill Decile** (e.g. `medium / hard / master` → Decile 3 / 6 / 9). It is *not* pinned to the **Neutral Skill Decile** — that's only the default when a tier sets no Decile."
+> **Engineer:** "Yes — the gap comes from the **Difficulty Spec**. It is the *same* nets conditioned on a higher **Skill Decile**: `medium / hard / master` play at Decile 3 / 6 / 9."
 > **Game designer:** "And `easy` is the worst-trained model?"
 > **Engineer:** "No — `easy` is the **RuleAgent Baseline**. No Checkpoint at all. A weak ML model is *unpredictably* bad; a Baseline is *legibly* weak, which is more useful for new players."
 >
@@ -681,7 +698,7 @@ _Avoid_: endgame search, solver (bare), lookahead, claim search.
 > ---
 >
 > **New dev:** "The eval module talks about a deal pool — I thought 'deal' was a verb?"
-> **Engineer:** "It is. The eval module was mis-named; the noun is **Starting Position**, the collection is the **Starting-Position Pool**. The rename landed in session 2026-05-25 — the module is now `tichu_eval/starting_position_pool.py` and the runner is `play_round()`."
+> **Engineer:** "It is. The eval module was mis-named; the noun is **Starting Position**, the collection is the **Starting-Position Pool**. The rename landed in session 2026-05-25 — the Pool lives in `tichu_eval/full_position_pool.py`."
 
 ### Flagged ambiguities
 
@@ -700,16 +717,16 @@ _Avoid_: endgame search, solver (bare), lookahead, claim search.
 - "model" used for both the in-memory `nn.Module` and the on-disk file — resolved: **Model** is in-memory only; the file is the **Checkpoint**.
 - "checkpoint" used to imply payload kind (e.g., "this is a BC checkpoint") even though the file format does not encode it — resolved: Checkpoint kind is determined by the loader's expectation, not the file itself. See [ADR-0004](docs/adr/0004-payload-agnostic-checkpoint.md).
 - "skill weight" vs "skill conditioning" — resolved: the model is **conditioned** on Skill Decile via the Skill Embedding; **Sample Weight is unrelated to skill** in BC Training (always `1.0`).
-- "deal" used as a noun in `tichu_eval` for "the synthetic starting position" — resolved: **Starting Position** is the noun; "deal" stays verb-only per §Game-layer terms. Module renamed to `tichu_eval/starting_position_pool.py` and `play_deal()` → `play_round()` in session 2026-05-25.
+- "deal" used as a noun in `tichu_eval` for "the synthetic starting position" — resolved: **Starting Position** is the noun; "deal" stays verb-only per §Game-layer terms. Renamed in session 2026-05-25; the Pool is now `tichu_eval/full_position_pool.py`.
 - "player handle" treated as game-stable (one tuple per `ParsedGame`) — resolved: handles are **per-round** (`ParsedRound.handles`), not per-game. Captures BSW mid-game player substitutions and **Anonymous Seats** correctly. `ParsedGame.handles` removed in session 2026-05-26. BC ingestion tolerates anonymous / substituted seats (Neutral Skill Decile); TrueSkill ingestion rejects them (per-identified-stable-game invariant). See [ADR-0010](docs/adr/0010-per-round-handles-with-asymmetric-tolerance.md).
 - "forced" used for two different predicates — resolved: a **Forced Play Decision** is `legal_mask.sum() == 1` (one legal **Intent**, the BC/corpus predicate), while `rollout._forced_action` tests `len(legal_actions(state)) == 1` (one **ConcreteAction**). `|ConcreteAction| == 1` implies `|Intent| == 1` but **not the reverse** — one "Single 7" Intent can have two suited realisations — so the Intent-level set is strictly larger. Both are correct for their own purpose; neither may be assumed equal to the other. See [ADR-0044](docs/adr/0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md).
 - "featurizer v7" naming two different feature sets — resolved: **v7 is [ADR-0044](docs/adr/0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md)** (**Rich History Block**). [ADR-0039](docs/adr/0039-featurizer-v7-trick-point-stakes-and-current-winner.md) proposed an unrelated v7 (trick point-stakes + current-trick winner), was **Rejected**, and never built — no `FEATURIZER_VERSION` ever shipped as `"v7"`, so the stamp was free to reclaim.
 - "the legal mask is a featurizer change" — resolved: it is **not**. The **Legal-Mask Trunk Input** is a model-arch flag; the mask is already bit-packed in the materialised bundle, so it needs no `FEATURIZER_VERSION` bump, no re-materialisation, and no `SECTION_DIMS` entry.
-- "parquet shards are the BC training input" — resolved: **the BSW archive is the training input**; parquet shards are a per-decision manifest carrying labels, `sample_weight`, `round_outcome`, and `player_handle`. Feature Vector and legal Intent mask are computed at train time by replaying the round from the archive. The schema's reserved `state` / `legal_actions_mask` / `skill_decile` columns are dead weight in v1 and slated for removal. Skill Decile is joined live against the TrueSkill ratings table by `player_handle`. See [ADR-0011](docs/adr/0011-bc-training-replay-on-the-fly.md).
+- "parquet shards are the BC training input" — resolved: full runs train from a **Bundle**; the Parquet shards are a per-decision manifest (validated Rounds plus labels, `sample_weight`, `round_outcome`, `player_handle`) that small runs use to replay Rounds from the archive. See [ADR-0011](docs/adr/0011-bc-training-replay-on-the-fly.md) and [ADR-0014](docs/adr/0014-pre-featurise-bc-corpus.md).
 - "parquet schema version is the same as featurizer version" — resolved: they are independent. `featurizer_version` versions the **Featurizer** (`featurize` function output) and nothing else. Parquet schema additions (e.g., `game_won` in v3) bump the **directory suffix** (`parquet_<scale>_v<N>`); featurizer_version is left untouched. Readers detect schema features by column-presence, not by string comparison. See [ADR-0013](docs/adr/0013-parquet-schema-versioned-by-directory.md).
 - "game" used loosely for either a `ParsedGame` or a Tichu Game-to-1000 — resolved: a **Game** is a sequence of Rounds played to 1000; a `ParsedGame` is a Game iff at least one team's cumulative `ergebnis` reaches ≥ 1000 (a **Complete Game**). The remainder are **Incomplete Sessions** — included in BC labels (round-level data is intact) but excluded from the `"game"` Value Target.
 - "schupfen is a BC head with `HEAD_LOGIT_DIMS['schupfen']=3`" — resolved: schupfen is a **standalone Schupfen Network**, same pattern as Call Networks. The 3-output stub in `bc/heads.py` is removed; the BC model now has three heads (play, wish, dragon_assignment). The `schupfen_00000.parquet` shard feeds `train_schupfen`, not `train_bc`. See [ADR-0012](docs/adr/0012-schupfen-is-a-standalone-network.md).
-- "version" used loosely for both Featurizer Version and a model's training-run identity — resolved: a Tournament agent may mix networks from **different training runs / scales / epochs / checkpoints** freely, but **only at a single Featurizer Version**. Every export an MLAgent loads is asserted against the harness's global `FEATURIZER_VERSION` (`load_exported`), so featurizer-v3 and featurizer-v5 exports cannot coexist in one process — cross-Featurizer-Version comparison is two separate runs, not one matrix. See [ADR-0025](docs/adr/0025-full-strength-tournament-is-the-only-variant-and-includes-calls.md).
+- "version" used loosely for both Featurizer Version and a model's training-run identity — resolved: a Tournament agent may mix networks from **different training runs / scales / epochs / checkpoints** freely, but **only at a single Featurizer Version**. Every export is checked against the engine's Featurizer Version when it loads, so a v7 and a v8 export cannot play each other on the current code. See [ADR-0025](docs/adr/0025-full-strength-tournament-is-the-only-variant-and-includes-calls.md).
 - "Schupfen provenance is hidden — the receiver can't know which seat passed which card" (ADR-0015 Finding 3) — **resolved: factually wrong about Tichu/BSW.** Schupfen passes to *specific seats* and is collected from *specific seats*; the face-down rule enforces *simultaneity* (no one commits after seeing others' passes), **not anonymity of source**. The receiver legitimately knows the provenance of all three received cards. So `schupfen_received` is *not* a rules violation — it is re-added (self-only) at featurizer v6. See [ADR-0038](docs/adr/0038-featurizer-v6-played-by-and-schupfen-received.md). (Note this is *self-only*: a player never sees what opponents passed *each other*.)
 - "Tichu Call sees no Trick or public-play history" (ADR-0007 §rationale 1) — resolved: that's the upper bound at deal-time, not the actual featurise state. **Tichu Call featurises at the seat's first non-Pass Play state** (per-seat, symmetric across positives and negatives). May include up to ~3 prior Plays of public history. Grand-Tichu still featurises at the synthetic deal-time 8-card state. See [ADR-0018](docs/adr/0018-tichu-call-featurises-at-first-non-pass-play.md).
 - "blunder rate" compared across mining runs without fixing the estimator — resolved 2026-07-29: a per-Round rate is **only** comparable when it is each **Delta Band**'s survival rate extrapolated back to that band's tier-1 population. The 2026-06-11 note's headline "~0.2–0.3 true blunders per Round" was a crude `5.3 decisions/Round × 3–7%` blend; on the band-population estimator that run is **0.374/Round**, so the iter_27008 ratio is **1.56×, not 2.3×**, at Fisher exact p = 0.211 with identical per-Round candidate populations. See [ADR-0042](docs/adr/0042-preference-correction.md).

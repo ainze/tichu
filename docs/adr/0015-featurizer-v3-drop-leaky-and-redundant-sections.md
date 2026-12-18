@@ -24,7 +24,7 @@ Three findings drove the v3 redesign.
 
 **Finding 1 — `play_history` is structurally redundant with `trick_top_combo`.**
 `trick.top_combination` is defined as `trick.plays[-1].combination`
-([src/tichu_engine/state.py:51](../../src/tichu_engine/state.py)). The
+([src/tichu_engine/state.py:51](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_engine/state.py)). The
 last play *is* the top combination — they're the same datum. The
 marginal information `play_history` adds over `trick_top_combo` alone
 is the **within-trick sequence** (which combination came before the

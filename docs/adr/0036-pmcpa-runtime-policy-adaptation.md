@@ -4,6 +4,8 @@ status: closed
 
 # pMCPA: per-round run-time policy adaptation on the paired-advantage estimator
 
+> **Update 2026-12-18:** the code (`ppo/pmcpa.py` and its scripts), "retained" when this closed, was deleted in [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6 and is at tag `pre-phase-6`.
+
 > **CLOSED 2026-06-13 — faithful-mechanism kill.** Built and tested end-to-end.
 > Three configs, all decisive regressions vs the non-adapted θ_o control:
 > uncontained lr=0.05 **−247**; contained lr=0.01, K=128 **−59 [−115, −6]**; and the

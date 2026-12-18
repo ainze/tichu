@@ -1,6 +1,6 @@
 # ADR-0049: Grandmaster searches its plays, and the bot service is in Rust
 
-- **Status:** Accepted. Built 2026-12-14, not deployed.
+- **Status:** Accepted. Built 2026-12-14 (not deployed on that date). §3 is amended by [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md): training and evaluation now run on the same Rust engine, and the Python service is deleted. §4 is amended by [ADR-0051](0051-grandmaster-deals-with-a-ranges-net.md): the imagined deals come from a ranges net.
 - **Date:** 2026-12-14
 - **Related:** [ADR-0003](0003-easy-difficulty-is-a-baseline.md), [ADR-0027](0027-docker-serving-decile-mapped-single-bc-checkpoint.md), [search learnability](../notes/2026-12-12-search-learnability-preregistration.md)
 

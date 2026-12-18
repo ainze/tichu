@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: closed
 ---
 
 # Phase-2 search: on-turn PIMC over frozen nets, as an offline strength experiment
+
+> **Update 2026-12-18:** closed. Built and run; PIMC over frozen nets played more passively than `master` and did not beat it (*Firming the result* below). Search came back in another form, Value Search, in [ADR-0049](0049-grandmaster-search-in-a-rust-service.md). The code is at tag `pre-phase-6`.
 
 Every offline lever (BC, AWR) and the on-turn online lever (**PPO Refine** v1,
 [ADR-0029](0029-ppo-refine-design.md)) plateaued below the **Master-level goal** —
@@ -153,7 +155,7 @@ ADR-0029 set its iteration budget.
 A throwaway single-process spike ran the full on-turn single-rooted PIMC loop
 (real engine + real Determinization Sampler, **random-legal policy stub** — no
 torch) to profile the non-batchable residue. Script:
-[scripts/spike_pimc_throughput.py](../../scripts/spike_pimc_throughput.py)
+[scripts/spike_pimc_throughput.py](https://github.com/ainze/tichu/blob/pre-phase-6/scripts/spike_pimc_throughput.py)
 (deletable; the value is this verdict). Measured on the in-harness machine:
 
 - **Loop is correct end-to-end** — determinize → PUCT → Leaf Rollout → root-parallel

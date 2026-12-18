@@ -1,6 +1,7 @@
 # ADR-0011: BC training is a replay-on-the-fly archive-driven pipeline
 
 - **Status:** Accepted
+- **Update 2026-12-18:** full runs train from the pre-featurised bundles of [ADR-0014](0014-pre-featurise-bc-corpus.md); replay-on-the-fly (`dataset: parquet`) remains for smoke runs, and replays in Rust ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6).
 - **Date:** 2026-05-26
 - **Related:** [ADR-0008](0008-bsw-replay-validation.md), [ADR-0009](0009-bsw-ingest-streaming-pipeline.md)
 

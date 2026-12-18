@@ -5,6 +5,7 @@
   v6 absorbed the B-core channels, so the belief-side History block and the A / B_core / B_full
   tier machinery are deleted. See *Implementation status* below. The *decision* (Belief needs
   cross-Trick negative information) stands and is now delivered by the policy featurizer.
+- **Update 2026-12-18:** the Belief Model itself is deleted too ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6); see [ADR-0051](0051-grandmaster-deals-with-a-ranges-net.md) for its successor.
 - **Date:** 2026-06-03
 - **Supersedes (in part):** [ADR-0021](0021-belief-trains-on-a-replay-derived-bundle.md) — the
   "Belief reuses the same 224-dim Feature Vector the policy consumes" clause. **Un-superseded by
@@ -17,9 +18,9 @@
 
 ## Context
 
-The **Belief Model** ([model.py](../../src/tichu_training/belief/model.py)) predicts each
+The **Belief Model** ([model.py](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/belief/model.py)) predicts each
 opponent's per-card occupancy. Today its input is the **identical 224-dim policy Feature
-Vector** ([emit.py](../../src/tichu_training/belief/emit.py)). Two problems:
+Vector** ([emit.py](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/belief/emit.py)). Two problems:
 
 1. **No information edge over the policy.** If Belief sees exactly what the policy sees, its
    only advantage is supervision (ground-truth opponent Hands as labels). It cannot exploit

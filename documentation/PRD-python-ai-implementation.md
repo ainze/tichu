@@ -1,5 +1,10 @@
 # PRD — Tichu AI: Python Implementation (Phase 1)
 
+> **Historical: the original Phase 1 plan.** Kept as a record. Since then the rules
+> engine and the service moved to Rust ([ADR-0050](../docs/adr/0050-one-rules-engine-in-rust-training-in-python.md)),
+> self-play co-training became the source of strength ([ADR-0034](../docs/adr/0034-full-stack-cotraining-ppo.md)),
+> and the belief model and the tournament harness were deleted. See the [README](../README.md) for today's system.
+
 ## Problem Statement
 
 We are building a chess.com-style web platform for Tichu where players can practice against AI opponents. Tichu is a four-player partnership game; without competent AI, players who can't find three other humans cannot play, and players who want to practice cannot learn against a consistent opponent. Existing online Tichu platforms either lack bots entirely or use weak rule-based agents that experienced players quickly outgrow, leaving casual users with no opponents and serious users with no realistic practice partner.

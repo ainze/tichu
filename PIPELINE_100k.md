@@ -1,5 +1,10 @@
 # Tichu — 100k pipeline runbook (PowerShell, featurizer v5)
 
+> **Historical (featurizer v5, June 2026).** Kept as a record; do not follow it.
+> The current pipeline is in [README.md](README.md#end-to-end-training-pipeline).
+> The belief, evaluation and serving commands below were deleted with the Python
+> engine on 2026-12-18 and exist only at git tag `pre-phase-6`.
+
 End-to-end commands to take the BSW archive → ratings → parsed shards +
 materialised bundles → trained networks → AWR refine → eval → export, at the
 **100k** subset on **featurizer v5** (content identical to v4; the stamp bump

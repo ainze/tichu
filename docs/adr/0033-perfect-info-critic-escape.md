@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: closed
 ---
 
 # Reopen the strength program via a Perfect-Info Critic (PTIE), gated by a cheap value-ceiling test
+
+> **Update 2026-12-18:** closed, hypothesis refuted: the critic alone did not make PPO beat `master` (*A/B result* below). The Perfect-Info Critic itself is kept, as the critic of the co-train ([ADR-0034](0034-full-stack-cotraining-ppo.md)).
 
 [ADR-0031](0031-search-and-learning-loop.md) and [ADR-0032](0032-owner-free-ev-probe-claim-solver.md)
 closed the strength program: every self-play / search / RL lever was falsified, and

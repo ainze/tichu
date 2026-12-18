@@ -1,6 +1,6 @@
 # ADR-0021: Belief trains on a replay-derived bundle
 
-- **Status:** Accepted
+- **Status:** Retired. The Belief Model and its bundle were deleted in [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6; hidden cards are now predicted by the ranges net of [ADR-0051](0051-grandmaster-deals-with-a-ranges-net.md), trained on self-play.
 - **Date:** 2026-05-31
 - **Related:** [ADR-0020](0020-one-parse-pass-many-task-bundles.md) (the pipeline that emits this bundle), [ADR-0014](0014-pre-featurise-bc-corpus.md) / [ADR-0019](0019-bit-pack-materialised-bundle.md) (bundle format + bit-packing), [ADR-0018](0018-tichu-call-featurises-at-first-non-pass-play.md) (precedent: choosing a featurise moment), [ADR-0012](0012-schupfen-is-a-standalone-network.md) (relative-seat direction convention)
 
@@ -9,7 +9,7 @@
 GLOSSARY.md's **Belief Model** entry has long stated it is *"trained on
 the BSW corpus using … hidden hands as labels."* But the only dataset
 that ships
-([`belief/dataset.py`](../../src/tichu_training/belief/dataset.py)) is
+([`belief/dataset.py`](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/belief/dataset.py)) is
 `SyntheticBeliefDataset` — pure RNG. The real-data path the glossary
 promised was never implemented; the synthetic dataset is a smoke
 placeholder, exactly as `SyntheticCallDataset` / `SyntheticSchupfenDataset`
@@ -26,7 +26,7 @@ hidden Hands we are otherwise discarding right now. This is the strongest
 "one replay, many outputs" case of any task.
 
 `BeliefModel`
-([`belief/model.py`](../../src/tichu_training/belief/model.py)) is
+([`belief/model.py`](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/belief/model.py)) is
 already `feature_dim`-agnostic: a flat feature vector → `(3 opponents,
 56 cards)` occupancy logits, with a masked binary cross-entropy loss.
 Nothing in the model presupposes the synthetic input.

@@ -1,6 +1,7 @@
 # ADR-0025: The Full-strength Tournament is the only variant and exercises the complete model stack (play + schupfen + both calls)
 
 - **Status:** Accepted — supersedes [ADR-0006](0006-tournament-play-strength-vs-full-strength.md)
+- **Update 2026-12-18:** the Python Tournament (`eval_matrix`, `play_full`) is deleted ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6). `scripts/rust_match.py` plays the same Full-strength, seat-swapped match between two exports.
 - **Date:** 2026-06-01
 - **Related:** [ADR-0007](0007-calls-are-standalone-networks.md), [ADR-0012](0012-schupfen-is-a-standalone-network.md), [ADR-0018](0018-tichu-call-featurises-at-first-non-pass-play.md), [ADR-0023](0023-calls-served-via-separate-call-endpoint.md), [ADR-0024](0024-master-tier-conditions-on-top-skill-decile.md)
 
