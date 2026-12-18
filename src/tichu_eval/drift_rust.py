@@ -63,6 +63,9 @@ def run_drift_arms_rust(subject: dict | None, bc: dict, positions, *, first_deal
     Seat-Swap halves, and the BC arm played once and read from both teams.
     `subject=None` plays the BC arm alone (the A/A Null Run's building block)."""
     skill = int(bc.get("skill_decile", 9))
+    if subject is not None and int(subject.get("skill_decile", 9)) != skill:
+        raise ValueError("the Rust drift arms ask every net at one Skill Decile; "
+                         f"subject {subject.get('skill_decile')} != bc {skill}")
     bc_nets = load_match_nets(**bc, device=device)
     sub_nets = None if subject is None else load_match_nets(**subject, device=device)
     decisions: list[dict] = []
