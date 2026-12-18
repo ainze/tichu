@@ -15,7 +15,9 @@ optional `human` block — `source` (the zstd `.tch` archive, or a directory of
 `.tch` files), `ratings` (for `min_decile`) and `groups` (each `name`, `n_rounds`,
 optional `min_decile`, and `sample_games`: how many archive Games to spread the
 sample over — enough to yield `n_rounds` qualifying Rounds). Human logs do not depend on the Subject: each is cached
-under `<output_dir>/human/<group>/` and reused until deleted.
+under `<output_dir>/human/<group>/` and reused until deleted. `engine: rust` plays
+and replays every Round in Rust (`tichu_eval.drift_rust`; `ml` agents only, batched
+on `device`, default cuda) instead of the Python engine.
 See GLOSSARY.md §"Behavioral Drift Benchmark" / §"A/A Null Run".
 """
 
@@ -35,6 +37,7 @@ import re
 
 from tichu_eval.drift_arms import load_drift_log, run_aa_null, run_drift_arms, save_drift_log
 from tichu_eval.drift_human import human_log
+from tichu_eval.drift_rust import human_log_rust, run_aa_null_rust, run_drift_arms_rust
 from tichu_eval.drift_metrics import summarise
 from tichu_eval.drift_report import render_report
 from tichu_eval.full_position_pool import generate_full_position_pool
@@ -64,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
 
     n, seed, workers = int(config["n_deals"]), int(config.get("pool_seed", 0)), int(config.get("workers", 1))
     subject, bc = config["subject"], config["bc"]
+    rust = config.get("engine", "python") == "rust"
+    device = config.get("device", "cuda")
     if args.from_log:
         drift_log = load_drift_log(out)
     else:
@@ -73,14 +78,21 @@ def main(argv: list[str] | None = None) -> int:
             # Pool seed s deals `s + i`: the second, disjoint set starts at s + n.
             log.info("A/A Null Run: %s on deals [%d, %d) vs [%d, %d)", bc["name"], seed, seed + n,
                      seed + n, seed + 2 * n)
-            drift_log = run_aa_null(bc_builder, positions,
-                                    generate_full_position_pool(seed=seed + n, n=n), workers=workers)
+            second = generate_full_position_pool(seed=seed + n, n=n)
+            if rust:
+                drift_log = run_aa_null_rust(_kwargs(bc), positions, second, device=device)
+            else:
+                drift_log = run_aa_null(bc_builder, positions, second, workers=workers)
         else:
             log.info("drift arms: %s vs %s over %d deals, %d workers", subject["name"], bc["name"], n, workers)
-            drift_log = run_drift_arms(_builder(subject), bc_builder, positions, workers=workers)
+            if rust:
+                drift_log = run_drift_arms_rust(_kwargs(subject), _kwargs(bc), positions, device=device)
+            else:
+                drift_log = run_drift_arms(_builder(subject), bc_builder, positions, workers=workers)
         save_drift_log(drift_log, out)
 
-    references = [] if args.aa else _human_references(config.get("human"), Path(config["output_dir"]))
+    references = [] if args.aa else _human_references(config.get("human"), Path(config["output_dir"]),
+                                                      rust=rust)
     panel = summarise(drift_log, n_boot=int(config.get("n_boot", 2000)), seed=seed,
                       floor=int(config.get("floor", 200)), references=references)
     panel.to_csv(out / "summary.csv", index=False)
@@ -102,7 +114,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _human_references(spec: dict | None, output_dir: Path) -> list:
+def _kwargs(spec: dict) -> dict:
+    if spec.get("factory") != "ml":
+        raise ValueError(f"engine: rust plays exported nets only (factory ml), not {spec.get('factory')!r}")
+    return dict(spec["kwargs"])
+
+
+def _human_references(spec: dict | None, output_dir: Path, *, rust: bool = False) -> list:
     """One reference log per configured human group, replayed once and cached."""
     if not spec:
         return []
@@ -118,7 +136,7 @@ def _human_references(spec: dict | None, output_dir: Path) -> list:
             log.info("human reference %r: replaying up to %d Rounds from %s", group["name"],
                      group["n_rounds"], spec["source"])
             games = _human_games(Path(spec["source"]), int(group.get("sample_games", 20_000)))
-            ref = human_log(games, name=group["name"],
+            ref = (human_log_rust if rust else human_log)(games, name=group["name"],
                             n_rounds=int(group["n_rounds"]), decile_of=decile_of, min_decile=min_decile)
             save_drift_log(ref, cache)
         refs.append(ref)

@@ -37,6 +37,7 @@ from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -194,6 +195,7 @@ def _process_game(
     bundle_tasks: frozenset[str] = frozenset(),
     skip_forced_play: bool = False,
     neutral_decile: int = _DEFAULT_SKILL_BUCKETS,
+    engine: str = "python",
 ) -> _GameResult:
     """Replay every round of `game` and emit per-decision records for the
     rounds whose engine Ergebnis matches BSW's. Module-level (picklable) so it
@@ -210,6 +212,15 @@ def _process_game(
         tichu_examples_for_round,
     )
     from tichu_training.bc.schupfen_training import _schupfen_examples_for_round
+    if engine == "rust":
+        return _process_game_rust(
+            game, skill_lookup=skill_lookup,
+            recency_cutoff_game_id=recency_cutoff_game_id, recency_weight=recency_weight,
+            bundle_tasks=bundle_tasks, skip_forced_play=skip_forced_play,
+            neutral_decile=neutral_decile,
+        )
+    if engine != "python":
+        raise ValueError(f"engine must be python or rust, got {engine!r}")
     from tichu_training.belief.emit import belief_examples_for_round
 
     sample_weight = _sample_weight_for(
@@ -307,6 +318,161 @@ def _process_game(
     )
 
 
+def _process_game_rust(
+    game: ParsedGame,
+    *,
+    skill_lookup: dict[str, int | None],
+    recency_cutoff_game_id: int,
+    recency_weight: float,
+    bundle_tasks: frozenset[str],
+    skip_forced_play: bool,
+    neutral_decile: int,
+) -> _GameResult:
+    """`_process_game` on the Rust engine (ADR-0050 phase 6): one
+    `tichu_rs.replay_bsw` pass per game yields the parquet records and the bc,
+    calls and schupfen bundles, row for row as the Python replay does."""
+    import tichu_rust
+    from tichu_training.bc.call_emit import visible_grand_callers
+    from tichu_training.bc.call_training import CallExample
+    from tichu_training.bc.schupfen_training import SchupfenExample
+    from tichu_training.bsw.records import grand_caller_order
+    from tichu_training.bsw.rust_replay import (
+        _bits, _seats, bc_rows, replay_game_rust,
+    )
+    from tichu_training.card_slots import CARD_SLOTS, card_slot
+    from tichu_training.featurizer import mask_self_tichu_call
+    from tichu_training.bc.dataset import BCExample
+    from tichu_training.bsw.records import pre_schupfen_tichu_callers
+
+    if "belief" in bundle_tasks:
+        raise ValueError("the belief task has no Rust replay; build it with engine=python")
+    rs = tichu_rust.load()
+    PASS_INDEX = rs.PASS_INDEX
+    sample_weight = _sample_weight_for(game.game_id or "", recency_cutoff_game_id, recency_weight)
+    team_totals = game_team_totals(game)
+    game_id = game.game_id or "<unknown>"
+    gid = game.game_id or ""
+    game_id_int = _int_game_id(gid)
+    res = _GameResult(game_id=game_id, records=[], rounds_total=0, rounds_matched=0,
+                      failures=[], is_complete_game=team_totals is not None)
+
+    def skill(handle):
+        d = skill_lookup.get(handle, neutral_decile)
+        return neutral_decile if d is None else d
+
+    for parsed_round, start, result in replay_game_rust(game):
+        res.rounds_total += 1
+        rid = parsed_round.round_index
+        if not isinstance(result, dict):
+            where, _, why = result.partition(": ")
+            if where.startswith("line "):
+                kind = parsed_round.plays[int(where[5:])].kind
+            elif where == "the exchange":
+                kind = "schupfen"
+            else:
+                kind, why = "unknown", result
+            res.failures.append(RoundFailure(game_id=game_id, round_id=rid,
+                                             mode="illegal_action", detail=f"{kind}: {why}"))
+            continue
+        end = result["scores"]
+        actual = (end[0] - start[0], end[1] - start[1])
+        if actual != parsed_round.ergebnis:
+            res.failures.append(RoundFailure(
+                game_id=game_id, round_id=rid, mode="score_mismatch",
+                detail=f"engine={actual} bsw={parsed_round.ergebnis}"))
+            continue
+        res.rounds_matched += 1
+
+        # Parquet records: every parsed line, with each Wish decline the replay
+        # added just before the line it was found at.
+        declines: dict[int, list] = {}
+        for i in np.flatnonzero(result["synthetic"]):
+            declines.setdefault(int(result["line"][i]), []).append(
+                ParsedAction(player=int(result["seat"][i]), kind="wish", wish_rank=None))
+        actions = list(parsed_round.schupfen)
+        for at, a in enumerate(parsed_round.plays):
+            actions.extend(declines.get(at, ()))
+            actions.append(a)
+        res.records.extend(_emit_records_for_round(
+            game, parsed_round, _Actions(actions),
+            skill_lookup=skill_lookup, sample_weight=sample_weight, team_totals=team_totals,
+        ))
+
+        if "bc" in bundle_tasks:
+            outcome = float(parsed_round.ergebnis[0] - parsed_round.ergebnis[1])
+            for decision_type, seat, features, target, mask in bc_rows(
+                    result, skip_forced_play=skip_forced_play):
+                team = seat % 2
+                res.bc_examples.append(BCExample(
+                    decision_type=decision_type, features=features, target=target,
+                    legal_mask=mask, sample_weight=sample_weight,
+                    skill_decile=skill(parsed_round.handles[seat]), round_outcome=outcome,
+                    game_won=None if team_totals is None else team_totals[team] > team_totals[1 - team],
+                ))
+
+        starts = []
+        if "calls" in bundle_tasks:
+            # Tichu: each seat's first non-Pass Play (ADR-0018), its own call masked.
+            first: dict[int, np.ndarray] = {}
+            kinds, targets = result["kind"], result["target"]
+            for i in range(len(kinds)):
+                seat = int(result["seat"][i])
+                if kinds[i] == 0 and targets[i] != PASS_INDEX and seat not in first:
+                    first[seat] = np.array(result["features"][i], copy=True)
+            for seat in sorted(first):
+                mask_self_tichu_call(first[seat])
+                res.call_tichu_examples.append(CallExample(
+                    features=first[seat], target=int(seat in parsed_round.tichu_callers),
+                    skill_decile=skill(parsed_round.handles[seat]),
+                    sample_weight=sample_weight, game_id=gid, round_id=rid))
+            order = grand_caller_order(parsed_round)
+            pre = [_bits(h) for h in parsed_round.pre_deal_hands]
+            for seat in range(4):
+                visible = visible_grand_callers(order, seat, game_id=gid, round_index=rid)
+                starts.append((0, pre, seat, _seats(visible), 0, tuple(start)))
+        if "schupfen" in bundle_tasks:
+            by_seat = {a.player: a for a in parsed_round.schupfen}
+            hands = [_bits(h) for h in parsed_round.start_hands]
+            early = _seats(pre_schupfen_tichu_callers(parsed_round))
+            grand = _seats(parsed_round.grand_tichu_callers)
+            schupfen_seats = [s for s in range(4) if s in by_seat]
+            starts.extend((1, hands, s, grand, early, tuple(start)) for s in schupfen_seats)
+        if starts:
+            feats = rs.featurize_starts(starts)
+            k = 0
+            if "calls" in bundle_tasks:
+                for seat in range(4):
+                    res.call_grand_examples.append(CallExample(
+                        features=feats[k], target=int(seat in parsed_round.grand_tichu_callers),
+                        skill_decile=skill(parsed_round.handles[seat]),
+                        sample_weight=sample_weight, game_id=gid, round_id=rid))
+                    k += 1
+            if "schupfen" in bundle_tasks:
+                rows = []
+                for seat in schupfen_seats:
+                    a = by_seat[seat]
+                    hand_mask = np.zeros(CARD_SLOTS, dtype=np.float32)
+                    for c in parsed_round.start_hands[seat]:
+                        hand_mask[card_slot(c)] = 1.0
+                    rows.append(SchupfenExample(
+                        features=feats[k], hand_mask=hand_mask,
+                        target=np.array(
+                            [card_slot(a.schupfen_to_next), card_slot(a.schupfen_to_partner),
+                             card_slot(a.schupfen_to_previous)], dtype=np.int64),
+                        skill_decile=skill(parsed_round.handles[seat]),
+                        sample_weight=sample_weight))
+                    k += 1
+                res.schupfen_examples.extend(_stamp_provenance(rows, game_id_int, rid, neutral_decile))
+    return res
+
+
+class _Actions:
+    """The `decisions` of a replay as `_emit_records_for_round` reads them."""
+
+    def __init__(self, actions):
+        self.decisions = [(a, None) for a in actions]
+
+
 def _parse_and_process(
     pair: tuple[str, str],
     *,
@@ -315,6 +481,7 @@ def _parse_and_process(
     recency_weight: float,
     bundle_tasks: frozenset[str] = frozenset(),
     skip_forced_play: bool = False,
+    engine: str = "python",
 ) -> _GameResult:
     """Worker for `stream_raw_to_parquet`: parse `.tch` text + replay + emit
     in one process boundary crossing. Moves the parse cost off the dispatcher
@@ -338,6 +505,7 @@ def _parse_and_process(
         recency_weight=recency_weight,
         bundle_tasks=bundle_tasks,
         skip_forced_play=skip_forced_play,
+        engine=engine,
     )
 
 
@@ -400,6 +568,7 @@ def stream_to_parquet(
     skip_forced_play: bool = False,
     bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
+    engine: str = "python",
 ) -> StreamStats:
     """Stream pre-parsed games to per-decision Parquet shards, filtering at
     the Round granularity (see ADR-0009).
@@ -422,6 +591,7 @@ def stream_to_parquet(
         recency_weight=recency_weight,
         bundle_tasks=frozenset(bundle_dirs or ()),
         skip_forced_play=skip_forced_play,
+        engine=engine,
     )
     return _run_stream(
         games, output_dir, worker,
@@ -446,6 +616,7 @@ def stream_raw_to_parquet(
     skip_forced_play: bool = False,
     bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
+    engine: str = "python",
 ) -> StreamStats:
     """Stream raw `(game_id, tch_text)` pairs to per-decision Parquet shards,
     parsing inside the worker process. Parse failures are recorded in
@@ -462,6 +633,7 @@ def stream_raw_to_parquet(
         recency_weight=recency_weight,
         bundle_tasks=frozenset(bundle_dirs or ()),
         skip_forced_play=skip_forced_play,
+        engine=engine,
     )
     return _run_stream(
         pairs, output_dir, worker,

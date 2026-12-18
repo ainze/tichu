@@ -343,13 +343,14 @@ def _kl_controllers(config, decision_types) -> dict:
 
 
 def _critic_warmup(bc_policy, critic, sample_positions, *, iters, epochs, lr,
-                   skill_decile, learner_team, gamma, lam, progress):
+                   skill_decile, learner_team, gamma, lam, progress, collect=None):
     """Fit the shared critic under the FROZEN BC full-stack policy before the policy
     moves, so the first advantages aren't computed against an ignorant baseline
     (ADR-0034, mirroring ADR-0029 §value but over the full call/schupfen/play stack)."""
     opt = torch.optim.Adam(critic.parameters(), lr=lr)
+    collect = collect_rollout if collect is None else collect
     for it in range(iters):
-        trajs = collect_rollout(sample_positions(it), bc_policy, opponent_policy=bc_policy,
+        trajs = collect(sample_positions(it), bc_policy, opponent_policy=bc_policy,
                                 learner_team=learner_team)
         batch = build_cotrain_batch(trajs, skill_decile=skill_decile, gamma=gamma, lam=lam)
         last = 0.0
@@ -701,6 +702,9 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                   f"({'pooled' if gate.pooled else 'partial window'})", flush=True)
 
     warmup_iters = int(config.get("critic", {}).get("warmup_iters", 0))
+    _warmup_collect = None
+    if str(config.get("rollout_engine", "python")) == "rust":
+        from tichu_training.ppo.rust_rollout import collect_rollout_rust as _warmup_collect
     if warmup_iters > 0 and not resumed:
         bc_policy = BatchedCoTrainPolicy(
             *(bc_models[dt] for dt in _NET_TYPES), critic,
@@ -712,6 +716,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             iters=warmup_iters, epochs=int(config.get("critic", {}).get("warmup_epochs", 3)),
             lr=float(ppo.get("critic_lr", 1e-3)), skill_decile=skill_decile,
             learner_team=learner_team, gamma=gamma, lam=lam, progress=progress,
+            collect=_warmup_collect,
         )
 
     snapshot_every = int(config.get("snapshot_every", 5))
