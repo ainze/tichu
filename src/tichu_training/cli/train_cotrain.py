@@ -381,12 +381,13 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     rollout_workers = int(config.get("rollout_workers", 1))
     # rollout_device: the pool workers run their nets on this device (shared GPU)
     # behind CPU-tensor wrappers — 512-game rollout 4.4 s -> 2.6 s on 10 workers
-    # (docs/notes/2026-12-10-rust-cotrain-profile.md). Pool path only; vine needs cpu.
-    # Default: cuda (falls back to cpu without CUDA), cpu when vine is on.
+    # (docs/notes/2026-12-10-rust-cotrain-profile.md). Default: cuda (falls back to
+    # cpu without CUDA).
     from tichu_training.ppo.on_device import resolve_device
-    _vine_on = bool(config.get("vine", {}).get("enabled", False))
-    rollout_device = resolve_device(config.get("rollout_device",
-                                               "cpu" if _vine_on else "cuda"))
+    if config.get("vine", {}).get("enabled", False) or config.get("vine", {}).get("reference"):
+        raise ValueError("vine play advantages were removed in phase 6 of ADR-0050 "
+                         "(the code is under the git tag pre-phase-6)")
+    rollout_device = resolve_device(config.get("rollout_device", "cuda"))
     # Opt-in opponent league (default off = pure self-play). Parallel-only: opponents
     # run in rollout workers that load frozen weight files (ADR-0034 league lever).
     league_cfg = config.get("league", {})
@@ -410,8 +411,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         f"{dt}_{k}" for dt in decision_types
         for k in ("policy_loss", "kl", "entropy", "kl_coef")
     ]
-    if bool(config.get("vine", {}).get("enabled", False)):
-        log_fields.append("vine_rows")
     gamma = float(ppo.get("gamma", 1.0))
     lam = float(ppo.get("lam", 0.95))
     pool_seed = int(ppo.get("pool_seed", 0))
@@ -678,17 +677,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                       f"margin source = {src}"
                       + (" (league opponent ignored)" if league is not None else ""), flush=True)
 
-    # ADR-0040 early validation (before the worker pool spins up): the Reference
-    # Field is the gate's champion file, so a vine reference without the gate has
-    # neither a file to read nor a promotion to ever advance it.
-    _vine_reference = str(config.get("vine", {}).get("reference", "") or "")
-    if _vine_reference and _vine_reference != "champion":
-        raise ValueError(
-            f"vine.reference must be 'champion' or absent, got {_vine_reference!r}")
-    if _vine_reference == "champion" and gate is None:
-        raise ValueError(
-            "vine.reference: champion requires promotion_gate.enabled — the gate's "
-            "champion file IS the Reference Field and only promotions advance it")
 
     # Restore a pooled gate's accumulated margins. Without this the gate rebuilds
     # empty on every resume, silently discarding the accumulation the pooled ratchet
@@ -902,7 +890,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         # per-deal margins — the deployed-strength signal that replaces the confounded
         # sampled reward. A single eval fills every opponent's window, so the verdict
         # below fires right after. Fresh, unseen deals each window (base 1e9, far above
-        # the rollout/vine seed streams) so the gate can't overfit a fixed eval set.
+        # the rollout seed stream) so the gate can't overfit a fixed eval set.
         if gate is not None and gate_greedy and (iteration + 1) % greedy_every == 0:
             _run_greedy_window(iteration + 1)
 
@@ -918,7 +906,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                 f"iter {iteration + 1:>4}/{total_iters} | loss {stats['loss']:.3e} "
                 f"v {stats['value_loss']:.3e} | "
                 + " ".join(f"{dt[:2]} kl {stats[f'{dt}_kl']:.3f}" for dt in decision_types)
-                + (f" | vine {stats['vine_rows']}" if "vine_rows" in stats else "")
                 + f" | {row['wall_s']:.1f}s", flush=True,
             )
         if on_iteration is not None:
@@ -987,48 +974,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                 gate.record(opp_name, (t.reward for t in trajs if t.seat == learner_team))
             return trajs
 
-    # Vine play advantages (ADR-0035): dedicated deterministic vine games whose
-    # paired-branch advantages REPLACE the play head's GAE group each iteration.
-    # Parallel-only (the branch playouts are the same CPU-engine work as rollouts);
-    # vine games draw from their own position-seed stream, disjoint from the main
-    # rollout's, so the play data distribution isn't correlated with the GAE data.
-    vine_cfg = config.get("vine", {})
-    vine_collect = None
-    if bool(vine_cfg.get("enabled", False)):
-        if parallel is None:
-            print("  vine requires rollout_workers>1 -> disabled", flush=True)
-        else:
-            vine_games = int(vine_cfg.get("games_per_iter", 64))
-            vine_decisions = int(vine_cfg.get("decisions_per_game", 4))
-            vine_branches = int(vine_cfg.get("branches", 4))
-            vine_seed = int(vine_cfg.get("pool_seed", 555000))
-            # Enrichment dials (v1 autopsy 2026-06-12): all-branch rows carry the
-            # corrective direction at no extra playout cost; the |A| floor drops
-            # near-tie rows that only dilute the play batch's normalization.
-            vine_emit_branches = bool(vine_cfg.get("emit_branches", False))
-            vine_min_abs_adv = float(vine_cfg.get("min_abs_advantage", 0.0))
-            vine_stratify = bool(vine_cfg.get("stratify", False))
-            # Reference Field (ADR-0040): branch continuations play under the
-            # gate's champion file — frozen between promotions, advanced only
-            # when a promotion rewrites the file (validated above).
-            vine_ref_path = (str(run_dir / "_champion.pt")
-                             if _vine_reference == "champion" else None)
-
-            def vine_collect(iteration: int):
-                # rollout_collect already saved this iteration's weights to
-                # weights_path; no update happens in between, so reuse it.
-                vpos = generate_full_position_pool(
-                    seed=vine_seed + iteration * vine_games, n=vine_games
-                )
-                return parallel.collect_vine(
-                    vpos, weights_path, decisions_per_game=vine_decisions,
-                    branches=vine_branches,
-                    base_seed=vine_seed + iteration * vine_games,
-                    emit_branches=vine_emit_branches,
-                    min_abs_advantage=vine_min_abs_adv,
-                    ref_weights_path=vine_ref_path,
-                    stratify=vine_stratify,
-                )
 
     try:
         history = train_cotrain(
@@ -1040,7 +985,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             learner_team=learner_team, perfect_info=perfect_info,
             on_iteration=_on_iteration, start_iter=start_iter,
             update_device=update_device, rollout_collect=rollout_collect,
-            train_wish=cotrain_wish, vine_collect=vine_collect,
+            train_wish=cotrain_wish,
             reanchor_play_every=reanchor_play_every, train_dragon=cotrain_dragon,
             skip_forced_play=skip_forced_play,
         )

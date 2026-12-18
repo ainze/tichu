@@ -37,25 +37,6 @@ from tichu_training.bsw.parser import parse_tch
 # callers; the eval CLI is already an ML entry point.
 import tichu_inference.ml_agent  # noqa: F401,E402
 
-# Side-effect import: registers the `search` factory (SearchAgent, Phase-2 PIMC —
-# ADR-0030) in the registry so configs can reference `factory: search` and spawned
-# workers resolve it. Torch-free at import (SearchAgent lazy-loads MLAgent).
-import tichu_training.search.agent  # noqa: F401,E402
-# Registers `forced_press` + `forced_bomb` (ADR-0031 premise tests).
-import tichu_training.search.forced_press  # noqa: F401,E402
-# Registers `forced_claim` (ADR-0032 Claim-Solver EV-probe).
-import tichu_training.search.forced_claim  # noqa: F401,E402
-# Registers `forced_schupfen` (ADR-0033 schupfen-coupling EV-probe).
-import tichu_training.search.forced_schupfen  # noqa: F401,E402
-# Registers the deep-research heuristic guardrail probes (forced_split_aces,
-# forced_follow_low, forced_support_tichu, forced_keep_partner_trick,
-# forced_dragon_lastout) — 2026-06-08 premise tests.
-import tichu_training.search.heuristic_probes  # noqa: F401,E402
-# Registers the caller-pressure probes (forced_press_opp_caller, forced_yield_opp_caller)
-# — 2026-06-08 divergence-mined premise tests.
-import tichu_training.search.caller_pressure_probes  # noqa: F401,E402
-# Registers `ml_biased` (Behavior Sensitivity Probe, 2026-09-27).
-import tichu_training.search.behavior_bias_agent  # noqa: F401,E402
 
 
 log = logging.getLogger("eval_matrix")
