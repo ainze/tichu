@@ -7,15 +7,11 @@ widening bridges the gap. Every such file is therefore stamped with the featuriz
 version it was trained on (`save_rollout_weights` writes the stamp) and checked when
 it is loaded:
 
-  * declared as this run's version (the default): the stamp must equal
-    `FEATURIZER_VERSION`. An UNSTAMPED file predates the stamp and is pre-v8 —
-    it is never silently treated as current.
-  * declared as a pre-v8 gate opponent (`featurizer: v7` on an `extra_opponents`
-    entry): the stamp must be that version, or absent (a legacy file).
+the stamp must equal `FEATURIZER_VERSION`. An UNSTAMPED file predates the stamp
+and is pre-v8 — it is never silently treated as current.
 
-Pre-v8 opponents are gate/eval only. They play through their frozen featurizer
-(`featurizer_v7_frozen`) in `MLAgent`; the batched rollout policies call the live
-featurizer, so a pre-v8 opponent can never enter the rollout league.
+Pre-v8 opponents could once play the gate through a frozen featurizer; the Rust
+engine computes the live featurizer only (ADR-0050 phase 6), so they are refused.
 """
 
 import torch
@@ -25,9 +21,9 @@ from tichu_training.featurizer import FEATURIZER_VERSION
 
 STAMP_KEY = "featurizer_version"
 
-# Older generations an `extra_opponents` entry may be declared as. Gate-only: each
-# plays through its frozen featurizer module (`featurizer_versions`).
-_GATE_ONLY_VERSIONS = ("v7",)
+# Older generations an `extra_opponents` entry may be declared as: none since the
+# frozen featurizers went with the Python engine (ADR-0050 phase 6).
+_GATE_ONLY_VERSIONS: tuple[str, ...] = ()
 
 
 class OpponentVersionError(ValueError):
@@ -61,8 +57,7 @@ def check_opponent_version(state: dict, *, declared: str = FEATURIZER_VERSION,
         if found != FEATURIZER_VERSION:
             raise OpponentVersionError(
                 f"{who}{where} is featurizer {shown}, but this run is "
-                f"{FEATURIZER_VERSION}. A pre-v8 file can only be a gate opponent: "
-                f"declare it with `featurizer: v7` (and `rollout: false`).")
+                f"{FEATURIZER_VERSION}; only {FEATURIZER_VERSION} opponents can play.")
     elif found not in (None, declared):
         raise OpponentVersionError(
             f"{who}{where} is declared featurizer {declared}, but the file is "
@@ -75,13 +70,3 @@ def load_opponent_weights(path, *, declared: str = FEATURIZER_VERSION,
     state = torch.load(str(path), map_location="cpu", weights_only=False)
     check_opponent_version(state, declared=declared, name=name, path=path)
     return state
-
-
-def build_ml_agent_for(featurizer_version: str, **kwargs):
-    """Spawn-safe `ml`-agent builder that injects the featurizer for
-    `featurizer_version` (a module object does not pickle; its version string does)."""
-    from tichu_ml.registry import build_agent
-
-    import tichu_inference.ml_agent  # noqa: F401 — registers the "ml" factory
-
-    return build_agent("ml", featurizer=featurizer_module(featurizer_version), **kwargs)

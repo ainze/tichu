@@ -30,8 +30,8 @@ Format reference (lines from sample/2417500.tch):
 import re
 from dataclasses import replace
 
-from tichu_engine.cards import Card, DRAGON, MAHJONG, PHOENIX
-from tichu_engine.combinations import CardOrSpecial
+from tichu_training.cards import Card, DRAGON, MAHJONG, PHOENIX
+from tichu_training.cards.combinations import CardOrSpecial
 from tichu_training.bsw.records import ParsedAction, ParsedGame, ParsedRound
 from tichu_training.bsw.tokens import _RANK_BY_CODE, parse_card_token
 

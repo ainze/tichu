@@ -5,17 +5,12 @@ sequence of independent Rounds: chaining benchmark Round results until a team
 reaches 1000 is exact. See GLOSSARY.md §"Synthetic Game".
 """
 
-from functools import partial
-
 import pytest
 
 from tichu_eval.drift_arms import run_drift_arms
 from tichu_eval.drift_games import synthetic_games
 from tichu_eval.drift_metrics import summarise
 from tichu_eval.full_position_pool import generate_full_position_pool
-from tichu_ml.rule_agent import RuleAgent
-
-from tests.eval.test_play_full import ScriptedCaller
 
 
 def test_a_game_ends_on_the_round_a_team_reaches_1000():
@@ -37,9 +32,8 @@ def test_an_unfinished_trailing_game_is_dropped():
     assert len(synthetic_games([(600, 0), (500, 0), (100, 0)])) == 1
 
 
-def test_summarise_reports_game_metrics_with_a_paired_delta():
-    log = run_drift_arms(partial(ScriptedCaller, tichu=True), RuleAgent,
-                         generate_full_position_pool(seed=0, n=40))
+def test_summarise_reports_game_metrics_with_a_paired_delta(tiny_nets):
+    log = run_drift_arms(*tiny_nets, generate_full_position_pool(seed=0, n=40), device="cpu")
     s = summarise(log, n_boot=100, seed=0, floor=0)
     g = s[s.metric == "game"]
     assert set(g.cell) == {"rounds_per_game", "win_rate", "margin"}

@@ -184,7 +184,7 @@ class PromotionGate:
             # mode) stay correctly aligned. The mean is taken BEFORE clustering so
             # it is reported identically either way (pair means average to the same
             # value only when every pair is complete — which `pair_cluster` enforces).
-            from tichu_eval.tournament import pair_cluster
+            from tichu_eval.pairing import pair_cluster
 
             arr = pair_cluster(arr)
         n = arr.size
@@ -207,7 +207,7 @@ class PromotionGate:
         """
         arr = np.asarray(vals, dtype=float)
         if self.paired and arr.size:
-            from tichu_eval.tournament import pair_cluster
+            from tichu_eval.pairing import pair_cluster
 
             arr = pair_cluster(arr)
         if arr.size == 0:

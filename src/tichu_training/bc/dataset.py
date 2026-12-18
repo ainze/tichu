@@ -187,12 +187,13 @@ class ParquetBCDataset(Iterable[BCExample]):
         recency_weight: float = _DEFAULT_RECENCY_WEIGHT,
         skill_buckets: int = 10,
         skip_forced_play: bool = False,
-        engine: str = "python",
+        engine: str = "rust",
     ) -> None:
-        # engine="rust": the Rust replay (`bsw.rust_replay`, ADR-0050 phase 5)
-        # replays the games and builds the rows; the same rows, about 10x faster.
-        if engine not in ("python", "rust"):
-            raise ValueError(f"engine must be python or rust, got {engine!r}")
+        # The Rust replay (`bsw.rust_replay`, ADR-0050 phase 5) replays the games
+        # and builds the rows; the Python engine's replay went in phase 6.
+        if engine != "rust":
+            raise ValueError(f"engine must be rust (the Python engine was removed in "
+                             f"phase 6 of ADR-0050), got {engine!r}")
         self.engine = engine
         # v7 (ADR-0044): drop Forced Play Decisions (exactly one legal INTENT).
         # They carry zero BC gradient by construction, inflate top-1, and cost
@@ -308,11 +309,7 @@ class ParquetBCDataset(Iterable[BCExample]):
         # Deferred imports so the dataset module stays cheap to import.
         from tichu_training.bsw.archive import iter_archive
         from tichu_training.bsw.parser import parse_tch
-        from tichu_training.bsw.records import game_team_totals
-        from tichu_training.bsw.replay import replay_game
-        from tichu_training.action_space import bc_target_for_concrete, legal_mask
-        from tichu_training.featurizer import featurize
-        from tichu_engine.state import DragonGivePending
+        from tichu_training.bsw.rust_replay import bc_examples
 
         game_ids = set(self._manifest.keys())
         for stem, text in iter_archive(self.archive_path, game_ids=game_ids):
@@ -323,98 +320,10 @@ class ParquetBCDataset(Iterable[BCExample]):
             except Exception:  # noqa: BLE001
                 continue
             sample_weight = self._sample_weight_for(stem)
-            if self.engine == "rust":
-                from tichu_training.bsw.rust_replay import bc_examples
-                yield from bc_examples(
-                    game, self._manifest[stem], skip_forced_play=self.skip_forced_play,
-                    skill_lookup=self._skill_lookup, neutral_decile=self._neutral_decile,
-                    sample_weight=sample_weight)
-                continue
-            # Computed once per game; per-row game_won is team-relative from
-            # the row's acting player's seat. None for an Incomplete Session.
-            team_totals = game_team_totals(game)
-            valid_rounds = self._manifest[stem]
-            for parsed_round, _start, replay in replay_game(
-                    game, only_rounds=valid_rounds):
-                if replay.final_state is None:
-                    continue  # round failed to replay — manifest disagrees, skip
-                team_outcome = float(
-                    parsed_round.ergebnis[0] - parsed_round.ergebnis[1],
-                )
-                for (parsed_action, concrete), pre_state, cached_actions in zip(
-                    replay.decisions,
-                    replay.pre_decision_states,
-                    replay.legal_actions_at,
-                ):
-                    if pre_state is None:
-                        continue  # Tichu/Grand-Tichu passthrough or phantom pass
-                    decision_type = _KIND_TO_DECISION_TYPE.get(parsed_action.kind)
-                    if decision_type is None:
-                        continue  # schupfen, tichu, grand_tichu — not BC's job
-                    player = parsed_action.player
-                    if not 0 <= player < 4:
-                        continue
-                    # Build PrivateState at the decision boundary and featurize.
-                    private = pre_state.private_view(player)
-                    features = featurize(private)
-                    # Targets are decision-type-specific. For dragon_assignment
-                    # we need the winner seat from the pending decision.
-                    if decision_type == "dragon_assignment":
-                        pending = pre_state.public.pending_decision
-                        if not isinstance(pending, DragonGivePending):
-                            continue  # shouldn't happen if replay is consistent
-                        try:
-                            target = bc_target_for_concrete(
-                                decision_type, concrete,
-                                winner_seat=pending.winner,
-                            )
-                        except ValueError:
-                            continue
-                    else:
-                        try:
-                            target = bc_target_for_concrete(
-                                decision_type, concrete,
-                            )
-                        except ValueError:
-                            continue
-                    # Reuse the legal-action frozenset that replay_round
-                    # already computed (and cached) for validating this
-                    # very decision — saves the duplicate enumeration that
-                    # would otherwise happen here.
-                    mask = legal_mask(
-                        decision_type, pre_state, player,
-                        cached_actions=cached_actions,
-                    )
-                    if (
-                        self.skip_forced_play
-                        and decision_type == "play"
-                        and int(mask.sum()) == 1
-                    ):
-                        continue  # zero-gradient row; see __init__
-                    if not mask[target]:
-                        # Defensive: target must be in the legal set. If it's
-                        # not, the engine/action-space disagree and we'd be
-                        # training on a bug. Skip silently — counted in the
-                        # `skipped_target_not_in_mask` accumulator if we add
-                        # one in a follow-up.
-                        continue
-                    handle = parsed_round.handles[player]
-                    skill = self._skill_lookup.get(handle, self._neutral_decile)
-                    team = player % 2
-                    if team_totals is None:
-                        game_won: bool | None = None
-                    else:
-                        game_won = team_totals[team] > team_totals[1 - team]
-                    yield BCExample(
-                        decision_type=decision_type,
-                        features=features,
-                        target=int(target),
-                        legal_mask=mask,
-                        sample_weight=sample_weight,
-                        skill_decile=skill,
-                        round_outcome=team_outcome,
-                        game_won=game_won,
-                    )
+            yield from bc_examples(
+                game, self._manifest[stem], skip_forced_play=self.skip_forced_play,
+                skill_lookup=self._skill_lookup, neutral_decile=self._neutral_decile,
+                sample_weight=sample_weight)
 
     def _sample_weight_for(self, game_id: str) -> float:
         try:

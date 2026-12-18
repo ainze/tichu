@@ -13,7 +13,7 @@ from typing import Iterator
 
 import numpy as np
 
-from tichu_engine.card_slots import card_slot
+from tichu_training.cards.slots import card_slot
 from tichu_training.bsw.records import (
     ParsedGame, ParsedRound, pre_schupfen_tichu_callers, rounds_with_start_scores,
 )

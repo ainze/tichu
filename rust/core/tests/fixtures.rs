@@ -1,7 +1,8 @@
 //! The rules checked against answers frozen from the retired Python engine
-//! (ADR-0050 phase 6). `tests/data` is written by `rust/parity/make_fixtures.py`
-//! from the last commit that had it (tag `pre-phase-6`); a rule change that is
-//! meant to change these answers needs new fixtures and a note in the PR.
+//! (ADR-0050 phase 6). `tests/data` was written by `rust/parity/make_fixtures.py`
+//! at tag `pre-phase-6`, the last commit with the Python engine. A rule change
+//! that is meant to change these answers edits the fixtures by hand (or from the
+//! tag) and says why in the PR.
 use tichu_core::actions::PLAY_ACTIONS;
 use tichu_core::bsw::{replay, Kind, Line, Recorded};
 use tichu_core::features::{featurize, FEATURES};

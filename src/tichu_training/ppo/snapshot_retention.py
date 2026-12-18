@@ -2,7 +2,7 @@
 
 The serving snapshots in `run_dir/snapshots` (`iter_NNNNN_<net>.bin`, four nets per
 iteration, ~0.7 GB together) are written every `snapshot_every` iterations and are
-only read offline (`check_cotrain`, exports). Resume uses `train_state.bin` and the
+only read offline (exports for ship checks). Resume uses `train_state.bin` and the
 gate uses `_champion.pt`, so nothing in training depends on them. Over a multi-day
 run they grow by hundreds of GB a day.
 

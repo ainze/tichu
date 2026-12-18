@@ -23,10 +23,11 @@ from tichu_training.ppo.cotrain import (
     build_cotrain_batch,
     cotrain_update,
 )
-from tichu_training.ppo.rollout import collect_rollout
+from tichu_training.ppo.rust_rollout import collect_rollout_rust
 
 _ARCH = {
-    "model": dict(skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16),
+    "model": dict(skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16,
+                  use_legal_mask=True),
     "schupfen_model": {"skill_dim": 8, "hidden": 16},
     "call_model": {"skill_dim": 8, "hidden": 16},
 }
@@ -47,7 +48,7 @@ def _one_update(models, critic, optimizer):
         models["play"], models["schupfen"], models["tichu"], models["grand"],
         critic, skill_decile=9, perfect_info=True,
     )
-    trajs = collect_rollout(positions, policy, learner_team=0)
+    trajs = collect_rollout_rust(positions, policy, learner_team=0)
     batch = build_cotrain_batch(trajs, skill_decile=9, gamma=1.0, lam=0.95)
     bc = {dt: copy.deepcopy(models[dt]) for dt in _NET_TYPES}
     cotrain_update(

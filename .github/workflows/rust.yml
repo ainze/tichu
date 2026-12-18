@@ -1,5 +1,5 @@
-# The Rust engine (ADR-0050): builds on Windows and Linux, the Python module
-# loads, and it replays Python's Rounds with zero differences.
+# The Rust engine (ADR-0050): builds on Windows and Linux, replays the frozen
+# fixture Rounds (rust/core/tests), and the Python module loads and passes its tests.
 name: rust
 
 on:
@@ -41,8 +41,3 @@ jobs:
         run: python scripts/build_rust.py
       - name: Python tests of the module
         run: python -m pytest -q tests/rust
-      - name: Replay 300 random Rounds in Rust
-        run: |
-          python rust/parity/trace.py t.bin --rounds 300 --seed 1
-          cargo run --release --locked --manifest-path rust/Cargo.toml -p tichu-core --bin trace_check t.bin | tee out.txt
-          grep -q "differences: {}" out.txt

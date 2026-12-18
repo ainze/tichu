@@ -41,15 +41,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from tichu_engine.cards import Card, SpecialCard
-from tichu_engine.combinations import CardOrSpecial
+from tichu_training.cards import Card, SpecialCard
+from tichu_training.cards.combinations import CardOrSpecial
 from tichu_training.action_space import ACTION_SPACE_VERSION
 from tichu_training.bc.dataset import BCExample, _KIND_TO_DECISION_TYPE
 from tichu_training.bsw.parser import parse_tch
 from tichu_training.bsw.records import (
     ParsedAction, ParsedGame, ParsedRound, game_team_totals,
 )
-from tichu_training.bsw.replay import ReplayResult, replay_game
 from tichu_training.featurizer import FEATURIZER_VERSION
 
 
@@ -150,7 +149,6 @@ class _GameResult:
     call_tichu_examples: list = field(default_factory=list)
     call_grand_examples: list = field(default_factory=list)
     schupfen_examples: list = field(default_factory=list)
-    belief_examples: list = field(default_factory=list)
     # True if the game's summed ergebnis reaches 1000 for at least one team
     # (Complete Game); False if it's an Incomplete Session. None when parse
     # failed and there's no ergebnis to read.
@@ -195,126 +193,28 @@ def _process_game(
     bundle_tasks: frozenset[str] = frozenset(),
     skip_forced_play: bool = False,
     neutral_decile: int = _DEFAULT_SKILL_BUCKETS,
-    engine: str = "python",
+    engine: str = "rust",
 ) -> _GameResult:
-    """Replay every round of `game` and emit per-decision records for the
-    rounds whose engine Ergebnis matches BSW's. Module-level (picklable) so it
-    runs in ProcessPoolExecutor workers.
+    """Replay every round of `game` in Rust and emit per-decision records for
+    the rounds whose engine Ergebnis matches BSW's. Module-level (picklable) so
+    it runs in ProcessPoolExecutor workers.
 
     For each task in `bundle_tasks`, the *same* replay also yields that task's
     featurised examples into the result — the consolidation that lets one
     engine pass feed the parquet manifest and every materialised bundle
-    (ADR-0020). Tichu reuses the full replay's first-non-Pass-Play states;
-    grand-tichu and schupfen build their synthetic states from the parsed
-    round; BC featurises at every BC decision boundary."""
-    from tichu_training.bc.call_emit import (
-        grand_tichu_examples_for_round,
-        tichu_examples_for_round,
-    )
-    from tichu_training.bc.schupfen_training import _schupfen_examples_for_round
-    if engine == "rust":
-        return _process_game_rust(
-            game, skill_lookup=skill_lookup,
-            recency_cutoff_game_id=recency_cutoff_game_id, recency_weight=recency_weight,
-            bundle_tasks=bundle_tasks, skip_forced_play=skip_forced_play,
-            neutral_decile=neutral_decile,
-        )
-    if engine != "python":
-        raise ValueError(f"engine must be python or rust, got {engine!r}")
-    from tichu_training.belief.emit import belief_examples_for_round
-
-    sample_weight = _sample_weight_for(
-        game.game_id or "", recency_cutoff_game_id, recency_weight,
-    )
-    team_totals = game_team_totals(game)
-    records: list[_Record] = []
-    bc_examples: list[BCExample] = []
-    call_tichu_examples: list = []
-    call_grand_examples: list = []
-    schupfen_examples: list = []
-    belief_examples: list = []
-    failures: list[RoundFailure] = []
-    rounds_total = 0
-    rounds_matched = 0
-    game_id = game.game_id or "<unknown>"
-    game_id_int = _int_game_id(game.game_id or "")
-    want_bc = "bc" in bundle_tasks
-    want_calls = "calls" in bundle_tasks
-    want_schupfen = "schupfen" in bundle_tasks
-    want_belief = "belief" in bundle_tasks
-    # #104: each round replays from the game's running total, so every row of
-    # the round featurises the real round-start game score.
-    for parsed_round, start, replay in replay_game(game):
-        rounds_total += 1
-        failure = _classify_round_failure(game_id, parsed_round, replay)
-        if failure is not None:
-            failures.append(failure)
-            continue
-        rounds_matched += 1
-        records.extend(_emit_records_for_round(
-            game, parsed_round, replay,
-            skill_lookup=skill_lookup,
-            sample_weight=sample_weight,
-            team_totals=team_totals,
-        ))
-        rid = parsed_round.round_index
-        if want_bc:
-            bc_examples.extend(_emit_bc_examples_for_round(
-                parsed_round, replay,
-                skill_lookup=skill_lookup,
-                sample_weight=sample_weight,
-                team_totals=team_totals,
-                neutral_decile=neutral_decile,
-                skip_forced_play=skip_forced_play,
-            ))
-        if want_calls:
-            # call_emit sets game_id (str, the split key) + round_id + guards
-            # a None skill itself, so no _stamp_provenance pass is needed here.
-            _gid = game.game_id or ""
-            call_tichu_examples.extend(tichu_examples_for_round(
-                parsed_round, replay,
-                skill_lookup=skill_lookup,
-                neutral_decile=neutral_decile,
-                sample_weight=sample_weight,
-                game_id=_gid, round_id=rid,
-            ))
-            call_grand_examples.extend(grand_tichu_examples_for_round(
-                parsed_round,
-                skill_lookup=skill_lookup,
-                neutral_decile=neutral_decile,
-                sample_weight=sample_weight,
-                game_id=_gid, round_id=rid,
-                start_scores=start,
-            ))
-        if want_schupfen:
-            schupfen_examples.extend(_stamp_provenance(
-                _schupfen_examples_for_round(
-                    parsed_round,
-                    skill_lookup=skill_lookup,
-                    neutral_decile=neutral_decile,
-                    sample_weight=sample_weight,
-                    start_scores=start,
-                ),
-                game_id_int, rid, neutral_decile,
-            ))
-        if want_belief:
-            # BeliefExample is frozen; provenance is set at construction
-            # (no post-hoc stamping). Labels are read from the same replay.
-            belief_examples.extend(belief_examples_for_round(
-                parsed_round, replay, game_id=game_id_int, round_id=rid,
-            ))
-    return _GameResult(
-        game_id=game_id,
-        records=records,
-        rounds_total=rounds_total,
-        rounds_matched=rounds_matched,
-        failures=failures,
-        bc_examples=bc_examples,
-        call_tichu_examples=call_tichu_examples,
-        call_grand_examples=call_grand_examples,
-        schupfen_examples=schupfen_examples,
-        belief_examples=belief_examples,
-        is_complete_game=team_totals is not None,
+    (ADR-0020)."""
+    if engine != "rust":
+        raise ValueError(f"engine must be rust (the Python engine was removed in "
+                         f"phase 6 of ADR-0050), got {engine!r}")
+    unknown = set(bundle_tasks) - {"bc", "calls", "schupfen"}
+    if unknown:
+        raise ValueError(f"unknown bundle tasks {sorted(unknown)} (the belief task went "
+                         f"with the Python engine in phase 6 of ADR-0050)")
+    return _process_game_rust(
+        game, skill_lookup=skill_lookup,
+        recency_cutoff_game_id=recency_cutoff_game_id, recency_weight=recency_weight,
+        bundle_tasks=bundle_tasks, skip_forced_play=skip_forced_play,
+        neutral_decile=neutral_decile,
     )
 
 
@@ -328,14 +228,13 @@ def _process_game_rust(
     skip_forced_play: bool,
     neutral_decile: int,
 ) -> _GameResult:
-    """`_process_game` on the Rust engine (ADR-0050 phase 6): one
-    `tichu_rs.replay_bsw` pass per game yields the parquet records and the bc,
-    calls and schupfen bundles, row for row as the Python replay does."""
+    """One `tichu_rs.replay_bsw` pass per game yields the parquet records and
+    the bc, calls and schupfen bundles (ADR-0050 phase 6; checked row for row
+    against the Python replay it replaced on 23,616 archive games)."""
     import tichu_rust
-    from tichu_training.bc.call_emit import visible_grand_callers
     from tichu_training.bc.call_training import CallExample
     from tichu_training.bc.schupfen_training import SchupfenExample
-    from tichu_training.bsw.records import grand_caller_order
+    from tichu_training.bsw.records import grand_caller_order, visible_grand_callers
     from tichu_training.bsw.rust_replay import (
         _bits, _seats, bc_rows, replay_game_rust,
     )
@@ -344,8 +243,6 @@ def _process_game_rust(
     from tichu_training.bc.dataset import BCExample
     from tichu_training.bsw.records import pre_schupfen_tichu_callers
 
-    if "belief" in bundle_tasks:
-        raise ValueError("the belief task has no Rust replay; build it with engine=python")
     rs = tichu_rust.load()
     PASS_INDEX = rs.PASS_INDEX
     sample_weight = _sample_weight_for(game.game_id or "", recency_cutoff_game_id, recency_weight)
@@ -481,7 +378,7 @@ def _parse_and_process(
     recency_weight: float,
     bundle_tasks: frozenset[str] = frozenset(),
     skip_forced_play: bool = False,
-    engine: str = "python",
+    engine: str = "rust",
 ) -> _GameResult:
     """Worker for `stream_raw_to_parquet`: parse `.tch` text + replay + emit
     in one process boundary crossing. Moves the parse cost off the dispatcher
@@ -507,30 +404,6 @@ def _parse_and_process(
         skip_forced_play=skip_forced_play,
         engine=engine,
     )
-
-
-def _classify_round_failure(
-    game_id: str, parsed: ParsedRound, replay: ReplayResult,
-) -> RoundFailure | None:
-    """Return a RoundFailure if the replay disagrees with BSW, else None."""
-    if replay.final_state is None:
-        kind = (replay.illegal_action.kind if replay.illegal_action else "unknown")
-        reason = replay.illegal_reason or "no reason recorded"
-        return RoundFailure(
-            game_id=game_id,
-            round_id=parsed.round_index,
-            mode="illegal_action",
-            detail=f"{kind}: {reason}",
-        )
-    actual = replay.round_scores
-    if actual != parsed.ergebnis:
-        return RoundFailure(
-            game_id=game_id,
-            round_id=parsed.round_index,
-            mode="score_mismatch",
-            detail=f"engine={actual} bsw={parsed.ergebnis}",
-        )
-    return None
 
 
 @dataclass
@@ -568,7 +441,7 @@ def stream_to_parquet(
     skip_forced_play: bool = False,
     bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
-    engine: str = "python",
+    engine: str = "rust",
 ) -> StreamStats:
     """Stream pre-parsed games to per-decision Parquet shards, filtering at
     the Round granularity (see ADR-0009).
@@ -616,7 +489,7 @@ def stream_raw_to_parquet(
     skip_forced_play: bool = False,
     bundle_resume: bool = False,
     on_game_done: Callable[["StreamStats"], None] | None = None,
-    engine: str = "python",
+    engine: str = "rust",
 ) -> StreamStats:
     """Stream raw `(game_id, tch_text)` pairs to per-decision Parquet shards,
     parsing inside the worker process. Parse failures are recorded in
@@ -754,15 +627,12 @@ def _run_stream(
         from tichu_training.bc.call_materialised import CallBundleWriter
         from tichu_training.bc.materialised import BCBundleWriter
         from tichu_training.bc.schupfen_materialised import SchupfenBundleWriter
-        from tichu_training.belief.belief_materialised import BeliefBundleWriter
         if "bc" in bundle_dirs:
             bundle_writers["bc"] = BCBundleWriter(bundle_dirs["bc"], resume=bundle_resume)
         if "calls" in bundle_dirs:
             bundle_writers["calls"] = CallBundleWriter(bundle_dirs["calls"], resume=bundle_resume)
         if "schupfen" in bundle_dirs:
             bundle_writers["schupfen"] = SchupfenBundleWriter(bundle_dirs["schupfen"], resume=bundle_resume)
-        if "belief" in bundle_dirs:
-            bundle_writers["belief"] = BeliefBundleWriter(bundle_dirs["belief"])
 
     try:
         for result in _iter_results():
@@ -777,9 +647,6 @@ def _run_stream(
             schupfen_w = bundle_writers.get("schupfen")
             if schupfen_w is not None:
                 schupfen_w.add_many(result.schupfen_examples)
-            belief_w = bundle_writers.get("belief")
-            if belief_w is not None:
-                belief_w.add_many(result.belief_examples)
         for decision_type in _KNOWN_DECISION_TYPES:
             _flush(decision_type)
             if decision_type not in writers:
@@ -797,7 +664,7 @@ def _run_stream(
 def _emit_records_for_round(
     game: ParsedGame,
     parsed_round: ParsedRound,
-    replay: ReplayResult,
+    replay,
     *,
     skill_lookup: dict[str, int | None],
     sample_weight: float,
@@ -840,86 +707,6 @@ def _emit_records_for_round(
             action_space_version=ACTION_SPACE_VERSION,
             skill_decile=skill_lookup.get(handle),
             sample_weight=sample_weight,
-        )
-
-
-def _emit_bc_examples_for_round(
-    parsed_round: ParsedRound,
-    replay: ReplayResult,
-    *,
-    skill_lookup: dict[str, int | None],
-    sample_weight: float,
-    team_totals: tuple[int, int] | None,
-    neutral_decile: int,
-    skip_forced_play: bool = False,
-):
-    """Yield one `BCExample` per BC-relevant decision in a validated round.
-
-    Mirrors `ParquetBCDataset.__iter__` (and `_worker_loop`) exactly: same
-    decision-type filter, same featurise/target/legal-mask logic, same skip
-    conditions, same field values. Keeping this in lockstep is what makes the
-    consolidated bundle byte-identical to the parquet -> materialise bundle.
-    """
-    from tichu_training.action_space import bc_target_for_concrete, legal_mask
-    from tichu_training.featurizer import featurize
-    from tichu_engine.state import DragonGivePending
-
-    team_outcome = float(parsed_round.ergebnis[0] - parsed_round.ergebnis[1])
-    for (parsed_action, concrete), pre_state, cached_actions in zip(
-        replay.decisions,
-        replay.pre_decision_states,
-        replay.legal_actions_at,
-    ):
-        if pre_state is None:
-            continue  # Tichu/Grand-Tichu passthrough or phantom pass
-        decision_type = _KIND_TO_DECISION_TYPE.get(parsed_action.kind)
-        if decision_type is None:
-            continue  # schupfen, tichu, grand_tichu — not BC's job
-        player = parsed_action.player
-        if not 0 <= player < 4:
-            continue
-        private = pre_state.private_view(player)
-        features = featurize(private)
-        if decision_type == "dragon_assignment":
-            pending = pre_state.public.pending_decision
-            if not isinstance(pending, DragonGivePending):
-                continue
-            try:
-                target = bc_target_for_concrete(
-                    decision_type, concrete, winner_seat=pending.winner,
-                )
-            except ValueError:
-                continue
-        else:
-            try:
-                target = bc_target_for_concrete(decision_type, concrete)
-            except ValueError:
-                continue
-        mask = legal_mask(
-            decision_type, pre_state, player, cached_actions=cached_actions,
-        )
-        if skip_forced_play and decision_type == "play" and int(mask.sum()) == 1:
-            continue  # Forced Play Decision: zero gradient (ADR-0044 §4)
-        if not mask[target]:
-            continue
-        handle = parsed_round.handles[player]
-        skill = skill_lookup.get(handle, neutral_decile)
-        if skill is None:
-            skill = neutral_decile
-        team = player % 2
-        if team_totals is None:
-            game_won: bool | None = None
-        else:
-            game_won = team_totals[team] > team_totals[1 - team]
-        yield BCExample(
-            decision_type=decision_type,
-            features=features,
-            target=int(target),
-            legal_mask=mask,
-            sample_weight=sample_weight,
-            skill_decile=skill,
-            round_outcome=team_outcome,
-            game_won=game_won,
         )
 
 

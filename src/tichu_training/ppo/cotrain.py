@@ -4,22 +4,16 @@ Sharpens play + the Schupfen Network + the Tichu/Grand Call Networks together in
 one self-play run. This module holds the pieces that are *new* relative to the
 play-only PPO Refine harness (ADR-0029): the Schupfen action's
 without-replacement sampling / log-prob, the per-net policy-gradient losses, and
-the batched co-training policy bundle. Play reuses `ppo/policy.py` + `ppo/update.py`
-unchanged; the collector lives in `ppo/rollout.py`.
+the co-training policy bundle. Play reuses `ppo/policy.py` + `ppo/update.py`
+unchanged; the Rust engine plays the rollout (`ppo/rust_rollout.py`).
 """
 
 from dataclasses import dataclass
 
-import numpy as np
 import torch
 
-from tichu_engine.legality import DragonGive, MahjongWish, SchupfenPass
-from tichu_training.card_slots import CARD_SLOTS, card_slot, slot_to_card
-from tichu_training.featurizer import featurize
-from tichu_training.perfect_info import featurize_perfect_info
 from tichu_training.bc.heads import forward_play_model
-from tichu_training.ppo.policy import BatchedPolicy, trunk_play_masks
-from tichu_training.ppo.rollout import CallChoice, DragonChoice, SchupfenChoice, WishChoice
+from tichu_training.ppo.policy import trunk_play_masks
 from tichu_training.ppo.update import (
     _masked_logp_at,
     clipped_policy_loss,
@@ -45,17 +39,6 @@ def _net_for(models: dict, decision_type: str):
     return models[_HEAD_ON_NET.get(decision_type, decision_type)]
 
 
-def _wish_rank_for_index(idx: int) -> int | None:
-    """Inverse of `action_space.wish_intent_index`: 0 -> decline, k -> rank k+1."""
-    return None if idx == 0 else idx + 1
-
-
-def _dragon_give_for_index(idx: int, winner: int) -> DragonGive:
-    """Inverse of `action_space.dragon_intent_index`: 0 -> the winner's left
-    opponent (winner+3), 1 -> the right one (winner+1)."""
-    return DragonGive(target=(winner + (3 if idx == 0 else 1)) % 4)
-
-
 def sample_schupfen(
     head_logits: torch.Tensor,
     hand_mask: torch.Tensor,
@@ -67,8 +50,8 @@ def sample_schupfen(
     `head_logits` is `(B, 3, CARD_SLOTS)` (next / partner / previous); `hand_mask`
     is `(B, CARD_SLOTS)` bool (cards in hand). Directions are sampled in order with
     the chosen card removed from the available set each step (without-replacement,
-    so the three cards are distinct — the constraint `ml_agent._act_schupfen`
-    enforces greedily). Returns `(indices (B,3) long, logprob (B,))`, where the
+    so the three cards are distinct — the constraint the served bot enforces
+    greedily). Returns `(indices (B,3) long, logprob (B,))`, where the
     log-prob is the sum of the three sequential masked-softmax log-probs — the exact
     factorization the PPO importance ratio needs.
     """
@@ -364,25 +347,16 @@ def _cotrain_update_body(
 
 
 class BatchedCoTrainPolicy:
-    """The full-stack learner bundle the collector drives (ADR-0034).
-
-    Wraps the four policy nets (play / schupfen / tichu / grand) and the SHARED
-    Perfect-Info Critic, exposing the `RolloutPolicy` interface: `act_play_batch`
-    (delegated to the play `BatchedPolicy`), `act_schupfen_batch`, and
-    `act_call_batch`. Each method samples its net's distribution, records the PPO
-    bookkeeping, and values the state with the critic (perfect-info features when
-    enabled, observable otherwise). The critic is train-time only — never shipped."""
+    """The full-stack learner bundle the Rust rollout drives (ADR-0034): the four
+    policy nets (play / schupfen / tichu / grand), the SHARED Perfect-Info Critic,
+    the skill decile and the sampling generator (`rust_rollout.collect_rollout_rust`
+    reads them). The critic is train-time only — never shipped. Wish and Dragon-give
+    co-training are always on: their heads ride the play net."""
 
     def __init__(
         self, play_model, schupfen_model, tichu_model, grand_model, critic,
         *, skill_decile: int = 9, perfect_info: bool = True, generator=None,
-        train_wish: bool = False,
-        train_dragon: bool = False,
     ) -> None:
-        self._play = BatchedPolicy(
-            play_model, critic, skill_decile=skill_decile,
-            perfect_info=perfect_info, generator=generator,
-        )
         self.play_model = play_model
         self.schupfen_model = schupfen_model
         self.call_models = {"tichu": tichu_model, "grand": grand_model}
@@ -390,137 +364,6 @@ class BatchedCoTrainPolicy:
         self._skill = int(skill_decile)
         self._perfect_info = bool(perfect_info)
         self._gen = generator
-        # Wish co-training is opt-in (ADR-0034 addendum). When off, disabling the
-        # method makes `rollout._supports_wish()` False, so the collector leaves the
-        # Mahjong-wish on the frozen inline seat agent — the unchanged ADR-0034
-        # behavior. The 14-way `wish` head still rides the play trunk regardless.
-        if not train_wish:
-            self.act_wish_batch = None
-        # Dragon-give co-training is opt-in the same way: off leaves the give on the
-        # frozen inline seat agent (RuleAgent), byte-identical to before.
-        if not train_dragon:
-            self.act_dragon_batch = None
-
-    def act_play_batch(self, decisions):
-        return self._play.act_play_batch(decisions)
-
-    def _stack_features(self, decisions):
-        feats = [featurize(ps) for _seat, ps, _gs in decisions]
-        features = torch.from_numpy(np.stack(feats))
-        if self._perfect_info:
-            pi = [featurize_perfect_info(gs, seat, f)
-                  for (seat, _ps, gs), f in zip(decisions, feats)]
-            crit_in = torch.from_numpy(np.stack(pi))
-        else:
-            crit_in = features
-        skill = torch.full((len(decisions),), self._skill, dtype=torch.long)
-        return features, crit_in, skill
-
-    def act_schupfen_batch(self, decisions):
-        features, crit_in, skill = self._stack_features(decisions)
-        hand_masks = torch.zeros(len(decisions), CARD_SLOTS, dtype=torch.bool)
-        for row, (_seat, ps, _gs) in enumerate(decisions):
-            for card in ps.hand:
-                hand_masks[row, card_slot(card)] = True
-        with torch.no_grad():
-            head_logits = torch.stack(self.schupfen_model(features, skill), dim=1)
-            indices, logp = sample_schupfen(head_logits, hand_masks, generator=self._gen)
-            values = self.critic(crit_in)
-        choices = []
-        for row in range(len(decisions)):
-            slots = indices[row].tolist()
-            action = SchupfenPass(
-                to_next=slot_to_card(slots[0]),
-                to_partner=slot_to_card(slots[1]),
-                to_previous=slot_to_card(slots[2]),
-            )
-            choices.append(SchupfenChoice(
-                concrete_action=action,
-                card_indices=indices[row],
-                logprob=float(logp[row]),
-                value=float(values[row]),
-                features=features[row],
-                legal_masks=hand_masks[row],
-                critic_features=(crit_in[row] if self._perfect_info else None),
-            ))
-        return choices
-
-    def act_wish_batch(self, decisions):
-        """Decide a batch of Mahjong-Wish Decisions from the play net's 14-way `wish`
-        head (option (a), ADR-0034 addendum): every slot is legal during the pending
-        wish, so we sample the unmasked categorical. Index 0 = decline; 1..13 = ranks
-        2..14. Records the PPO bookkeeping for a learner seat and values the state with
-        the shared critic — same one-shot shape as a Call."""
-        features, crit_in, skill = self._stack_features(decisions)
-        with torch.no_grad():
-            logits = forward_play_model(self.play_model, features, skill)["wish"]
-            logp_all = torch.log_softmax(logits, dim=-1)
-            actions = torch.multinomial(
-                logp_all.exp(), num_samples=1, generator=self._gen
-            ).squeeze(-1)
-            chosen_logp = logp_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
-            values = self.critic(crit_in)
-        choices = []
-        for row in range(len(decisions)):
-            idx = int(actions[row].item())
-            choices.append(WishChoice(
-                concrete_action=MahjongWish(rank=_wish_rank_for_index(idx)),
-                intent_index=idx,
-                logprob=float(chosen_logp[row]),
-                value=float(values[row]),
-                features=features[row],
-                critic_features=(crit_in[row] if self._perfect_info else None),
-            ))
-        return choices
-
-    def act_dragon_batch(self, decisions):
-        """Decide a batch of Dragon-give Decisions from the play net's 2-way
-        `dragon_assignment` head (0 = the winner's left opponent, 1 = right). Both
-        slots are always legal, so we sample the unmasked categorical. The asked
-        seat is the Dragon's winner, even when it already went out."""
-        features, crit_in, skill = self._stack_features(decisions)
-        with torch.no_grad():
-            logits = forward_play_model(self.play_model, features, skill)["dragon_assignment"]
-            logp_all = torch.log_softmax(logits, dim=-1)
-            actions = torch.multinomial(
-                logp_all.exp(), num_samples=1, generator=self._gen
-            ).squeeze(-1)
-            chosen_logp = logp_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
-            values = self.critic(crit_in)
-        choices = []
-        for row, (_seat, private, _gs) in enumerate(decisions):
-            idx = int(actions[row].item())
-            winner = private.public.pending_decision.winner
-            choices.append(DragonChoice(
-                concrete_action=_dragon_give_for_index(idx, winner),
-                intent_index=idx,
-                logprob=float(chosen_logp[row]),
-                value=float(values[row]),
-                features=features[row],
-                critic_features=(crit_in[row] if self._perfect_info else None),
-            ))
-        return choices
-
-    def act_call_batch(self, kind, decisions):
-        model = self.call_models[kind]
-        features, crit_in, skill = self._stack_features(decisions)
-        with torch.no_grad():
-            logp_all = torch.log_softmax(model(features, skill), dim=-1)
-            actions = torch.multinomial(
-                logp_all.exp(), num_samples=1, generator=self._gen
-            ).squeeze(-1)
-            chosen_logp = logp_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
-            values = self.critic(crit_in)
-        return [
-            CallChoice(
-                called=bool(actions[row].item()),
-                logprob=float(chosen_logp[row]),
-                value=float(values[row]),
-                features=features[row],
-                critic_features=(crit_in[row] if self._perfect_info else None),
-            )
-            for row in range(len(decisions))
-        ]
 
 
 def train_cotrain(
@@ -538,31 +381,22 @@ def train_cotrain(
     clip_eps: float,
     vf_coef: float,
     ppo_epochs: int,
+    rollout_collect,
     skill_decile: int = 9,
-    learner_team: int = 0,
-    perfect_info: bool = True,
-    opponent_policy_provider=None,
-    generator=None,
     on_iteration=None,
     start_iter: int = 0,
     update_device: str = "cpu",
-    rollout_collect=None,
-    train_wish: bool = False,
     reanchor_play_every: int = 0,
-    train_dragon: bool = False,
-    skip_forced_play: bool = True,
 ) -> list[dict]:
     """Run `iterations` of full-stack co-training self-play (ADR-0034).
 
-    Each iteration: build a `BatchedCoTrainPolicy` over the live weights, sample
-    Starting Positions, roll out self-play (opponents from
-    `opponent_policy_provider`, else pure self-play), `build_cotrain_batch`, and one
+    Each iteration: sample Starting Positions, let `rollout_collect(iteration,
+    positions)` play them on the live weights (`rust_rollout.RustRollout`),
+    `build_cotrain_batch`, and one
     `cotrain_update` using each net's current adaptive `kl_coef`. The measured
     per-net KL-to-BC then steers that net's controller for the next iteration
     (schupfen anchored tightest is just a smaller `target`/`coef`, ADR-0034).
     `start_iter` continues the deal-pool seed sequence + budget accounting on resume."""
-    from tichu_training.ppo.rollout import collect_rollout
-
     history: list[dict] = []
     for it in range(start_iter, start_iter + iterations):
         # Periodic play re-anchor (ADR-0035 addendum): the KL term is a fixed
@@ -577,21 +411,9 @@ def train_cotrain(
             bc_models["play"].load_state_dict(models["play"].state_dict())
             print(f"  play anchor -> current net (iter {it})", flush=True)
         positions = sample_positions(it)
-        if rollout_collect is not None:
-            # Injected collector (e.g. process-parallel, ADR-0034 #1): reads the
-            # live weights itself and returns the iteration's trajectories.
-            trajs = rollout_collect(it, positions)
-        else:
-            policy = BatchedCoTrainPolicy(
-                models["play"], models["schupfen"], models["tichu"], models["grand"],
-                critic, skill_decile=skill_decile, perfect_info=perfect_info,
-                generator=generator, train_wish=train_wish, train_dragon=train_dragon,
-            )
-            opponent = opponent_policy_provider(it) if opponent_policy_provider is not None else policy
-            trajs = collect_rollout(
-                positions, policy, opponent_policy=opponent, learner_team=learner_team,
-                skip_forced_play=skip_forced_play,
-            )
+        # The collector reads the live weights itself and returns the iteration's
+        # trajectories.
+        trajs = rollout_collect(it, positions)
         batch = build_cotrain_batch(trajs, skill_decile=skill_decile, gamma=gamma, lam=lam)
         # Advance each controller's annealed KL target to this global iteration before
         # the update reads its coef / re-checks the band (resume-safe; ADR-0034 follow-up,

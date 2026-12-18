@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tichu_engine.cards import DOG, DRAGON, MAHJONG, PHOENIX
+from tichu_training.cards import DOG, DRAGON, MAHJONG, PHOENIX
 from tichu_training.bsw.parser import parse_tch
 from tichu_training.bsw.records import ParsedGame
 
@@ -276,7 +276,7 @@ def test_round_one_pre_deal_is_a_subset_of_start_hand(game_00):
 
 
 def test_start_hands_partition_the_full_deck(game_00):
-    from tichu_engine.deck import fresh_deck
+    from tichu_training.cards.deck import fresh_deck
     for ri, r in enumerate(game_00.rounds):
         union: set = set()
         for hand in r.start_hands:

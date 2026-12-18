@@ -1,4 +1,5 @@
-//! Replay Rounds recorded by `rust/parity/trace.py` and compare everything derived:
+//! Replay Rounds recorded by the retired `rust/parity/trace.py` (tag `pre-phase-6`)
+//! and compare everything derived:
 //! the seat asked, legal actions with Action Index and card cost, Feature Vector,
 //! play mask and next state. Used by `bin/trace_check` and by `cargo test` on the
 //! frozen fixtures (ADR-0050 phase 6).

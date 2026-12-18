@@ -74,7 +74,7 @@ fn follow(
     }
 }
 
-/// A recorded human round (`parity/human_rounds.py`). None when the log does not fit
+/// A recorded human round (written by the retired `parity/human_rounds.py`, tag `pre-phase-6`). None when the log does not fit
 /// the rules here, as when a bomb came after a step the log leaves out.
 fn read_round(line: &str) -> Option<(Vec<Event>, Vec<Moment>)> {
     let r: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -128,7 +128,7 @@ fn read_round(line: &str) -> Option<(Vec<Event>, Vec<Moment>)> {
     None
 }
 
-/// The 14 bytes of `parity/trace.py`, in hex.
+/// The 14-byte action format (`codec.rs`), in hex.
 fn decode(hex: &str, seat: u8) -> Action {
     const KINDS: [Kind; 8] = [
         Kind::Single, Kind::Pair, Kind::Triple, Kind::FullHouse,

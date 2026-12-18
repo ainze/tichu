@@ -14,7 +14,7 @@ from tichu_training.bc.call_model import GrandTichuCallNetwork, TichuCallNetwork
 from tichu_training.bc.heads import BCModel
 from tichu_training.bc.schupfen_model import SchupfenNetwork
 from tichu_training.ppo.cotrain_league import CoTrainLeague
-from tichu_training.ppo.rollout_parallel import save_rollout_weights
+from tichu_training.ppo.rust_rollout import save_rollout_weights
 
 _D = 8
 

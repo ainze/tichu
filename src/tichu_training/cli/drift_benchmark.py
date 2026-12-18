@@ -9,15 +9,14 @@ replaying a Round (new metric, different floor, more bootstrap draws).
   py -3.15 -m tichu_training.cli.drift_benchmark --config ... --aa        # gate first
   py -3.15 -m tichu_training.cli.drift_benchmark --config ... --from-log
 
-Config keys: `subject` / `bc` (agent specs as in `eval_matrix`: name, factory,
-kwargs), `pool_seed`, `n_deals`, `workers`, `n_boot`, `floor`, `output_dir`, and an
+Config keys: `subject` / `bc` (agent specs: name, `factory: ml`,
+kwargs with the four export paths), `pool_seed`, `n_deals`, `n_boot`, `floor`, `output_dir`, and an
 optional `human` block — `source` (the zstd `.tch` archive, or a directory of
 `.tch` files), `ratings` (for `min_decile`) and `groups` (each `name`, `n_rounds`,
 optional `min_decile`, and `sample_games`: how many archive Games to spread the
 sample over — enough to yield `n_rounds` qualifying Rounds). Human logs do not depend on the Subject: each is cached
-under `<output_dir>/human/<group>/` and reused until deleted. `engine: rust` plays
-and replays every Round in Rust (`tichu_eval.drift_rust`; `ml` agents only, batched
-on `device`, default cuda) instead of the Python engine.
+under `<output_dir>/human/<group>/` and reused until deleted. Every Round is played
+or replayed in Rust; agents are `ml` exports, batched on `device` (default cuda).
 See GLOSSARY.md §"Behavioral Drift Benchmark" / §"A/A Null Run".
 """
 
@@ -28,7 +27,6 @@ import logging
 import shutil
 import subprocess
 import sys
-from functools import partial
 from pathlib import Path
 
 import yaml
@@ -37,11 +35,9 @@ import re
 
 from tichu_eval.drift_arms import load_drift_log, run_aa_null, run_drift_arms, save_drift_log
 from tichu_eval.drift_human import human_log
-from tichu_eval.drift_rust import human_log_rust, run_aa_null_rust, run_drift_arms_rust
 from tichu_eval.drift_metrics import summarise
 from tichu_eval.drift_report import render_report
 from tichu_eval.full_position_pool import generate_full_position_pool
-from tichu_training.cli.eval_matrix import _build_agent
 
 log = logging.getLogger("drift_benchmark")
 
@@ -65,34 +61,27 @@ def main(argv: list[str] | None = None) -> int:
     if (out / config_path.name).resolve() != config_path.resolve():
         shutil.copy(config_path, out / config_path.name)
 
-    n, seed, workers = int(config["n_deals"]), int(config.get("pool_seed", 0)), int(config.get("workers", 1))
+    n, seed = int(config["n_deals"]), int(config.get("pool_seed", 0))
     subject, bc = config["subject"], config["bc"]
-    rust = config.get("engine", "python") == "rust"
+    if config.get("engine", "rust") != "rust":
+        raise ValueError("the drift benchmark runs on the Rust engine only (engine: rust)")
     device = config.get("device", "cuda")
     if args.from_log:
         drift_log = load_drift_log(out)
     else:
         positions = generate_full_position_pool(seed=seed, n=n)
-        bc_builder = _builder(bc)
         if args.aa:
             # Pool seed s deals `s + i`: the second, disjoint set starts at s + n.
             log.info("A/A Null Run: %s on deals [%d, %d) vs [%d, %d)", bc["name"], seed, seed + n,
                      seed + n, seed + 2 * n)
             second = generate_full_position_pool(seed=seed + n, n=n)
-            if rust:
-                drift_log = run_aa_null_rust(_kwargs(bc), positions, second, device=device)
-            else:
-                drift_log = run_aa_null(bc_builder, positions, second, workers=workers)
+            drift_log = run_aa_null(_kwargs(bc), positions, second, device=device)
         else:
-            log.info("drift arms: %s vs %s over %d deals, %d workers", subject["name"], bc["name"], n, workers)
-            if rust:
-                drift_log = run_drift_arms_rust(_kwargs(subject), _kwargs(bc), positions, device=device)
-            else:
-                drift_log = run_drift_arms(_builder(subject), bc_builder, positions, workers=workers)
+            log.info("drift arms: %s vs %s over %d deals on %s", subject["name"], bc["name"], n, device)
+            drift_log = run_drift_arms(_kwargs(subject), _kwargs(bc), positions, device=device)
         save_drift_log(drift_log, out)
 
-    references = [] if args.aa else _human_references(config.get("human"), Path(config["output_dir"]),
-                                                      rust=rust)
+    references = [] if args.aa else _human_references(config.get("human"), Path(config["output_dir"]))
     panel = summarise(drift_log, n_boot=int(config.get("n_boot", 2000)), seed=seed,
                       floor=int(config.get("floor", 200)), references=references)
     panel.to_csv(out / "summary.csv", index=False)
@@ -116,11 +105,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def _kwargs(spec: dict) -> dict:
     if spec.get("factory") != "ml":
-        raise ValueError(f"engine: rust plays exported nets only (factory ml), not {spec.get('factory')!r}")
+        raise ValueError(f"the drift benchmark plays exported nets only (factory ml), not {spec.get('factory')!r}")
     return dict(spec["kwargs"])
 
 
-def _human_references(spec: dict | None, output_dir: Path, *, rust: bool = False) -> list:
+def _human_references(spec: dict | None, output_dir: Path) -> list:
     """One reference log per configured human group, replayed once and cached."""
     if not spec:
         return []
@@ -136,7 +125,7 @@ def _human_references(spec: dict | None, output_dir: Path, *, rust: bool = False
             log.info("human reference %r: replaying up to %d Rounds from %s", group["name"],
                      group["n_rounds"], spec["source"])
             games = _human_games(Path(spec["source"]), int(group.get("sample_games", 20_000)))
-            ref = (human_log_rust if rust else human_log)(games, name=group["name"],
+            ref = human_log(games, name=group["name"],
                             n_rounds=int(group["n_rounds"]), decile_of=decile_of, min_decile=min_decile)
             save_drift_log(ref, cache)
         refs.append(ref)
@@ -176,10 +165,6 @@ def _deciles(ratings_path) -> dict:
 
     r = pd.read_parquet(ratings_path, columns=["player_handle", "skill_decile"])
     return dict(zip(r.player_handle, r.skill_decile))
-
-
-def _builder(spec: dict):
-    return partial(_build_agent, spec["factory"], **spec.get("kwargs", {}))
 
 
 def _describe(spec: dict) -> str:

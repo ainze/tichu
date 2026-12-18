@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tichu_training.ppo.on_device import OnDevice, agent_on_device
+from tichu_training.ppo.on_device import OnDevice
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -42,25 +42,3 @@ def test_cuda_wrap_matches_cpu_and_returns_cpu_tensors():
         assert a.device.type == "cpu"
         assert torch.allclose(a, b, atol=1e-5)
     assert next(net.parameters()).device.type == "cuda"
-
-
-class _Agent:
-    def __init__(self):
-        self._module = _Net()
-        self._schupfen = _Net()
-        self._tichu_call = None
-        self._grand_call = _Net()
-
-
-def test_agent_on_cpu_is_untouched():
-    agent = agent_on_device("cpu", _Agent)
-    assert isinstance(agent._module, _Net)
-
-
-@cuda
-def test_agent_on_cuda_wraps_every_present_net():
-    agent = agent_on_device("cuda", _Agent)
-    assert isinstance(agent._module, OnDevice)
-    assert isinstance(agent._schupfen, OnDevice)
-    assert isinstance(agent._grand_call, OnDevice)
-    assert agent._tichu_call is None

@@ -2,8 +2,8 @@
 
 Mirrors `train_calls` (single-network shape — schupfen has no
 grand/tichu split). Smoke path consumes `SyntheticSchupfenDataset`;
-production path consumes `ParquetSchupfenDataset` (play-shard manifest
-+ archive streaming). Output is a `Checkpoint` with the live
+production path reads the schupfen bundle `parse_bsw` writes
+(`MemmapSchupfenDataset`). Output is a `Checkpoint` with the live
 `FEATURIZER_VERSION` / `ACTION_SPACE_VERSION` stamped (ADR-0012 §3).
 """
 
@@ -21,7 +21,6 @@ import yaml
 from tichu_training.bc.schupfen_materialised import MemmapSchupfenDataset
 from tichu_training.bc.schupfen_model import SchupfenNetwork
 from tichu_training.bc.schupfen_training import (
-    ParquetSchupfenDataset,
     SyntheticSchupfenDataset,
     train_one_schupfen_epoch,
     train_one_schupfen_epoch_batched,
@@ -170,9 +169,9 @@ def _build_dataset(config):
     if name == "synthetic":
         return list(SyntheticSchupfenDataset(**kwargs))
     if name == "parquet":
-        materialize = bool(kwargs.pop("materialize", False))
-        ds = ParquetSchupfenDataset(**kwargs)
-        return list(ds) if materialize else ds
+        raise ValueError("dataset: parquet replayed games with the Python engine, removed "
+                         "in phase 6 of ADR-0050; build the schupfen bundle with parse_bsw "
+                         "--bundle-tasks schupfen and use dataset: memmap")
     if name == "memmap":
         # Read the packed schupfen bundle (ADR-0020) instead of re-parsing the
         # archive. Never materialise — the trainer streams via iter_batches, so

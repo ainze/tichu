@@ -4,12 +4,10 @@ The champion gate's old margin source was the SAMPLED PPO rollout reward, which
 inflates as the policy sharpens (low-entropy learner barely hurt by sampling, the
 higher-entropy BC opponent is) — a confound that drove 201 phantom promotions while
 deployed (greedy) strength fell. The fix: source the gate's margins from a GREEDY
-mini-tournament (the deployed `MLAgent` via `run_full_tournament`), exactly what
-`check_cotrain` measures. These tests pin the new source's plumbing and its
+match of exported nets on the Rust engine (`rust_match.play_positions_rust`), the
+same match `scripts/rust_match.py` plays. These tests pin the new source's plumbing and its
 faithfulness-by-construction (identical greedy policies tie every seat-swapped deal).
 """
-
-from functools import partial
 
 import numpy as np
 import pytest
@@ -28,11 +26,12 @@ from tichu_training.ppo.greedy_gate import (
     window_cycle,
 )
 from tichu_training.ppo.promotion_gate import PromotionGate
-from tichu_training.ppo.rollout_parallel import save_rollout_weights
+from tichu_training.ppo.rust_rollout import save_rollout_weights
 from tichu_training.awr.value_baseline import ValueBaseline
 from tichu_training.perfect_info import PERFECT_INFO_DIM
 
-_MODEL = dict(skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16)
+_MODEL = dict(skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16,
+              use_legal_mask=True)
 _ARCH = {
     "model": _MODEL,
     "schupfen_model": {"skill_dim": 8, "hidden": 16},
@@ -50,23 +49,22 @@ def _tiny_models(seed: int = 0) -> dict:
     }
 
 
-def test_export_live_models_roundtrips_to_a_loadable_ml_agent(tmp_path):
+def test_export_live_models_roundtrips_to_loadable_match_nets(tmp_path):
     # export_live_models takes the LIVE learner nn.Modules (no .bin round-trip) and
-    # produces TorchScript the MLAgent loads — the four files + the agent kwargs.
-    from tichu_training.cli.check_cotrain import _build_agent
+    # writes the four TorchScript files the Rust match loads, plus their kwargs.
+    from tichu_eval.rust_match import load_match_nets, play_positions_rust
 
     kwargs = export_live_models(_tiny_models(), tmp_path / "learner")
     for name in ("policy.pt", "schupfen.pt", "tichu_call.pt", "grand_tichu_call.pt"):
         assert (tmp_path / "learner" / name).exists()
-    agent = _build_agent("ml", skill_decile=9, **kwargs)
-    # It plays a real Starting Position without falling back.
-    pos = generate_full_position_pool(seed=0, n=1)[0]
-    from tichu_eval.play_full import play_full_round
-    play_full_round((agent, agent, agent, agent), pos.state, pos.grand_prefixes)
+    nets = load_match_nets(**kwargs)
+    totals, _ = play_positions_rust(nets, nets, generate_full_position_pool(seed=0, n=1),
+                                    skill_decile=9)
+    assert totals.shape == (2,)
 
 
 def test_identical_greedy_policies_net_to_zero_under_seat_swap(tmp_path):
-    # Faithfulness by construction: two IDENTICAL greedy MLAgents play the SAME deal in
+    # Faithfulness by construction: two IDENTICAL greedy agents play the SAME deal in
     # both seat arrangements, so each deal's two paired observations are exact negatives
     # (the team-0/team-1 deal asymmetry — the Mahjong-holder seat advantage, ~hundreds of
     # points — cancels) and the MEAN margin is exactly 0. This is the structural
@@ -77,7 +75,7 @@ def test_identical_greedy_policies_net_to_zero_under_seat_swap(tmp_path):
     models = _tiny_models()
     kw = export_live_models(models, tmp_path / "same")
     positions = generate_full_position_pool(seed=1, n=4)
-    margins, call_bonus = greedy_pair_margins(kw, kw, positions, skill_decile=9, workers=1)
+    margins, call_bonus = greedy_pair_margins(kw, kw, positions, skill_decile=9)
     assert margins.shape == (2 * len(positions),)  # seat-swap => 2 obs per deal
     # The call-bonus half rides along index-aligned (the gate records it as a
     # diagnostic component); identical policies cancel in it too.
@@ -107,7 +105,7 @@ def test_export_opponent_loads_rollout_weights_and_exports(tmp_path):
     learner_kw = export_live_models(_tiny_models(seed=3), tmp_path / "learner3")
     positions = generate_full_position_pool(seed=2, n=3)
     margins, _call_bonus = greedy_pair_margins(
-        learner_kw, kwargs, positions, skill_decile=9, workers=1)
+        learner_kw, kwargs, positions, skill_decile=9)
     # Byte-faithful opponent => identical policies => seat-swap pairs cancel, mean 0.
     assert np.allclose(margins[0::2], -margins[1::2])
     assert np.isclose(margins.mean(), 0.0)
@@ -130,7 +128,7 @@ def test_record_greedy_window_fills_every_opponents_window_in_one_eval(tmp_path)
     positions = generate_full_position_pool(seed=8, n=n_deals)
     record_greedy_window(
         gate, learner, opp_cycle, arch_cfg=_ARCH, positions=positions,
-        skill_decile=9, workers=1, export_root=tmp_path / "_gate_export",
+        skill_decile=9, export_root=tmp_path / "_gate_export",
     )
     assert gate.n("champion") == 2 * n_deals
     assert gate.n("bc") == 2 * n_deals
@@ -165,8 +163,6 @@ def test_gpu_gate_agents_give_the_same_margins_as_cpu(tmp_path):
     learner_kw = export_live_models(_tiny_models(seed=11), tmp_path / "l")
     opp_kw = export_live_models(_tiny_models(seed=12), tmp_path / "o")
     positions = generate_full_position_pool(seed=13, n=6)
-    cpu = greedy_pair_margins(learner_kw, opp_kw, positions, skill_decile=9, workers=1,
-                              lockstep=True)
-    gpu = greedy_pair_margins(learner_kw, opp_kw, positions, skill_decile=9, workers=1,
-                              lockstep=True, device="cuda")
+    cpu = greedy_pair_margins(learner_kw, opp_kw, positions, skill_decile=9)
+    gpu = greedy_pair_margins(learner_kw, opp_kw, positions, skill_decile=9, device="cuda")
     assert np.array_equal(cpu[0], gpu[0]) and np.array_equal(cpu[1], gpu[1])

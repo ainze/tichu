@@ -1,6 +1,6 @@
 """Frozen answers of the retired Python engine (ADR-0050 phase 6).
 
-`rust/parity/make_goldens.py` wrote them while the Python engine still existed,
+`rust/parity/make_goldens.py` (tag `pre-phase-6`) wrote them while the Python engine existed,
 from outputs that were checked equal between the two engines. The Rust tests
 compare against these files, so they keep an outside reference."""
 import gzip
