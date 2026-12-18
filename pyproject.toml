@@ -18,7 +18,6 @@ dependencies = [
 
 [project.optional-dependencies]
 ml = ["torch>=2.0"]
-inference = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
 dev = ["pytest>=8.0", "pip-tools>=7.0", "hypothesis>=6.0"]
 
 [project.scripts]
@@ -30,7 +29,6 @@ train_schupfen   = "tichu_training.cli.train_schupfen:main"
 train_belief     = "tichu_training.cli.train_belief:main"
 eval_matrix      = "tichu_training.cli.eval_matrix:main"
 export_model     = "tichu_training.cli.export_model:main"
-serve_inference  = "tichu_inference.cli.serve:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
