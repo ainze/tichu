@@ -96,10 +96,10 @@ Parquet manifest                                                |
                (policy.pt, tichu_call.pt,
                 grand_tichu_call.pt)
                        |
-                       |  serve_inference
+                       |  scripts/deploy.py (rust/Dockerfile)
                        v
-          HTTP server: POST /act, GET /health,
-                      GET /metrics
+          Rust service: POST /act, POST /call,
+                 GET /health, GET /metrics
 ```
 
 Several things are worth understanding at this point:
@@ -354,32 +354,9 @@ ONNX export is documented as a follow-up; the CLI explicitly rejects `--format o
 
 ---
 
-### `serve_inference`
+### The bot service
 
-**What it does:** Starts the HTTP inference service. The service loads four agents at startup — one per difficulty level — and serves them through three endpoints. It is **stateless**: no per-game memory between requests, so you scale it horizontally by adding replicas behind a load balancer.
-
-**When you'd run it:** When you want to actually use the trained AI inside a game server.
-
-```bash
-serve_inference --config configs/serve.yaml          # binds the port
-serve_inference --config configs/serve.yaml --no-serve  # builds the app but exits — for smoke testing
-serve_inference --config configs/serve.yaml --port 9000  # override port from CLI
-```
-
-A serve config looks like this:
-
-```yaml
-agents:
-  easy:   {factory: rule}
-  medium: {factory: ml, checkpoint: artifacts/exported/policy_small.pt}
-  hard:   {factory: ml, checkpoint: artifacts/exported/policy.pt}
-  master: {factory: ml, checkpoint: artifacts/exported/policy_awr.pt}
-port: 8000
-```
-
-The four difficulty slots are required. If any of the listed checkpoints fails its version check at startup, the service refuses to start — you get a clear error rather than silently broken predictions.
-
-The endpoint contract is described in detail in the next section.
+The service that plays on the website is written in Rust (`rust/service`, [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md)). `scripts/deploy.py` builds its image from `rust/Dockerfile` with an export dir and deploys it; [rust/README.md](rust/README.md) says how to build and run it by hand. The Python service was removed in phase 6 of ADR-0050 and is kept under the git tag `pre-phase-6`.
 
 ---
 
@@ -442,8 +419,8 @@ export_model \
   --output            artifacts/exported/ \
   --benchmark
 
-# 8. Start the inference server.
-serve_inference --config configs/serve.yaml
+# 8. Build and deploy the Rust service with the export (see docs/deploy.md).
+python scripts/deploy.py
 ```
 
 For early experimentation, replace each `*_full.yaml` with the matching `*_smoke.yaml`. `configs/bc_smoke.yaml` uses a synthetic dataset for engine-independent testing; `configs/bc_smoke_parquet.yaml` runs the real replay-on-the-fly path against the 100k parquet manifest with a smaller model — combine with `--max-examples` for sub-minute end-to-end smokes against real data.
@@ -452,72 +429,7 @@ For early experimentation, replace each `*_full.yaml` with the matching `*_smoke
 
 ## The inference HTTP service
 
-Once `serve_inference` is running, you interact with it through three endpoints. All payloads are JSON.
-
-### `POST /act`
-
-The single endpoint a game server uses to ask "what should this player do?".
-
-**Request body:**
-
-```json
-{
-  "difficulty": "hard",
-  "private_state": {
-    "player": 0,
-    "hand": [3, 7, 14, 21, 28, 35, 42, 49, 50, 51, 52, 53, 54, 55],
-    "public": {
-      "current_player": 0,
-      "hand_sizes": [14, 14, 14, 14],
-      "scores": [0, 0],
-      "trick": {"plays": [], "leader": null, "passes": []},
-      "mahjong_wish": null,
-      "pending_decision": null,
-      "round_points_by_player": [0, 0, 0, 0],
-      "out_order": [],
-      "tichu_callers": [],
-      "grand_tichu_callers": []
-    }
-  }
-}
-```
-
-- `difficulty` is one of `"easy"`, `"medium"`, `"hard"`, `"master"`. Each maps to a different agent loaded at startup — `easy` is rule-based (no ML), the other three are learned policies of increasing quality.
-- `private_state` is a JSON-serialized `PrivateState`: the acting player's hand plus everything they can see about the public game state. **Cards are encoded as integer IDs from 0 to 55**, matching the canonical deck order in `tichu_engine.deck.fresh_deck()`. The codec round-trips: whatever the codec serializes, it can also deserialize back to an exact `PrivateState`.
-
-**Response body:**
-
-```json
-{
-  "action": {"kind": "Pair", "cards": [3, 7]},
-  "action_index": null,
-  "fallback_used": false
-}
-```
-
-- `action` is the engine action the AI chose, serialized the same way the codec serializes combinations. The `kind` tag tells you which variant (e.g. `"Single"`, `"Pair"`, `"Triple"`, `"FullHouse"`, `"Straight"`, `"PairStep"`, `"FourOfAKindBomb"`, `"StraightFlushBomb"`, `"Pass"`, `"DragonGive"`, `"MahjongWish"`, `"SchupfenPass"`).
-- `fallback_used` is `true` if the inference path failed (NaN logits, model exception, no legal action with positive probability) and the service fell back to picking a random legal action. **The action returned is always legal**, even in the fallback case — the game never stalls.
-
-**Error responses:**
-
-- `400 Bad Request` if the difficulty is unknown or the `private_state` payload is malformed.
-- The service returns `503` from `/health` if any agent failed to load, but `/act` itself won't hit that case — startup would have raised before binding the port.
-
-### `GET /health`
-
-Returns 200 with `{"status": "ok", "agents": ["easy", "hard", "master", "medium"]}` when every configured agent is loaded and ready. Use this as a load-balancer health probe.
-
-### `GET /metrics`
-
-Returns Prometheus-format text. Exposed metrics:
-
-- `tichu_requests_total{difficulty="..."}` — counter, total `/act` requests per difficulty.
-- `tichu_fallback_total{difficulty="..."}` — counter, total fallback events per difficulty.
-- `tichu_latency_p50_ms`, `tichu_latency_p95_ms`, `tichu_latency_p99_ms` — gauges, rolling-window latency over the last 200 requests.
-
-### What "stateless" means here
-
-The service holds no per-game or per-session memory. Every request carries the full game state. This is on purpose: it means you can run multiple replicas behind a load balancer and route requests to whichever is free, without having to pin a game to a specific replica.
+The Rust service answers `POST /act`, `POST /call`, `GET /health` and `GET /metrics`. The JSON bodies are defined in `rust/core/src/wire.rs`; [rust/README.md](rust/README.md) describes the service. It holds no per-game memory: every request carries the whole game, so replicas can sit behind a load balancer.
 
 ---
 
@@ -539,8 +451,8 @@ src/
     checkpoint.py           #   versioned on-disk checkpoint wrapper
   tichu_eval/               # tournament harness + held-out move prediction
   tichu_export/             # TorchScript export primitive + latency benchmark
-  tichu_inference/          # FastAPI service + ML agent adapter + codec
-    cli/serve.py            #   the serve_inference CLI
+  tichu_inference/          # the Python ML agent (MLAgent), until the Python engine goes
+rust/                       # the Rust engine, the bot service and the tichu_rs module
 
 tests/                      # mirrors the src/ layout — one test dir per package
 configs/                    # example YAML configs (each command has a *_smoke.yaml)
@@ -570,9 +482,6 @@ python -m pytest -q
 # latency gate):
 python -m pytest -q -m ""
 
-# Run just the inference-side tests:
-python -m pytest tests/inference -q
-
 # Run a single test by name:
 python -m pytest tests/eval/test_tournament.py::test_rule_beats_random_on_100_deals
 ```
@@ -588,8 +497,7 @@ State as of 2026-12-08, with featurizer v8 served (`cotrain_v8_rulesfix_iter9728
 **Serving and the website (tichu-nuxt)**
 
 - **No closing-Pass Bomb Window on the website.** The served model is trained with the final-pass Bomb Window of [ADR-0047](docs/adr/0047-final-pass-bomb-window.md), but tichu-nuxt does not poll at the closing Pass yet, so the live bot never gets that chance. Polls into an empty trick are answered with Pass.
-- **Strict serving mode is off in the Docker image.** `require_v7` / `require_v8` are on in the v8 serve configs, but `configs/serve_docker.yaml` does not enable them, so a client that drops a v6–v8 field is served on zero-filled inputs instead of getting a 400.
-- **Parity on recorded website games is not built.** `scripts/check_parity.py` checks the training drivers and `/act` bodies; replaying recorded tichu-nuxt matches needs an exporter on the tichu-nuxt side (see `docs/notes/2026-12-05-training-loop-rules-review.md`).
+- **Parity on recorded website games is not built.** Replaying recorded tichu-nuxt matches needs an exporter on the tichu-nuxt side (see `docs/notes/2026-12-05-training-loop-rules-review.md`).
 
 **Rules the training contract leaves out on purpose** (`docs/notes/2026-12-05-training-loop-rules-review.md`, §2)
 

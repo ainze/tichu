@@ -26,7 +26,6 @@ _CLI_COMMANDS = [
     "train_calls",
     "train_belief",
     "eval_matrix",
-    "serve_inference",
 ]
 
 
@@ -52,8 +51,7 @@ def test_tichu_engine_has_no_ml_imports():
 def test_cli_entry_points_exit_zero_on_help():
     for cmd in _CLI_COMMANDS:
         result = subprocess.run(
-            [sys.executable, "-m", f"tichu_training.cli.{cmd.replace('-', '_')}" if cmd != "serve_inference"
-             else f"tichu_inference.cli.serve", "--help"],
+            [sys.executable, "-m", f"tichu_training.cli.{cmd.replace('-', '_')}", "--help"],
             capture_output=True,
             text=True,
         )
