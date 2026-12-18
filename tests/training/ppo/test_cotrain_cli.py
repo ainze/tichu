@@ -5,6 +5,7 @@ resume losslessly from it on a re-run (the owner's headline stop/continue ask)."
 import csv
 from pathlib import Path
 
+import pytest
 import torch
 
 from tichu_training.bc.call_model import GrandTichuCallNetwork, TichuCallNetwork
@@ -119,45 +120,25 @@ def test_cotrain_cli_league_seeds_base_snapshots_and_resumes(tmp_path):
     assert r2["start_iter"] == 2 and r2["final_iter"] == 3
 
 
-def test_skip_forced_play_config_reaches_the_rollout(tmp_path):
-    # `ppo.pbrs` was once accepted and silently ignored for a whole arc. The only
-    # defence is a per-iteration row count the flag visibly moves: ~38% of Play
-    # Decisions are forced, so opting in must shrink the play batch.
-    torch.manual_seed(0)
-    base = _config(tmp_path / "off")
-    base["ppo"]["positions_per_iter"] = 8
-    base["ppo"]["skip_forced_play"] = False
-    off = run_cotrain_training(base, progress=False)
-
-    torch.manual_seed(0)
-    on_cfg = _config(tmp_path / "on")
-    on_cfg["ppo"]["positions_per_iter"] = 8
-    on_cfg["ppo"]["skip_forced_play"] = True
-    on = run_cotrain_training(on_cfg, progress=False)
-
-    assert on["history"][0]["play_rows"] < off["history"][0]["play_rows"]
-
-
-def test_resuming_with_cotrain_dragon_switched_on_keeps_the_log_aligned(tmp_path):
-    # A paused run resumed with `cotrain_dragon: true` gains the dragon columns. The
-    # CSV header must be rewritten so the old rows and the new rows stay aligned.
-    torch.manual_seed(0)
+@pytest.mark.parametrize("key", ["ppo.skip_forced_play", "cotrain_wish", "cotrain_dragon"])
+def test_switching_off_a_decision_the_rust_rollout_always_makes_is_refused(tmp_path, key):
+    # The Rust rollout always skips forced Play Decisions and always lets the net
+    # wish and give the Dragon (ADR-0050 phase 6); a config asking otherwise fails.
     config = _config(tmp_path)
-    run_cotrain_training(config, progress=False)  # iters 0,1 without the dragon
+    if key.startswith("ppo."):
+        config["ppo"][key[4:]] = False
+    else:
+        config[key] = False
+    with pytest.raises(ValueError, match="Rust rollout"):
+        run_cotrain_training(config, progress=False)
 
-    config["cotrain_dragon"] = True
-    config["ppo"]["iterations"] = 4
-    result = run_cotrain_training(config, progress=False)
 
-    assert result["start_iter"] == 2 and result["final_iter"] == 4
-    log = Path(config["run_dir"]) / "ppo_log.csv"
-    with open(log, newline="", encoding="utf-8") as fh:
-        reader = csv.reader(fh)
-        header = next(reader)
-        body = list(reader)
-    assert {"dragon_kl", "dragon_kl_coef", "dragon_policy_loss"} <= set(header)
-    assert all(len(r) == len(header) for r in body)
-    rows = list(csv.DictReader(open(log, encoding="utf-8")))
-    assert [int(r["iter"]) for r in rows] == [0, 1, 2, 3]
-    assert rows[0]["dragon_kl_coef"] == ""            # pre-flag row padded blank
-    assert rows[2]["dragon_kl_coef"] != ""            # the controller exists from the resume on
+@pytest.mark.parametrize("key", ["rollout_engine", "promotion_gate.greedy_engine"])
+def test_the_python_engine_is_refused(tmp_path, key):
+    config = _config(tmp_path)
+    if "." in key:
+        config.setdefault("promotion_gate", {})[key.split(".")[1]] = "python"
+    else:
+        config[key] = "python"
+    with pytest.raises(ValueError, match="rust"):
+        run_cotrain_training(config, progress=False)

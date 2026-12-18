@@ -5,7 +5,7 @@ by a rank (2..10, B, D, K, A) — or one of the special-card 2-letter codes
 (Ma, Hu, Dr, Ph).
 """
 
-from tichu_engine.cards import Card, DOG, DRAGON, MAHJONG, PHOENIX, Suit
+from tichu_training.cards import Card, DOG, DRAGON, MAHJONG, PHOENIX, Suit
 
 
 # The suit mapping is arbitrary but stable: every BSW corpus must be parsed

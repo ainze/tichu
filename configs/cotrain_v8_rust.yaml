@@ -43,14 +43,11 @@ run_dir: C:\workbench\tichu\data\runs\cotrain_v8_rust
 
 promotion_gate:
   enabled:             true
-  greedy:              true      # margin source = greedy mini-tournament (deployed MLAgent)
+  greedy:              true      # margin source = greedy match of exported nets (Rust)
   greedy_n_deals:      4096      # deals/opponent/window => 8192 seat-swapped obs/opp
   greedy_every:        128
-  greedy_workers:      10
-  greedy_lockstep:     true
   greedy_observe_every: 4     # observe-only opponents play every 4th window only
-  greedy_device: cpu
-  greedy_engine: rust         # gate Rounds played in Rust on the GPU (ADR-0050 phase 3)
+  greedy_rust_device:  cuda      # gate Rounds played in Rust, nets on the GPU
   extra_opponents:
     # The cotrain_v8_rulesfix champion (iter 37,376; its _champion.pt, tensors
     # verified equal to the iter-37376 snapshot). Observe-only: it would block
@@ -78,7 +75,6 @@ critic: { hidden: 1024, depth: 3, warmup_iters: 20, warmup_epochs: 3 }
 perfect_info: true
 
 update_device: cuda
-rollout_workers: 10
 rollout_engine: rust
 rollout_device: cuda          # rollout workers run their nets on the GPU (2026-12-10 speed work)
 

@@ -1,19 +1,15 @@
 """Run a net on another device behind an unchanged CPU-tensor interface.
 
-The co-train rollout and the greedy gate drive their nets from CPU-side game code:
+The co-train rollout drives its nets from CPU-side game code:
 they build CPU feature tensors, call the module, and read the outputs back on the
 CPU (sampling, masks, bookkeeping). `OnDevice` lets those same call sites use a GPU
 copy of the net: inputs move to the device, outputs come back to the CPU, so nothing
 else changes. Measured 2026-12-10 (docs/notes/2026-12-10-rust-cotrain-profile.md):
-10 rollout workers sharing the GPU this way play a 512-game rollout in 2.6 s vs
-4.4 s on one CPU thread each; a gate opponent's 8,192 games in 31 s vs 48 s.
+10 Python rollout workers sharing the GPU this way played a 512-game rollout in
+2.6 s vs 4.4 s on one CPU thread each.
 """
 
 import torch
-
-# The deployed MLAgent's net attributes (the same set `tichu_eval.lockstep` proxies).
-AGENT_NET_ATTRS = ("_module", "_schupfen", "_tichu_call", "_grand_call")
-
 
 def _to_cpu(out):
     if isinstance(out, torch.Tensor):
@@ -56,15 +52,3 @@ def resolve_device(device: str) -> str:
         print(f"  device={device} requested but CUDA unavailable -> CPU", flush=True)
         return "cpu"
     return device
-
-
-def agent_on_device(device: str, build):
-    """Build an agent with `build()` and move its nets to `device` (spawn-safe when
-    `build` is a module-level partial). `device == "cpu"` returns it untouched."""
-    agent = build()
-    if device != "cpu":
-        for attr in AGENT_NET_ATTRS:
-            net = getattr(agent, attr, None)
-            if net is not None:
-                setattr(agent, attr, OnDevice(net, device))
-    return agent

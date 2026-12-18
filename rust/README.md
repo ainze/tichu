@@ -25,7 +25,7 @@ core/src/
 ├── bot.rs, rule.rs         # one answer from the nets; the Easy bot
 ├── search.rs               # Value Search, all play-outs of a stage in one batch
 ├── ranges.rs, belief.rs    # the ranges net and dealing by it; weighing past moves
-├── codec.rs                # the 14-byte action format shared with parity/trace.py
+├── codec.rs                # the 14-byte action format of the frozen fixtures
 ├── wire.rs                 # JSON of the web API
 └── bin/                    # netbench, replaybench, trace_check, answer_check, match, belief_test
 service/src/main.rs         # the web service
@@ -47,15 +47,18 @@ docker run --rm -p 8000:8000 tichu-service-rust
 
 Settings are environment variables, listed at the top of `service/src/main.rs`.
 
-## Check against Python
+## Checks
+
+The Python engine is retired (ADR-0050 phase 6). The rules are checked against its
+frozen answers: `cargo test` replays `core/tests/data` (written at tag
+`pre-phase-6`), and `tests/rust/test_goldens.py` compares the corpus build and the
+drift rows. A rule change edits `core/` and the fixtures together, and the PR says
+which answers moved and why.
 
 ```bash
 python rust/export_weights.py <export-dir> w.safetensors
-python rust/parity/trace.py t.bin --rounds 5000        # rules, features, masks
-python rust/parity/answers.py a.jsonl --export <export-dir>  # moves, calls, play-outs
 cd rust
-cargo run --release --bin trace_check t.bin
-cargo run --release --bin answer_check w.safetensors a.jsonl
+cargo test --workspace --exclude tichu-py
 cargo run --release --bin match -- --weights w.safetensors --deals 1000
 cargo run --release --bin replaybench t.bin w.safetensors  # speed, no check
 ```

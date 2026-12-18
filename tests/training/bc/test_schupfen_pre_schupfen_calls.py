@@ -19,16 +19,19 @@ from pathlib import Path
 
 import numpy as np
 
-from tichu_training.bc.schupfen_training import _schupfen_examples_for_round
 from tichu_training.bsw.parser import parse_tch
+from tichu_training.bsw.rust_replay import replay_game_rust
 from tichu_training.featurizer import SECTION_DIMS, SECTION_OFFSETS
 
 _DATA = Path(__file__).resolve().parents[1] / "bsw" / "data"
 
 
+def _game(name: str):
+    return parse_tch((_DATA / name).read_text(encoding="utf-8"), game_id=name)
+
+
 def _round(name: str, index: int = 0):
-    text = (_DATA / name).read_text(encoding="utf-8")
-    return parse_tch(text, game_id=name).rounds[index]
+    return _game(name).rounds[index]
 
 
 def _tichu_callers_section(features: np.ndarray) -> np.ndarray:
@@ -36,12 +39,14 @@ def _tichu_callers_section(features: np.ndarray) -> np.ndarray:
     return features[off:off + SECTION_DIMS["tichu_callers"]]
 
 
-def _rows(parsed_round):
-    rows = _schupfen_examples_for_round(
-        parsed_round, skill_lookup={}, neutral_decile=10, sample_weight=1.0,
-    )
-    assert len(rows) == 4
-    return rows
+def _rows(name: str, index: int = 0):
+    """The Schupfen rows' Feature Vectors of one Round, by seat, from the Rust replay."""
+    (_, _, result), = replay_game_rust(_game(name), only_rounds={_round(name, index).round_index})
+    assert isinstance(result, dict), result
+    rows = {int(seat): f for kind, seat, f in zip(result["kind"], result["seat"], result["features"])
+            if kind == 3}
+    assert sorted(rows) == [0, 1, 2, 3]
+    return [rows[s] for s in range(4)]
 
 
 def test_fixture_is_the_header_call_round_we_think_it_is():
@@ -52,16 +57,16 @@ def test_fixture_is_the_header_call_round_we_think_it_is():
 
 
 def test_non_starter_header_call_appears_in_every_seats_schupfen_row():
-    rows = _rows(_round("game_454_header_calls.tch"))
+    rows = _rows("game_454_header_calls.tch")
     for seat, row in enumerate(rows):
-        sec = _tichu_callers_section(row.features)
+        sec = _tichu_callers_section(row)
         assert sec[(0 - seat) % 4] == 1.0, f"seat {seat} does not see seat 0's call"
 
 
 def test_starter_header_call_is_dropped():
-    rows = _rows(_round("game_454_header_calls.tch"))
+    rows = _rows("game_454_header_calls.tch")
     for seat, row in enumerate(rows):
-        sec = _tichu_callers_section(row.features)
+        sec = _tichu_callers_section(row)
         assert sec[(3 - seat) % 4] == 0.0, (
             f"seat {seat} sees the starter's (post-exchange) call"
         )
@@ -70,18 +75,18 @@ def test_starter_header_call_is_dropped():
 
 def test_partner_call_lands_in_the_partner_slot_of_the_partners_row():
     # Seat 2 is seat 0's partner: relative slot 2 ("partner"), and only that.
-    rows = _rows(_round("game_454_header_calls.tch"))
+    rows = _rows("game_454_header_calls.tch")
     np.testing.assert_array_equal(
-        _tichu_callers_section(rows[2].features),
+        _tichu_callers_section(rows[2]),
         np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
     )
     # Opponents see the same caller as "previous" (seat 1) and "next" (seat 3).
     np.testing.assert_array_equal(
-        _tichu_callers_section(rows[1].features),
+        _tichu_callers_section(rows[1]),
         np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
     )
     np.testing.assert_array_equal(
-        _tichu_callers_section(rows[3].features),
+        _tichu_callers_section(rows[3]),
         np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
     )
 
@@ -91,5 +96,5 @@ def test_call_logged_in_rundenverlauf_is_not_a_pre_schupfen_call():
     # Seat 0 calls at the very top of Rundenverlauf, before seat 2 leads.
     assert 0 in parsed.tichu_callers
     assert parsed.plays[0].kind == "tichu" and parsed.plays[0].player == 0
-    for row in _rows(parsed):
-        assert not _tichu_callers_section(row.features).any()
+    for row in _rows("game_100952.tch", 0):
+        assert not _tichu_callers_section(row).any()

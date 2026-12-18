@@ -10,6 +10,7 @@ irrelevant at these extremes, so the test is deterministic despite the bootstrap
 import csv
 from pathlib import Path
 
+import pytest
 import torch
 
 from tichu_training.bc.call_model import GrandTichuCallNetwork, TichuCallNetwork
@@ -19,7 +20,8 @@ from tichu_training.bc.training import load_checkpoint, save_checkpoint
 from tichu_training.cli.train_cotrain import run_cotrain_training
 from tichu_training.featurizer import FEATURIZER_OUTPUT_DIM as _D
 
-_MODEL = dict(skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16)
+_MODEL = dict(skill_dim=8, trunk_hidden=32, trunk_depth=1, trunk_out_dim=16, head_hidden=16,
+              use_legal_mask=True)
 
 
 def _write(net, path):
@@ -326,23 +328,13 @@ def test_an_unstamped_extra_opponent_fails_at_setup(tmp_path):
     assert not (Path(config["run_dir"]) / "ppo_log.csv").exists()
 
 
-def test_a_declared_v7_extra_opponent_is_scored_by_the_greedy_gate(tmp_path):
-    # The same legacy file, declared `featurizer: v7` and kept out of the rollout,
-    # is a gate-only opponent: rebuilt at the v7 width and scored every window.
-    from tichu_training import featurizer_v7_frozen
-
-    torch.manual_seed(0)
+def test_a_declared_v7_extra_opponent_is_refused(tmp_path):
+    # The Rust engine plays the live featurizer only (ADR-0050 phase 6).
     config = _greedy_config(tmp_path, threshold=-1e9)
-    opp_path = tmp_path / "served_v7.pt"
-    _write_rollout_opponent(opp_path, stamp=False,
-                            feature_dim=featurizer_v7_frozen.FEATURIZER_OUTPUT_DIM)
     config["promotion_gate"]["extra_opponents"] = [
-        {"name": "served", "path": str(opp_path), "featurizer": "v7", "rollout": False}]
-
-    run_cotrain_training(config, progress=False)
-
-    rows = _gate_rows(Path(config["run_dir"]))
-    assert rows and {r["opponent"] for r in rows} == {"champion", "served"}
+        {"name": "served", "path": str(tmp_path / "served_v7.pt"), "featurizer": "v7", "rollout": False}]
+    with pytest.raises(ValueError, match="v7"):
+        run_cotrain_training(config, progress=False)
 
 
 def test_extra_opponents_adds_a_third_fixed_opponent_to_the_beat_all_gate(tmp_path):

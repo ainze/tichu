@@ -187,17 +187,10 @@ def test_failure_details_tsv_categorises_per_round_failures(tmp_path):
     assert lines[0].split("\t") == ["game_id", "round_id", "mode", "detail"]
     rows = [line.split("\t") for line in lines[1:]]
 
-    # Cross-check with validate_game: every (game_id, round_id) that fails
-    # validation should appear here exactly once.
-    from tichu_training.bsw.parser import parse_tch
-    from tichu_training.bsw.validate import validate_game
-    expected_failures: set[tuple[str, int]] = set()
-    for path in sorted(_SAMPLES.glob("*.tch")):
-        game = parse_tch(path.read_bytes().decode("utf-8"), game_id=path.stem)
-        v = validate_game(game)
-        for r in v.rounds:
-            if not r.matches:
-                expected_failures.add((path.stem, r.round_index))
+    # Cross-check with the frozen replay answers: every (game_id, round_id) that
+    # fails should appear here exactly once.
+    expected_failures = {(path.stem, rid) for path in sorted(_SAMPLES.glob("*.tch"))
+                         for rid in _frozen_failures(path.stem)}
 
     actual = {(row[0], int(row[1])) for row in rows}
     assert actual == expected_failures
@@ -325,27 +318,13 @@ def test_only_matching_rounds_contribute_records_and_failed_games_logged(tmp_pat
     """ADR-0009 per-round granularity: rounds whose engine Ergebnis matches
     BSW's contribute records; the parent game is still logged to
     `known_bad_games.txt` if any of its rounds failed."""
-    from tichu_training.bsw.parser import parse_tch
-    from tichu_training.bsw.validate import validate_game
-
     output = tmp_path / "out"
     rc = main(["--input", str(_SAMPLES), "--output", str(output)])
     assert rc == 0
 
-    # Ground truth: which rounds match per game?
-    matching_by_game: dict[str, set[int]] = {}
-    for path in sorted(_SAMPLES.glob("*.tch")):
-        game = parse_tch(path.read_bytes().decode("utf-8"), game_id=path.stem)
-        v = validate_game(game)
-        matching_by_game[path.stem] = {r.round_index for r in v.rounds if r.matches}
-
     # Games with ≥1 failing round → in known_bad_games.txt; games whose every
     # round matches → not in known_bad_games.txt.
-    all_rounds_by_game = {
-        path.stem: {r.round_index for r in validate_game(parse_tch(path.read_bytes().decode("utf-8"), game_id=path.stem)).rounds}
-        for path in sorted(_SAMPLES.glob("*.tch"))
-    }
-    expected_known_bad = {g for g in matching_by_game if matching_by_game[g] != all_rounds_by_game[g]}
+    expected_known_bad = {p.stem for p in sorted(_SAMPLES.glob("*.tch")) if _frozen_failures(p.stem)}
     known_bad = (output / "known_bad_games.txt").read_text().split()
     assert set(known_bad) == expected_known_bad
 
@@ -359,7 +338,16 @@ def test_only_matching_rounds_contribute_records_and_failed_games_logged(tmp_pat
             table.column("game_id").to_pylist(),
             table.column("round_id").to_pylist(),
         ):
-            assert round_id in matching_by_game[game_id], (
+            assert round_id not in _frozen_failures(str(game_id)), (
                 f"{shard.name}: round {round_id} of game {game_id} "
                 "should have been excluded (Ergebnis mismatch)"
             )
+
+
+# Rounds of each sample game the retired Python replay refused, frozen before it was
+# deleted (ADR-0050 phase 6): both sample games replay in full.
+_FROZEN_FAILURES = {"2417500": set(), "2417501": set()}
+
+
+def _frozen_failures(stem: str) -> set[int]:
+    return _FROZEN_FAILURES[stem]

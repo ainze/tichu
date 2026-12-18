@@ -1,7 +1,7 @@
 r"""`materialise_bc` CLI.
 
 One-shot pre-featurisation pass: drives `ParallelParquetBCDataset` to
-stream BCExamples through the engine replay, then writes the per-type
+stream BCExamples through the Rust replay, then writes the per-type
 memmap bundle (`MemmapBCDataset`-readable) to disk. Replaces the
 ~75%-of-CPU `replay_round` cost at training time with a
 ~1.0 GB/s sequential memmap read.
@@ -83,10 +83,9 @@ def main(argv: list[str] | None = None) -> int:
                         "them, so wish/dragon rows are unaffected. This is a "
                         "MATERIALISE-time drop - the rows cannot be recovered "
                         "without re-materialising.")
-    p.add_argument("--engine", choices=("python", "rust"), default="python",
-                   help="Which engine replays the games (ADR-0050 phase 5). rust "
-                        "gives the same rows, about 10x faster; needs a current "
-                        "build of the tichu_rs module (scripts/build_rust.py).")
+    p.add_argument("--engine", choices=("rust",), default="rust",
+                   help="The Rust engine replays the games (ADR-0050); needs a "
+                        "current build of the tichu_rs module (scripts/build_rust.py).")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 

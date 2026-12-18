@@ -7,7 +7,6 @@ from pathlib import Path
 from tichu_training.bc.call_materialised import MemmapCallDataset
 from tichu_training.bc.materialised import MemmapBCDataset
 from tichu_training.bc.schupfen_materialised import MemmapSchupfenDataset
-from tichu_training.belief.belief_materialised import MemmapBeliefDataset
 from tichu_training.cli.parse_bsw import main
 
 
@@ -47,30 +46,13 @@ def test_bundle_out_dir_writes_all_task_bundles_in_one_pass(tmp_path):
     grand_example = next(iter(grand))
     assert int(grand_example.game_id) in sample_ids
 
-    # Belief is gated OUT of `all` (ADR-0021) — no belief bundle by default.
     assert not (bundle_root / "belief").exists()
 
 
-def test_belief_is_materialised_only_when_named_explicitly(tmp_path):
-    parquet_out = tmp_path / "parquet"
-    bundle_root = tmp_path / "bundles"
-    rc = main([
-        "--input", str(_SAMPLES),
-        "--output", str(parquet_out),
-        "--bundle-out-dir", str(bundle_root),
-        "--bundle-tasks", "belief",
-    ])
-    assert rc == 0
-    belief = MemmapBeliefDataset(bundle_root / "belief")
-    assert len(belief) > 0
-    sample_ids = {int(p.stem) for p in _SAMPLES.glob("*.tch")}
-    ex = next(iter(belief))
-    assert ex.labels.shape == (3, 56)
-    assert ex.mask.shape == (3, 56)
-    assert ex.game_id in sample_ids
-    assert 0 <= ex.cards_played <= 56
-    # belief-only run writes no other task bundle
-    assert not (bundle_root / "bc").exists()
+def test_belief_is_not_a_bundle_task(tmp_path):
+    # The belief bundle went with the Python replay (ADR-0050 phase 6).
+    assert main(["--input", str(_SAMPLES), "--output", str(tmp_path / "p"),
+                 "--bundle-out-dir", str(tmp_path / "b"), "--bundle-tasks", "belief"]) == 2
 
 
 def test_bundle_tasks_subset_writes_only_selected(tmp_path):

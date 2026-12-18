@@ -1,4 +1,5 @@
-//! Replay Rounds recorded by `parity/trace.py` and compare everything derived.
+//! Replay Rounds recorded by the retired `parity/trace.py` (tag `pre-phase-6`) and
+//! compare everything derived.
 //!
 //!     trace_check t.bin [more.bin ...]
 use tichu_core::trace::{check, Report};

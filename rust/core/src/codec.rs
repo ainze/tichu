@@ -1,6 +1,6 @@
-//! The 14-byte action format and state checksum input shared with
-//! `rust/parity/trace.py`: how the two engines name the same move and compare
-//! the same position.
+//! The 14-byte action format and state checksum input, shared with the retired
+//! Python engine's `rust/parity/trace.py` (tag `pre-phase-6`): how the frozen
+//! fixtures name a move and compare a position.
 use crate::cards::*;
 use crate::engine::*;
 

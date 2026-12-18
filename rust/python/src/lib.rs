@@ -16,7 +16,7 @@ use tichu_core::features::{featurize, FEATURES, FEATURIZER_VERSION};
 use tichu_core::net::SparseInput;
 
 /// One Round, for tests and tools. Actions are the 14-byte format of
-/// `rust/parity/trace.py` (`trace.encode`).
+/// the 14-byte format of `codec.rs`.
 #[pyclass(module = "tichu_rs", skip_from_py_object)]
 #[derive(Clone)]
 struct Round {

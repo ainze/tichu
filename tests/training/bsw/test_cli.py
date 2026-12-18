@@ -34,7 +34,6 @@ def test_cli_runs_end_to_end_on_samples(tmp_path):
 
 def test_cli_subset_flag_limits_inputs(tmp_path):
     from tichu_training.bsw.parser import parse_tch
-    from tichu_training.bsw.validate import validate_game
 
     output = tmp_path / "out"
     rc = main([
@@ -47,7 +46,9 @@ def test_cli_subset_flag_limits_inputs(tmp_path):
     # Per-round filtering (ADR-0009): one game × matching_rounds × 4 schupfen.
     first_sample = sorted(_SAMPLES.glob("*.tch"))[0]
     game = parse_tch(first_sample.read_bytes().decode("utf-8"), game_id=first_sample.stem)
-    matching_rounds = sum(1 for r in validate_game(game).rounds if r.matches)
+    # Frozen from the retired Python replay (ADR-0050 phase 6): all 10 Rounds match.
+    assert (first_sample.stem, len(game.rounds)) == ("2417500", 10)
+    matching_rounds = 10
     assert pass_card.num_rows == matching_rounds * 4
 
 
