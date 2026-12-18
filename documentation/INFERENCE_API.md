@@ -108,7 +108,7 @@ Response `200`:
 - `action` is described in §4.
 - `action_index` is always `null`.
 - `fallback_used: true` means the model failed on this request, and the rule bot answered instead (§6).
-- `search` is `null` when nothing was searched. For a searched Grandmaster play it is `"kept"` (the search agreed with Master), `"changed"` (it found a better move), `"timeout"` or `"error"` (both serve Master's move).
+- `search` is `null` when nothing was searched. For a searched Grandmaster play it is `"kept"` (the search agreed with Master), `"changed"` (it found a better move), `"timeout"` or `"error"` (both serve Master's move). A state whose card counts do not add up, such as one without `played_cards_by_player`, cannot be searched and always gives `"error"`.
 - `model_id` names what answered, as in `agent_models` on `/health`.
 
 The service works out the decision from the state you send (§5):
