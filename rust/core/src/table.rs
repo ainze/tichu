@@ -25,6 +25,9 @@ pub struct Ask {
     pub round: usize,
     pub net: Net,
     pub agent: u8,
+    /// The seat deciding, and whether it is asked in a Bomb Window.
+    pub seat: u8,
+    pub window: bool,
     /// The Feature Vector and, for a Play, the legal moves after it.
     pub input: SparseInput,
 }
@@ -134,7 +137,7 @@ impl TableRound {
                     let game = Game { hands: self.prefixes, public, received: [[crate::cards::NO_CARD; 3]; 4] };
                     let mut input = SparseInput::default();
                     featurize(&game.view(seat), seat, &mut input);
-                    return Some(Ask { round: index, net: Net::Grand, agent: self.agents[seat as usize], input });
+                    return Some(Ask { round: index, net: Net::Grand, agent: self.agents[seat as usize], seat, window: false, input });
                 }
                 Stage::Play => {
                     let round = self.round.as_mut().unwrap();
@@ -142,13 +145,13 @@ impl TableRound {
                         self.apply(action);
                         continue;
                     }
-                    let (actor, _) = round.next_actor();
+                    let (actor, window) = round.next_actor();
                     let v = round.game.view(actor);
                     let agent = self.agents[actor as usize];
                     if let Pending::Schupfen(_) = v.public.pending {
                         let mut input = SparseInput::default();
                         featurize(&v, v.seat, &mut input);
-                        return Some(Ask { round: index, net: Net::Schupfen, agent, input });
+                        return Some(Ask { round: index, net: Net::Schupfen, agent, seat: actor, window, input });
                     }
                     match self.question.ask(&v) {
                         Some(Some(action)) => {
@@ -159,7 +162,7 @@ impl TableRound {
                         Some(None) => panic!("seat {actor} has no legal move"),
                         None => {
                             let input = std::mem::take(&mut self.question.input);
-                            return Some(Ask { round: index, net: Net::Policy, agent, input });
+                            return Some(Ask { round: index, net: Net::Policy, agent, seat: actor, window, input });
                         }
                     }
                 }
@@ -171,14 +174,14 @@ impl TableRound {
     /// non-Pass Play, else play it.
     fn choose(&mut self, index: usize, action: Action) -> Option<Ask> {
         let round = self.round.as_ref().unwrap();
-        let (actor, _) = round.next_actor();
+        let (actor, window) = round.next_actor();
         if round.game.public.pending == Pending::None && action != Action::Pass && self.asked >> actor & 1 == 0 {
             self.asked |= 1 << actor;
             self.chosen = Some(action);
             let v = round.game.view(actor);
             let mut input = SparseInput::default();
             featurize(&v, v.public.current, &mut input);
-            return Some(Ask { round: index, net: Net::Tichu, agent: self.agents[actor as usize], input });
+            return Some(Ask { round: index, net: Net::Tichu, agent: self.agents[actor as usize], seat: actor, window, input });
         }
         self.apply(action);
         None
@@ -232,6 +235,73 @@ impl TableRound {
             _ => panic!("an answer from the {net:?} net that this Round did not ask for"),
         }
         self.advance(index)
+    }
+
+    /// The answer to the last `Ask` as a choice made outside (a sampled index):
+    /// for the policy the action-space index of its head (play: Intent index,
+    /// wish: 0 = none or 1..13 for ranks 2..14, Dragon: 0 = left, 1 = right
+    /// opponent of the winner), for Schupfen the three card slots (next,
+    /// partner, previous), for a Call 1 or 0. Err when the choice is not legal.
+    pub fn answer_choice(&mut self, index: usize, net: Net, choice: &[i64]) -> Result<Option<Ask>, String> {
+        let pick = |n: usize, at: Option<usize>| -> Result<Vec<f32>, String> {
+            let at = at.ok_or("not a legal choice")?;
+            let mut l = vec![f32::NEG_INFINITY; n];
+            l[at] = 0.0;
+            Ok(l)
+        };
+        match net {
+            Net::Grand | Net::Tichu => {
+                let c = *choice.first().ok_or("one value")?;
+                if c != 0 && c != 1 {
+                    return Err("a Call is 0 or 1".into());
+                }
+                Ok(self.answer(index, net, &[0.0, if c == 1 { 1.0 } else { -1.0 }]))
+            }
+            Net::Schupfen => {
+                let round = self.round.as_ref().ok_or("no Round yet")?;
+                let (actor, _) = round.next_actor();
+                let hand = round.game.hands[actor as usize];
+                if choice.len() != 3 {
+                    return Err("three card slots".into());
+                }
+                let cards: Vec<u8> = choice.iter().map(|c| *c as u8).collect();
+                if choice.iter().any(|c| !(0..56).contains(c) || hand >> c & 1 == 0)
+                    || cards[0] == cards[1] || cards[1] == cards[2] || cards[0] == cards[2]
+                {
+                    return Err("three different cards of the hand".into());
+                }
+                let mut l = vec![-1.0f32; 168];
+                for (slot, c) in cards.iter().enumerate() {
+                    l[slot * 56 + *c as usize] = 1.0;
+                }
+                Ok(self.answer(index, net, &l))
+            }
+            Net::Policy => {
+                let c = *choice.first().ok_or("one value")?;
+                let wanted = self.question.wanted();
+                let at = match self.question.head() {
+                    Head::Play => wanted.binary_search(&(c as u16)).ok().filter(|_| c >= 0),
+                    _ => (c >= 0 && (c as usize) < wanted.len()).then_some(c as usize),
+                };
+                let l = pick(wanted.len(), at)?;
+                // `answer` gathers from a full row; pass one built to gather to `l`.
+                let mut row = vec![f32::NEG_INFINITY; *wanted.iter().max().unwrap_or(&0) as usize + 1];
+                for (k, w) in wanted.iter().enumerate() {
+                    row[*w as usize] = l[k];
+                }
+                Ok(self.answer(index, net, &row))
+            }
+        }
+    }
+
+    /// Every seat's cards now; during the Grand Tichu Calls, the first 8 cards.
+    pub fn hands_now(&self) -> [Cards; 4] {
+        self.round.as_ref().map_or(self.prefixes, |r| r.game.hands)
+    }
+
+    /// The options of the pending policy Decision (see `Question::wanted`).
+    pub fn policy_options(&self) -> &[u16] {
+        self.question.wanted()
     }
 
     /// The head the policy answer must come from.

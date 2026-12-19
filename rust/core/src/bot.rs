@@ -169,6 +169,12 @@ impl Question {
         self.head.expect("asked")
     }
 
+    /// The options' indices in the head's output: sorted Intent indices for a
+    /// play (the Pass last), 0..n for the Wish and the Dragon.
+    pub fn wanted(&self) -> &[u16] {
+        &self.wanted
+    }
+
     /// The logits of this Decision out of a head's full output row.
     pub fn gather(&self, row: &[f32]) -> Vec<f32> {
         self.wanted.iter().map(|i| row[*i as usize]).collect()
