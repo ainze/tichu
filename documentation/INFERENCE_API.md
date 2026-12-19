@@ -18,7 +18,7 @@ Settings are environment variables:
 | `TICHU_MODEL_ID` | unset | Name of the served export, reported in answers. |
 | `TICHU_SEARCH_WORKERS` | one per core | Searches at once. |
 | `TICHU_SEARCH_TIME_LIMIT` | `10` | Seconds, waiting for a worker included, before Grandmaster plays Master's move. |
-| `TICHU_REQUIRE_V7`, `TICHU_REQUIRE_V8` | off | `1` turns strict input on (§3.4). |
+| `TICHU_REQUIRE_V7`, `TICHU_REQUIRE_V8` | off (the image sets `1`) | `1` turns strict input on (§3.4). |
 | `PORT` | `8000` | |
 
 ---
@@ -83,8 +83,8 @@ Every response carries an `X-Process-Time-Ms` header. Every error is a `400` wit
     "master": "cotrain_v8_rulesfix_iter37376",
     "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges"
   },
-  "requires_v7": false,
-  "requires_v8": false,
+  "requires_v7": true,
+  "requires_v8": true,
   "ranges": true
 }
 ```
@@ -277,12 +277,12 @@ Every array is indexed by absolute seat, except `card_play_order`, which is inde
 
 ### 3.4 Strict input
 
-Strict input is **off by default**, and the image does not turn it on. Set `TICHU_REQUIRE_V7=1` and `TICHU_REQUIRE_V8=1` to turn it on; `/health` reports both as `requires_v7` and `requires_v8`.
+**The image turns strict input on** with `TICHU_REQUIRE_V7=1` and `TICHU_REQUIRE_V8=1`. A binary started without them is lenient. `/health` reports both as `requires_v7` and `requires_v8`.
 
 - **`require_v7`.** A 400 if `public.rich_history` is missing, or any of `round_points_by_player`, `played_cards_by_player`, `declined_top_by_player`, `lead_summary_by_player`, `pass_stats_by_player` is missing.
-- **`require_v8`.** A 400 if `schupfen_received` is populated (that is, after the exchange) but `schupfen_given` is missing or has a `null`. Before the exchange (Grand Tichu, Schupfen) both are legitimately all-`null`, and nothing is rejected.
+- **`require_v8`.** A 400 if `schupfen_received` or `schupfen_given` is missing, or if `schupfen_received` is populated (that is, after the exchange) but `schupfen_given` has a `null`. Before the exchange (Grand Tichu, Schupfen) both are legitimately all-`null`, and nothing is rejected.
 
-With strict mode off, a missing field decodes to zeros, and the model plays on inputs it never saw in training **without any error**. Send every field, or turn strict mode on.
+With strict mode off, a missing field decodes to zeros, and the model plays on inputs it never saw in training **without any error**. Send every field.
 
 ### 3.5 `pending_decision` (one of three)
 
@@ -416,7 +416,7 @@ The reference implementation is `Round` with `final_pass_window` and `bomb_windo
 
 ## 7. Worked examples
 
-The `public` blocks below omit the v6/v7 fields for brevity. A real request must include them all (§3.4).
+The `public` blocks below omit the v6/v7 fields for brevity. A real request must include them all: run as they are, the service image answers 400 (§3.4).
 
 ### 7.1 Ask `master` for a play
 
