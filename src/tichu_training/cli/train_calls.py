@@ -14,7 +14,6 @@ import yaml
 from tichu_training.bc.call_materialised import MemmapCallDataset
 from tichu_training.bc.call_model import GrandTichuCallNetwork, TichuCallNetwork
 from tichu_training.bc.call_training import (
-    ParquetCallDataset,
     SyntheticCallDataset,
     evaluate_call_examples,
     split_examples_by_game,
@@ -34,7 +33,7 @@ _NETWORKS = {
     "tichu": TichuCallNetwork,
 }
 
-# CLI tag → ParquetCallDataset call_type. The CLI uses short tags
+# CLI tag → the call bundle's call_type. The CLI uses short tags
 # ("grand", "tichu") for filenames; the dataset uses the canonical
 # Decision names from GLOSSARY.md.
 _TAG_TO_CALL_TYPE: dict[str, str] = {
@@ -217,12 +216,10 @@ def _append_val_row(path: Path, epoch: int, metrics: dict) -> None:
 
 
 def _build_dataset(config, call_type: str):
-    """Construct the per-tag dataset. Synthetic returns a list; parquet and
-    memmap return a re-iterable dataset (or a materialised list if
-    `materialize: true` is set).
+    """Construct the per-tag dataset. Synthetic returns a list; memmap returns a
+    re-iterable dataset.
 
-    The memmap path reads the packed calls bundle (ADR-0020) instead of
-    re-replaying the archive. The bundle's type keys carry a `call_` prefix
+    The memmap path reads the packed calls bundle (ADR-0020). The bundle's type keys carry a `call_` prefix
     (`CALL_TYPE_ORDER`) while `call_type` here is the bare Decision name, so we
     map `<call_type>` → `call_<call_type>`."""
     name = config["dataset"]
@@ -230,9 +227,9 @@ def _build_dataset(config, call_type: str):
     if name == "synthetic":
         return list(SyntheticCallDataset(**kwargs))
     if name == "parquet":
-        materialize = bool(kwargs.pop("materialize", False))
-        ds = ParquetCallDataset(call_type=call_type, **kwargs)
-        return list(ds) if materialize else ds
+        raise ValueError("dataset: parquet replayed games with the Python engine, removed "
+                         "in phase 6 of ADR-0050; build the calls bundle with parse_bsw "
+                         "--bundle-tasks calls and use dataset: memmap")
     if name == "memmap":
         # Never materialise — the trainer streams via iter_batches, so
         # `materialize` (if present) is dropped and the re-iterable dataset is
@@ -246,7 +243,7 @@ def _build_dataset(config, call_type: str):
 
 def _peek_feature_dim(examples) -> int:
     """Get the feature dimension without consuming a streaming dataset.
-    Materialised lists are peeked at index 0; ParquetCallDataset reports
+    Materialised lists are peeked at index 0; a streaming dataset reports
     the featurizer's output dim via `FEATURIZER_OUTPUT_DIM`."""
     if isinstance(examples, list):
         return int(examples[0].features.shape[0])

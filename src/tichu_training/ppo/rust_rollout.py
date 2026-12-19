@@ -1,26 +1,25 @@
 """The co-train rollout with the Rust engine playing the Rounds (ADR-0050 phase 4).
 
-`collect_rollout_rust` returns what `rollout.collect_rollout` returns: one
-`Trajectory` per learner-team seat per Round, the same steps with the same
-fields, sampled from the same nets with the same samplers. Rust (`tichu_rs.Table`)
+`collect_rollout_rust` returns one `Trajectory` per learner-team seat per Round.
+Rust (`tichu_rs.Table`)
 plays every Round and hands out the Decisions that need a net, grouped by net and
 team; this module forwards each group once, samples, records the learner's steps
 and answers with the sampled choices. Forced Play Decisions are played without a
-step, as `skip_forced_play=True` does.
+step.
 
-The two differ only in the order random numbers are drawn and in which of several
-equal-cost cards a sampled Intent is played with, so runs are statistically
-equivalent, not identical.
+It replaced the Python engine's rollout (ADR-0050 phase 4), which differed only in
+the order random numbers are drawn and in which of several equal-cost cards a
+sampled Intent is played with.
 """
 from __future__ import annotations
 
 import numpy as np
 import torch
 
-from tichu_engine.card_slots import card_slot
+from tichu_training.cards.slots import card_slot
 from tichu_training.ppo.cotrain import sample_schupfen
 from tichu_training.ppo.policy import trunk_play_masks
-from tichu_training.ppo.rollout import Trajectory, TrajectoryStep
+from tichu_training.ppo.trajectory import Trajectory, TrajectoryStep
 from tichu_training.bc.heads import forward_play_model
 
 _HEADS = {0: "play", 1: "wish", 2: "dragon"}
@@ -41,19 +40,12 @@ def _slots(bits: np.ndarray) -> np.ndarray:
 
 
 def _critic_input(features: torch.Tensor, hands: np.ndarray, seats: np.ndarray) -> torch.Tensor:
-    """`featurize_perfect_info`: the Feature Vector, then the next / partner /
+    """The Perfect-Info Critic's input: the Feature Vector, then the next / partner /
     previous seats' true hands on a (3, 56) grid."""
     rel = (seats[:, None] + np.arange(1, 4)[None, :]) % 4
     opp = np.take_along_axis(hands, rel.astype(np.int64), axis=1)
     grid = _slots(opp).reshape(len(seats), -1)
     return torch.cat([features, torch.from_numpy(grid)], dim=1)
-
-
-def supports(policy) -> bool:
-    """Whether `policy` decides every Decision itself (the Rust rollout has no
-    frozen seat agents to fall back on)."""
-    return all(getattr(policy, m, None) is not None for m in (
-        "act_schupfen_batch", "act_call_batch", "act_wish_batch", "act_dragon_batch"))
 
 
 class _Nets:
@@ -156,25 +148,22 @@ def _decide(nets: _Nets, g: dict):
 def collect_rollout_rust(positions, policy, *, opponent_policy=None, learner_team: int = 0,
                          skip_forced_play: bool = True, keep_table: list | None = None
                          ) -> list[Trajectory]:
-    """`rollout.collect_rollout` on the Rust engine; see the module docstring.
-    `keep_table` (a list) receives the played Table, for checks of its logs."""
+    """Play `positions` with `policy` on the learner team and `opponent_policy`
+    (default: `policy`) on the other; see the module docstring. `keep_table` (a
+    list) receives the played Table, for checks of its logs."""
     import tichu_rust
 
     if not skip_forced_play:
         raise ValueError("the Rust rollout always skips forced Play Decisions")
     opponent_policy = policy if opponent_policy is None else opponent_policy
-    for p in (policy, opponent_policy):
-        if not supports(p):
-            raise ValueError("the Rust rollout needs a policy with every head "
-                             "(cotrain_wish and cotrain_dragon on)")
     rs = tichu_rust.load()
     nets = (_Nets(policy), _Nets(opponent_policy))
     hands, prefixes, scores, agents = [], [], [], []
     seating = tuple(0 if s % 2 == learner_team else 1 for s in range(4))
     for pos in positions:
-        hands.append([_bits(h) for h in pos.state.hands])
+        hands.append([_bits(h) for h in pos.hands])
         prefixes.append([_bits(h) for h in pos.grand_prefixes])
-        scores.append(tuple(pos.state.public.scores))
+        scores.append(tuple(pos.scores))
         agents.append(seating)
     table = rs.Table(hands, prefixes, scores, agents)
     learner_seats = [s for s in range(4) if s % 2 == learner_team]
@@ -202,14 +191,28 @@ def collect_rollout_rust(positions, policy, *, opponent_policy=None, learner_tea
     return result
 
 
-class RustRollout:
-    """`rollout_parallel.ParallelRollout`'s interface with the Rust engine in this
-    process (config `rollout_engine: rust`): the nets live on `device`, each
-    `collect` loads the saved weights and plays every position in one Table. It
-    has no worker pool (`pool` is None), so a gate that shared the rollout pool
-    plays on its own or through `greedy_engine: rust`."""
+def save_rollout_weights(path: str, models: dict, critic) -> None:
+    """Write the current learner weights (four nets + shared critic) that
+    `RustRollout.collect` loads each iteration.
 
-    pool = None
+    The file is stamped with this run's featurizer version (ADR-0046 point 9):
+    the same format is every league / gate opponent file, and those are checked
+    against the run's version at load (`opponent_files.load_opponent_weights`)."""
+    from tichu_training.featurizer import FEATURIZER_VERSION
+    from tichu_training.ppo.opponent_files import STAMP_KEY
+
+    torch.save(
+        {"models": {k: m.state_dict() for k, m in models.items()},
+         "critic": critic.state_dict(),
+         STAMP_KEY: FEATURIZER_VERSION},
+        path,
+    )
+
+
+class RustRollout:
+    """The co-train's collector: the nets live on `device`, each `collect` loads
+    the saved weights (`save_rollout_weights`) and plays every position in one
+    Table."""
 
     def __init__(self, arch_cfg: dict, *, critic_hidden: int, critic_depth: int = 1,
                  skill_decile: int, perfect_info: bool, train_wish: bool = False,
@@ -221,7 +224,7 @@ class RustRollout:
         from tichu_training.perfect_info import PERFECT_INFO_DIM
 
         if not (train_wish and train_dragon and skip_forced_play):
-            raise ValueError("rollout_engine: rust needs cotrain_wish, cotrain_dragon and "
+            raise ValueError("the Rust rollout needs cotrain_wish, cotrain_dragon and "
                              "skip_forced_play on")
         self._arch_cfg, self._device = arch_cfg, str(device)
         self._skill, self._perfect_info = int(skill_decile), bool(perfect_info)
@@ -249,8 +252,7 @@ class RustRollout:
         return BatchedCoTrainPolicy(
             wrap(models["play"]), wrap(models["schupfen"]), wrap(models["tichu"]),
             wrap(models["grand"]), wrap(critic), skill_decile=self._skill,
-            perfect_info=self._perfect_info, generator=torch.Generator().manual_seed(int(seed)),
-            train_wish=True, train_dragon=True), critic
+            perfect_info=self._perfect_info, generator=torch.Generator().manual_seed(int(seed))), critic
 
     def collect(self, positions, weights_path: str, *, learner_team: int, base_seed: int,
                 opp_weights_path: str | None = None):

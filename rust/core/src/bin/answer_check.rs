@@ -1,4 +1,5 @@
-//! Compare Rust's answers with those recorded by `parity/answers.py`.
+//! Compare Rust's answers with those recorded by the retired `parity/answers.py`
+//! (tag `pre-phase-6`, ADR-0050 phase 6).
 use serde_json::Value;
 use std::collections::BTreeMap;
 use tichu_core::bot::Nets;

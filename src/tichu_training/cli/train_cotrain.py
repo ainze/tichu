@@ -11,8 +11,9 @@ atomically every iteration, so a Ctrl-C at any moment continues losslessly.
     #   Ctrl-C any time -> re-run the same command to resume
     #   --restart -> ignore the bundle, start fresh
 
-Heavy strength reads (the seat-swap Tournament) are NOT run in-loop (OOM safety,
-ADR-0034) — use the separate `check_cotrain` command on a serving snapshot.
+The Rust engine plays the rollout and the greedy promotion gate (ADR-0050).
+Ship reads run outside the loop: export a snapshot and play it with
+`scripts/rust_match.py`.
 """
 
 import argparse
@@ -48,7 +49,9 @@ from tichu_training.ppo.cotrain_resume import (
 )
 from tichu_training.ppo.train import AdaptiveKLController
 from tichu_training.ppo.update import value_loss
-from tichu_training.ppo.rollout import collect_rollout
+from tichu_training.ppo.rust_rollout import (
+    RustRollout, collect_rollout_rust, save_rollout_weights,
+)
 
 _NET_TYPES = ("play", "schupfen", "tichu", "grand")
 _BUNDLE_NAME = "train_state.bin"
@@ -213,10 +216,8 @@ def resolve_gate_opponents(extra, *, base_cycle, greedy: bool) -> GateOpponents:
     reads margins off the rollout, so such a stream would never fill its window —
     silently forever under observe-only, and as a hard deadlock under require.
 
-    `featurizer` (default: this run's version) declares a PRE-v8 gate opponent
-    (`featurizer: v7`, ADR-0046 point 9). It plays through its frozen featurizer
-    in the greedy gate only; the batched rollout policies call the live
-    featurizer, so such an entry must say `rollout: false`.
+    `featurizer` (default: this run's version) names the generation the
+    opponent was trained on (ADR-0046 point 9); only this run's can play.
     """
     from tichu_training.featurizer_versions import is_live
     from tichu_training.ppo.opponent_files import declared_featurizer
@@ -349,8 +350,8 @@ def _critic_warmup(bc_policy, critic, sample_positions, *, iters, epochs, lr,
     (ADR-0034, mirroring ADR-0029 §value but over the full call/schupfen/play stack)."""
     opt = torch.optim.Adam(critic.parameters(), lr=lr)
     for it in range(iters):
-        trajs = collect_rollout(sample_positions(it), bc_policy, opponent_policy=bc_policy,
-                                learner_team=learner_team)
+        trajs = collect_rollout_rust(sample_positions(it), bc_policy, opponent_policy=bc_policy,
+                                     learner_team=learner_team)
         batch = build_cotrain_batch(trajs, skill_decile=skill_decile, gamma=gamma, lam=lam)
         last = 0.0
         for _ in range(epochs):
@@ -377,40 +378,36 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         if progress:
             print(f"  update_device={update_device} requested but CUDA unavailable -> CPU", flush=True)
         update_device = "cpu"
-    rollout_workers = int(config.get("rollout_workers", 1))
-    # rollout_device: the pool workers run their nets on this device (shared GPU)
-    # behind CPU-tensor wrappers — 512-game rollout 4.4 s -> 2.6 s on 10 workers
-    # (docs/notes/2026-12-10-rust-cotrain-profile.md). Pool path only; vine needs cpu.
-    # Default: cuda (falls back to cpu without CUDA), cpu when vine is on.
+    # rollout_device: the Rust rollout runs its nets on this device. Default: cuda
+    # (falls back to cpu without CUDA).
     from tichu_training.ppo.on_device import resolve_device
-    _vine_on = bool(config.get("vine", {}).get("enabled", False))
-    rollout_device = resolve_device(config.get("rollout_device",
-                                               "cpu" if _vine_on else "cuda"))
-    # Opt-in opponent league (default off = pure self-play). Parallel-only: opponents
-    # run in rollout workers that load frozen weight files (ADR-0034 league lever).
+    if config.get("vine", {}).get("enabled", False) or config.get("vine", {}).get("reference"):
+        raise ValueError("vine play advantages were removed in phase 6 of ADR-0050 "
+                         "(the code is under the git tag pre-phase-6)")
+    # The Python engine's rollout and gate went in phase 6 of ADR-0050: a config
+    # that still names it fails here rather than silently changing engine.
+    for key, value in (("rollout_engine", config.get("rollout_engine", "rust")),
+                       ("promotion_gate.greedy_engine",
+                        config.get("promotion_gate", {}).get("greedy_engine", "rust"))):
+        if str(value) != "rust":
+            raise ValueError(f"{key} must be rust (the Python engine was removed in "
+                             f"phase 6 of ADR-0050), got {value!r}")
+    rollout_device = resolve_device(config.get("rollout_device", "cuda"))
+    # Opt-in opponent league (default off = pure self-play): opponents are frozen
+    # weight files the rollout loads (ADR-0034 league lever).
     league_cfg = config.get("league", {})
     league_enabled = bool(league_cfg.get("enabled", False))
-    if league_enabled and rollout_workers <= 1:
-        if progress:
-            print("  league requires rollout_workers>1 -> disabled (pure self-play)", flush=True)
-        league_enabled = False
-    # Wish co-training is opt-in (ADR-0034 addendum). OFF -> the wish stays on the
-    # frozen inline seat agent and training is byte-identical to before (no wish data,
-    # so the wish controller/coef/log-columns stay inert). The wish head rides the
-    # play net's trunk either way.
-    cotrain_wish = bool(config.get("cotrain_wish", False))
-    # Dragon-give co-training is opt-in the same way: OFF leaves the give on the
-    # frozen inline RuleAgent (byte-identical to before). The 2-way
-    # `dragon_assignment` head rides the play net's trunk, like the wish.
-    cotrain_dragon = bool(config.get("cotrain_dragon", False))
+    # The Rust rollout co-trains the wish and the Dragon give (their heads ride the
+    # play net's trunk) and skips Forced Play Decisions; the switches are kept so a
+    # config that turns one off fails instead of training something else.
+    cotrain_wish = bool(config.get("cotrain_wish", True))
+    cotrain_dragon = bool(config.get("cotrain_dragon", True))
     decision_types = (_NET_TYPES + (("wish",) if cotrain_wish else ())
                       + (("dragon",) if cotrain_dragon else ()))
     log_fields = ["iter", "wall_s", "loss", "value_loss"] + [
         f"{dt}_{k}" for dt in decision_types
         for k in ("policy_loss", "kl", "entropy", "kl_coef")
     ]
-    if bool(config.get("vine", {}).get("enabled", False)):
-        log_fields.append("vine_rows")
     gamma = float(ppo.get("gamma", 1.0))
     lam = float(ppo.get("lam", 0.95))
     pool_seed = int(ppo.get("pool_seed", 0))
@@ -462,6 +459,9 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     # lam<1, credit assignment), so a run that must reproduce pre-2026-08-01
     # numbers has to set this false explicitly.
     skip_forced_play = bool(ppo.get("skip_forced_play", True))
+    if not (cotrain_wish and cotrain_dragon and skip_forced_play):
+        raise ValueError("the Rust rollout needs cotrain_wish, cotrain_dragon and "
+                         "ppo.skip_forced_play on")
 
     def _sample_positions(iteration: int):
         return generate_full_position_pool(
@@ -491,7 +491,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         import random as _random
 
         from tichu_training.ppo.cotrain_league import CoTrainLeague
-        from tichu_training.ppo.rollout_parallel import save_rollout_weights as _save_weights
         league_dir = run_dir / "league"
         league_dir.mkdir(parents=True, exist_ok=True)
         league_rng = _random.Random(pool_seed)
@@ -501,7 +500,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         else:
             base_path = str(league_dir / "base_bc.pt")
             if not Path(base_path).exists():
-                _save_weights(base_path, bc_models, critic)  # frozen-BC base opponent
+                save_rollout_weights(base_path, bc_models, critic)  # frozen-BC base opponent
             league = CoTrainLeague(
                 league_dir, base_path,
                 max_snapshots=int(league_cfg.get("max_snapshots", 3)), rng=league_rng)
@@ -525,169 +524,137 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     reanchor_nets: tuple = ()  # nets whose KL anchor follows a promotion
     gate_cfg = config.get("promotion_gate", {})
     if bool(gate_cfg.get("enabled", False)):
-        if rollout_workers <= 1:
-            if progress:
-                print("  promotion_gate requires rollout_workers>1 -> disabled", flush=True)
-        else:
-            # reanchor_on_promote: on a validated promotion, also move the PLAY KL
-            # anchor onto the new champion (= current net), so the learner can leave
-            # the BC ball and keep improving. Without it the gate ratchets only the
-            # OPPONENT and the learner stays capped at 0.02 from the ORIGINAL BC — it
-            # stalls at the in-ball optimum. With it, the gate is a VALIDATED escape:
-            # the anchor advances only on a CI-confirmed win (vs the ungated
-            # reanchor_play_every trail, which moved blindly and regressed).
-            reanchor_on_promote = bool(gate_cfg.get("reanchor_on_promote", False))
-            # reanchor_nets: WHICH anchors follow a promotion. Default ("play",) is
-            # the historical behaviour: schupfen / tichu / grand stay anchored to
-            # their BC for the whole run. Listing them lets each one travel by
-            # gate-proven steps too. The wish head sits on the play net, so its
-            # anchor already moves with "play" and it is not a name here.
-            if "reanchor_nets" in gate_cfg and not reanchor_on_promote:
-                raise ValueError("promotion_gate.reanchor_nets needs reanchor_on_promote: true")
-            if reanchor_on_promote:
-                reanchor_nets = tuple(gate_cfg.get("reanchor_nets", ("play",)))
-                unknown = [n for n in reanchor_nets if n not in _NET_TYPES]
-                if unknown or not reanchor_nets:
-                    raise ValueError(
-                        f"promotion_gate.reanchor_nets must be a non-empty subset of "
-                        f"{list(_NET_TYPES)}, got {list(reanchor_nets)}")
-            # also_beat_bc: add the FROZEN BC as a second opponent the candidate must
-            # also beat to promote (anti-cycling). The rollout alternates champion/BC
-            # per iter; a promotion needs a CI-validated win over BOTH over their
-            # respective windows. BC is an OPPONENT here, not the KL anchor — so the
-            # policy diverges from BC freely (anchor follows the champion) but must
-            # still out-SCORE BC, rejecting champion-beating exploits that don't hold
-            # up vs the fixed human reference.
-            also_beat_bc = bool(gate_cfg.get("also_beat_bc", False))
-            # greedy: source the gate's margins from a GREEDY mini-tournament (the
-            # deployed MLAgent via run_full_tournament) instead of the SAMPLED rollout
-            # reward. The sampled margin inflates as the policy sharpens (low-entropy
-            # learner barely hurt by sampling; the BC opponent is) — an artifact that
-            # drove 201 phantom promotions while DEPLOYED strength fell (2026-06-18
-            # close). The greedy margin is exactly what check_cotrain measures, so the
-            # gate validates deployed strength. verdict/promote/reanchor are unchanged;
-            # only the margin SOURCE differs (see ppo/greedy_gate.py).
-            gate_greedy = bool(gate_cfg.get("greedy", False))
-            greedy_n_deals = int(gate_cfg.get("greedy_n_deals", 2048))
-            greedy_every = int(gate_cfg.get("greedy_every", 64))
-            greedy_workers = int(gate_cfg.get("greedy_workers", rollout_workers))
-            # Lockstep batched gate play (tichu_eval.lockstep): identical margins,
-            # one batched forward per tick instead of one per Decision.
-            greedy_lockstep = bool(gate_cfg.get("greedy_lockstep", False))
-            # Speed knobs (measured 2026-12-10, docs/notes/2026-12-10-rust-cotrain-profile.md):
-            # greedy_device runs the gate workers' nets on the GPU (same margins);
-            # greedy_observe_every plays the observe-only opponents only every N-th
-            # window (they never gate a promotion, so the ratchet is unchanged).
-            from tichu_training.ppo.on_device import resolve_device
-            greedy_device = resolve_device(gate_cfg.get("greedy_device", "cpu"))
-            greedy_observe_every = int(gate_cfg.get("greedy_observe_every", 4))
-            # greedy_shared_pool: play the gate on the rollout workers (no gate pool
-            # per opponent; with rollout_device on a GPU, no second set of CUDA
-            # contexts). Chunks = rollout_workers; greedy_workers is then unused.
-            greedy_shared_pool = bool(gate_cfg.get("greedy_shared_pool", False))
-            # greedy_engine: rust plays the gate's Rounds in the Rust engine, in this
-            # process, nets batched on greedy_rust_device (ADR-0050 phase 3). Opponents
-            # of an older featurizer generation still play through Python.
-            greedy_engine = str(gate_cfg.get("greedy_engine", "python"))
-            if greedy_engine not in ("python", "rust"):
-                raise ValueError(f"promotion_gate.greedy_engine must be python or rust, got {greedy_engine!r}")
-            greedy_rust_device = (resolve_device(gate_cfg.get("greedy_rust_device", "cuda"))
-                                  if greedy_engine == "rust" else "cpu")
-            gate_arch_cfg = _arch_cfg(config)
-            from tichu_training.ppo.promotion_gate import PromotionGate
-            from tichu_training.ppo.rollout_parallel import save_rollout_weights as _save_champion
-            champion_path = str(run_dir / "_champion.pt")
-            if not Path(champion_path).exists():
-                _save_champion(champion_path, bc_models, critic)  # champion := frozen BC
-            gate_opp_cycle = [("champion", champion_path)]
-            opponents = ["champion"]
-            if also_beat_bc:
-                bc_opp_path = str(run_dir / "_bc_opponent.pt")
-                if not Path(bc_opp_path).exists():
-                    _save_champion(bc_opp_path, bc_models, critic)  # frozen BC opponent
-                gate_opp_cycle.append(("bc", bc_opp_path))
-                opponents.append("bc")
-            # extra_opponents — see `resolve_gate_opponents` for the require /
-            # rollout semantics. Filesystem validation stays HERE (at setup, before
-            # the worker pool spins up) so a typo'd path fails immediately rather
-            # than mid-run; the resolver itself is pure policy over names and flags.
-            # The featurizer-version stamp is checked here too (ADR-0046 point 9).
-            from tichu_training.ppo.opponent_files import (
-                declared_featurizer, load_opponent_weights,
-            )
-            gate_extras = gate_cfg.get("extra_opponents", []) or []
-            resolved = resolve_gate_opponents(
-                gate_extras, base_cycle=gate_opp_cycle, greedy=gate_greedy)
-            for spec in gate_extras:
-                if not Path(str(spec["path"])).exists():
-                    raise FileNotFoundError(
-                        f"extra_opponent {str(spec['name'])!r} weights not found: "
-                        f"{spec['path']}")
-                load_opponent_weights(str(spec["path"]), declared=declared_featurizer(spec),
-                                      name=str(spec["name"]))
-            opponents = list(resolved.opponents)
-            gate_opp_cycle = resolved.opp_cycle
-            gate_eval_cycle = resolved.eval_cycle
-            gate_observe_only = list(resolved.observe_only)
-            gate_featurizer_versions = dict(resolved.featurizer_versions)
-            # A greedy window is ONE mini-tournament => 2*n_deals seat-swapped obs per
-            # opponent, filled in a single eval (so gate.ready() trips immediately after
-            # it); the sampled window instead accumulates positions_per_iter per iter.
-            window_games = (2 * greedy_n_deals if gate_greedy
-                            else int(gate_cfg.get("window_games", positions_per_iter * 8)))
-            # Seat-swap cluster bootstrap. The greedy window is 2*n_deals values with
-            # the two arrangements of each deal ADJACENT; resampling them flat counts
-            # card luck the swap already cancelled. Greedy-only — the sampled stream
-            # is one margin per game and has no pairs to cluster.
-            gate_paired = bool(gate_cfg.get("paired", False))
-            if gate_paired and not gate_greedy:
+        # reanchor_on_promote: on a validated promotion, also move the PLAY KL
+        # anchor onto the new champion (= current net), so the learner can leave
+        # the BC ball and keep improving. Without it the gate ratchets only the
+        # OPPONENT and the learner stays capped at 0.02 from the ORIGINAL BC — it
+        # stalls at the in-ball optimum. With it, the gate is a VALIDATED escape:
+        # the anchor advances only on a CI-confirmed win (vs the ungated
+        # reanchor_play_every trail, which moved blindly and regressed).
+        reanchor_on_promote = bool(gate_cfg.get("reanchor_on_promote", False))
+        # reanchor_nets: WHICH anchors follow a promotion. Default ("play",) is
+        # the historical behaviour: schupfen / tichu / grand stay anchored to
+        # their BC for the whole run. Listing them lets each one travel by
+        # gate-proven steps too. The wish head sits on the play net, so its
+        # anchor already moves with "play" and it is not a name here.
+        if "reanchor_nets" in gate_cfg and not reanchor_on_promote:
+            raise ValueError("promotion_gate.reanchor_nets needs reanchor_on_promote: true")
+        if reanchor_on_promote:
+            reanchor_nets = tuple(gate_cfg.get("reanchor_nets", ("play",)))
+            unknown = [n for n in reanchor_nets if n not in _NET_TYPES]
+            if unknown or not reanchor_nets:
                 raise ValueError(
-                    "promotion_gate.paired requires greedy:true — the sampled stream "
-                    "records one margin per game, so there are no seat-swap pairs to "
-                    "cluster and the reshape would pair unrelated games")
-            gate = PromotionGate(
-                opponents=tuple(opponents),
-                window_games=window_games,
-                threshold=float(gate_cfg.get("threshold", 0.0)),
-                bootstrap_iters=int(gate_cfg.get("bootstrap_iters", 1000)),
-                seed=pool_seed,
-                observe_only=tuple(gate_observe_only),
-                pooled=bool(gate_cfg.get("pooled", False)),
-                paired=gate_paired,
-                # 0 = unbounded (ADR-0040). A cap bounds how long a bad patch keeps
-                # poisoning the pooled estimate: the learner is NOT stationary over a
-                # long pooling stretch, so an early dip can take thousands of
-                # iterations to average out even after the policy recovers.
-                pool_windows=int(gate_cfg.get("pool_windows", 0)),
-            )
-            if progress:
-                src = (f"GREEDY mini-tournament ({greedy_n_deals} deals/opp every "
-                       f"{greedy_every} iters, {greedy_workers}w)" if gate_greedy
-                       else "sampled rollout reward")
-                if gate_observe_only:
-                    src += f", observe-only (never required): {gate_observe_only}"
-                rolled = {n for n, _ in gate_opp_cycle}
-                held_out = [o for o, _ in gate_eval_cycle
-                            if o not in rolled and o not in gate_observe_only]
-                if held_out:
-                    src += f", REQUIRED but held out of the rollout: {held_out}"
-                print(f"  promotion_gate ON: opponents={opponents}, window {gate.window_games} games/opp, "
-                      f"threshold {gate.threshold:+g}, reanchor_on_promote={reanchor_on_promote}"
-                      f"{' ' + str(list(reanchor_nets)) if reanchor_nets else ''}, "
-                      f"margin source = {src}"
-                      + (" (league opponent ignored)" if league is not None else ""), flush=True)
+                    f"promotion_gate.reanchor_nets must be a non-empty subset of "
+                    f"{list(_NET_TYPES)}, got {list(reanchor_nets)}")
+        # also_beat_bc: add the FROZEN BC as a second opponent the candidate must
+        # also beat to promote (anti-cycling). The rollout alternates champion/BC
+        # per iter; a promotion needs a CI-validated win over BOTH over their
+        # respective windows. BC is an OPPONENT here, not the KL anchor — so the
+        # policy diverges from BC freely (anchor follows the champion) but must
+        # still out-SCORE BC, rejecting champion-beating exploits that don't hold
+        # up vs the fixed human reference.
+        also_beat_bc = bool(gate_cfg.get("also_beat_bc", False))
+        # greedy: source the gate's margins from a GREEDY match of exported nets on
+        # the Rust engine (`rust_match.play_positions_rust`) instead of the SAMPLED rollout
+        # reward. The sampled margin inflates as the policy sharpens (low-entropy
+        # learner barely hurt by sampling; the BC opponent is) — an artifact that
+        # drove 201 phantom promotions while DEPLOYED strength fell (2026-06-18
+        # close). The greedy margin is exactly what scripts/rust_match.py measures, so the
+        # gate validates deployed strength. verdict/promote/reanchor are unchanged;
+        # only the margin SOURCE differs (see ppo/greedy_gate.py).
+        gate_greedy = bool(gate_cfg.get("greedy", False))
+        greedy_n_deals = int(gate_cfg.get("greedy_n_deals", 2048))
+        greedy_every = int(gate_cfg.get("greedy_every", 64))
+        # greedy_observe_every plays the observe-only opponents only every N-th
+        # window (they never gate a promotion, so the ratchet is unchanged).
+        greedy_observe_every = int(gate_cfg.get("greedy_observe_every", 4))
+        # The Rust engine plays the gate's Rounds in this process, nets batched
+        # on greedy_rust_device (ADR-0050 phase 3).
+        greedy_rust_device = resolve_device(gate_cfg.get("greedy_rust_device", "cuda"))
+        gate_arch_cfg = _arch_cfg(config)
+        from tichu_training.ppo.promotion_gate import PromotionGate
+        _save_champion = save_rollout_weights
+        champion_path = str(run_dir / "_champion.pt")
+        if not Path(champion_path).exists():
+            _save_champion(champion_path, bc_models, critic)  # champion := frozen BC
+        gate_opp_cycle = [("champion", champion_path)]
+        opponents = ["champion"]
+        if also_beat_bc:
+            bc_opp_path = str(run_dir / "_bc_opponent.pt")
+            if not Path(bc_opp_path).exists():
+                _save_champion(bc_opp_path, bc_models, critic)  # frozen BC opponent
+            gate_opp_cycle.append(("bc", bc_opp_path))
+            opponents.append("bc")
+        # extra_opponents — see `resolve_gate_opponents` for the require /
+        # rollout semantics. Filesystem validation stays HERE (at setup, before
+        # the worker pool spins up) so a typo'd path fails immediately rather
+        # than mid-run; the resolver itself is pure policy over names and flags.
+        # The featurizer-version stamp is checked here too (ADR-0046 point 9).
+        from tichu_training.ppo.opponent_files import (
+            declared_featurizer, load_opponent_weights,
+        )
+        gate_extras = gate_cfg.get("extra_opponents", []) or []
+        resolved = resolve_gate_opponents(
+            gate_extras, base_cycle=gate_opp_cycle, greedy=gate_greedy)
+        for spec in gate_extras:
+            if not Path(str(spec["path"])).exists():
+                raise FileNotFoundError(
+                    f"extra_opponent {str(spec['name'])!r} weights not found: "
+                    f"{spec['path']}")
+            load_opponent_weights(str(spec["path"]), declared=declared_featurizer(spec),
+                                  name=str(spec["name"]))
+        opponents = list(resolved.opponents)
+        gate_opp_cycle = resolved.opp_cycle
+        gate_eval_cycle = resolved.eval_cycle
+        gate_observe_only = list(resolved.observe_only)
+        gate_featurizer_versions = dict(resolved.featurizer_versions)
+        # A greedy window is ONE mini-tournament => 2*n_deals seat-swapped obs per
+        # opponent, filled in a single eval (so gate.ready() trips immediately after
+        # it); the sampled window instead accumulates positions_per_iter per iter.
+        window_games = (2 * greedy_n_deals if gate_greedy
+                        else int(gate_cfg.get("window_games", positions_per_iter * 8)))
+        # Seat-swap cluster bootstrap. The greedy window is 2*n_deals values with
+        # the two arrangements of each deal ADJACENT; resampling them flat counts
+        # card luck the swap already cancelled. Greedy-only — the sampled stream
+        # is one margin per game and has no pairs to cluster.
+        gate_paired = bool(gate_cfg.get("paired", False))
+        if gate_paired and not gate_greedy:
+            raise ValueError(
+                "promotion_gate.paired requires greedy:true — the sampled stream "
+                "records one margin per game, so there are no seat-swap pairs to "
+                "cluster and the reshape would pair unrelated games")
+        gate = PromotionGate(
+            opponents=tuple(opponents),
+            window_games=window_games,
+            threshold=float(gate_cfg.get("threshold", 0.0)),
+            bootstrap_iters=int(gate_cfg.get("bootstrap_iters", 1000)),
+            seed=pool_seed,
+            observe_only=tuple(gate_observe_only),
+            pooled=bool(gate_cfg.get("pooled", False)),
+            paired=gate_paired,
+            # 0 = unbounded (ADR-0040). A cap bounds how long a bad patch keeps
+            # poisoning the pooled estimate: the learner is NOT stationary over a
+            # long pooling stretch, so an early dip can take thousands of
+            # iterations to average out even after the policy recovers.
+            pool_windows=int(gate_cfg.get("pool_windows", 0)),
+        )
+        if progress:
+            src = (f"GREEDY mini-tournament ({greedy_n_deals} deals/opp every "
+                   f"{greedy_every} iters, on {greedy_rust_device})" if gate_greedy
+                   else "sampled rollout reward")
+            if gate_observe_only:
+                src += f", observe-only (never required): {gate_observe_only}"
+            rolled = {n for n, _ in gate_opp_cycle}
+            held_out = [o for o, _ in gate_eval_cycle
+                        if o not in rolled and o not in gate_observe_only]
+            if held_out:
+                src += f", REQUIRED but held out of the rollout: {held_out}"
+            print(f"  promotion_gate ON: opponents={opponents}, window {gate.window_games} games/opp, "
+                  f"threshold {gate.threshold:+g}, reanchor_on_promote={reanchor_on_promote}"
+                  f"{' ' + str(list(reanchor_nets)) if reanchor_nets else ''}, "
+                  f"margin source = {src}"
+                  + (" (league opponent ignored)" if league is not None else ""), flush=True)
 
-    # ADR-0040 early validation (before the worker pool spins up): the Reference
-    # Field is the gate's champion file, so a vine reference without the gate has
-    # neither a file to read nor a promotion to ever advance it.
-    _vine_reference = str(config.get("vine", {}).get("reference", "") or "")
-    if _vine_reference and _vine_reference != "champion":
-        raise ValueError(
-            f"vine.reference must be 'champion' or absent, got {_vine_reference!r}")
-    if _vine_reference == "champion" and gate is None:
-        raise ValueError(
-            "vine.reference: champion requires promotion_gate.enabled — the gate's "
-            "champion file IS the Reference Field and only promotions advance it")
 
     # Restore a pooled gate's accumulated margins. Without this the gate rebuilds
     # empty on every resume, silently discarding the accumulation the pooled ratchet
@@ -704,8 +671,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
     if warmup_iters > 0 and not resumed:
         bc_policy = BatchedCoTrainPolicy(
             *(bc_models[dt] for dt in _NET_TYPES), critic,
-            skill_decile=skill_decile, perfect_info=perfect_info, train_wish=cotrain_wish,
-            train_dragon=cotrain_dragon,
+            skill_decile=skill_decile, perfect_info=perfect_info,
         )
         _critic_warmup(
             bc_policy, critic, _sample_positions,
@@ -741,10 +707,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                   flush=True)
     log_state = {"writer": None, "fh": None, "last_t": time.perf_counter()}
 
-    # The rollout pool, once built below; the gate plays on it when greedy_shared_pool
-    # is on (a window run before it exists — the resume catch-up — uses its own pool).
-    shared_pool = {"pool": None}
-
     def _run_greedy_window(boundary: int) -> None:
         """One greedy-gate mini-tournament for the window ending at iter `boundary`
         (deals seeded by the boundary, so a re-run reproduces the same window)."""
@@ -755,21 +717,15 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         )
         cycle = window_cycle(gate_eval_cycle, gate_observe_only, eval_idx,
                              greedy_observe_every)
-        shared = shared_pool["pool"] if greedy_shared_pool else None
-        n_workers = rollout_workers if shared is not None else greedy_workers
         if progress:
             print(f"  greedy gate eval @ iter {boundary}: starting {greedy_n_deals} "
-                  f"deals x2 vs {[o for o, _ in cycle]} ({n_workers}w"
-                  f"{', ' + greedy_device if greedy_device != 'cpu' else ''}"
-                  f"{', rollout pool' if shared is not None else ''})...",
+                  f"deals x2 vs {[o for o, _ in cycle]} (on {greedy_rust_device})...",
                   flush=True)
         record_greedy_window(
             gate, models, cycle, arch_cfg=gate_arch_cfg,
             positions=eval_positions, skill_decile=skill_decile,
-            workers=n_workers, export_root=run_dir / "_gate_export",
-            featurizer_versions=gate_featurizer_versions,
-            lockstep=greedy_lockstep, device=greedy_device, pool=shared,
-            engine=greedy_engine, rust_device=greedy_rust_device,
+            export_root=run_dir / "_gate_export",
+            featurizer_versions=gate_featurizer_versions, device=greedy_rust_device,
         )
         if progress:
             # Report the POOL DEPTH each opponent now carries, not just "done". Under
@@ -797,7 +753,7 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
         if v["promote"]:
             _save_champion(champion_path, models, critic)
             # Serving snapshot AT the promotion iter so the champion is directly
-            # check_cotrain-able: the regular periodic snapshots are the LEARNER,
+            # exportable for a ship check: the regular periodic snapshots are the LEARNER,
             # which wanders after a promotion, so the nearest one understates the
             # champion. Same naming, so it coincides cleanly with a periodic save.
             for dt in _NET_TYPES:
@@ -893,11 +849,11 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             _prune_snapshots()
 
         # Greedy gate: every greedy_every iters, run ONE mini-tournament of the current
-        # learner vs each pool opponent (the deployed greedy MLAgent), recording the
+        # learner vs each pool opponent (greedy exported nets, as served), recording the
         # per-deal margins — the deployed-strength signal that replaces the confounded
         # sampled reward. A single eval fills every opponent's window, so the verdict
         # below fires right after. Fresh, unseen deals each window (base 1e9, far above
-        # the rollout/vine seed streams) so the gate can't overfit a fixed eval set.
+        # the rollout seed stream) so the gate can't overfit a fixed eval set.
         if gate is not None and gate_greedy and (iteration + 1) % greedy_every == 0:
             _run_greedy_window(iteration + 1)
 
@@ -913,7 +869,6 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
                 f"iter {iteration + 1:>4}/{total_iters} | loss {stats['loss']:.3e} "
                 f"v {stats['value_loss']:.3e} | "
                 + " ".join(f"{dt[:2]} kl {stats[f'{dt}_kl']:.3f}" for dt in decision_types)
-                + (f" | vine {stats['vine_rows']}" if "vine_rows" in stats else "")
                 + f" | {row['wall_s']:.1f}s", flush=True,
             )
         if on_iteration is not None:
@@ -925,105 +880,47 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             f"Co-training: target {total_iters} iters x M={positions_per_iter} "
             f"({'resumed at ' + str(start_iter) if resumed else 'fresh'}; running {remaining})\n"
             f"  run_dir: {run_dir}  (perfect_info={perfect_info}, "
-            f"update_device={update_device}, rollout_workers={rollout_workers}"
-            f"{'@' + rollout_device if rollout_device != 'cpu' else ''}, "
+            f"update_device={update_device}, rollout_device={rollout_device}, "
             f"league={'on/' + str(len(league.members())) + ' members' if league is not None else 'off'})",
             flush=True,
         )
 
-    # Optional process-parallel rollout (ADR-0034 #1): the rollout is CPU-engine-bound,
-    # so fan the M games across worker processes. workers<=1 keeps the single-process
-    # path. The injected collector saves the live weights to a small file each iter and
-    # dispatches chunks to a persistent spawn pool.
-    parallel = None
-    rollout_collect = None
-    # rollout_engine: rust plays the rollout's Rounds in the Rust engine in this
-    # process, nets on rollout_device (ADR-0050 phase 4). It has no worker pool, so
-    # a gate set to share the rollout pool gets its own (or use greedy_engine: rust).
-    rollout_engine = str(config.get("rollout_engine", "python"))
-    if rollout_engine not in ("python", "rust"):
-        raise ValueError(f"rollout_engine must be python or rust, got {rollout_engine!r}")
-    if rollout_workers > 1:
-        from tichu_training.ppo.rollout_parallel import ParallelRollout, save_rollout_weights
-        arch_cfg = _arch_cfg(config)
-        if rollout_engine == "rust":
-            from tichu_training.ppo.rust_rollout import RustRollout as ParallelRollout  # noqa: N814
-        parallel = ParallelRollout(
-            arch_cfg, critic_hidden=int(config.get("critic", {}).get("hidden", 512)),
-            critic_depth=int(config.get("critic", {}).get("depth", 1)),
-            skill_decile=skill_decile, perfect_info=perfect_info, workers=rollout_workers,
-            train_wish=cotrain_wish, skip_forced_play=skip_forced_play,
-            train_dragon=cotrain_dragon, device=rollout_device,
-        )
-        shared_pool["pool"] = parallel.pool
-        weights_path = str(run_dir / "_rollout_weights.pt")
+    # The rollout: the Rust engine plays every position in this process, nets on
+    # rollout_device (ADR-0050 phase 4). Each iteration saves the live weights to a
+    # small file the collector loads.
+    rollout = RustRollout(
+        _arch_cfg(config), critic_hidden=int(config.get("critic", {}).get("hidden", 512)),
+        critic_depth=int(config.get("critic", {}).get("depth", 1)),
+        skill_decile=skill_decile, perfect_info=perfect_info,
+        train_wish=cotrain_wish, skip_forced_play=skip_forced_play,
+        train_dragon=cotrain_dragon, device=rollout_device,
+    )
+    weights_path = str(run_dir / "_rollout_weights.pt")
 
-        def rollout_collect(iteration: int, positions):
-            save_rollout_weights(weights_path, models, critic)
-            # Champion gate takes precedence over the league as the opponent: playing
-            # a frozen opponent is what makes the learner's round_outcomes a
-            # candidate-vs-opponent margin (self-play / a random league sample would
-            # average to ~0 and carry no promotion signal). With also_beat_bc the
-            # cycle alternates champion/BC per iter so each accumulates its own window.
-            if gate is not None:
-                opp_name, opp = gate_opp_cycle[iteration % len(gate_opp_cycle)]
-            else:
-                opp_name, opp = None, (league.sample() if league is not None else None)
-            trajs = parallel.collect(
-                positions, weights_path, learner_team=learner_team,
-                base_seed=pool_seed + iteration * positions_per_iter,
-                opp_weights_path=opp,
-            )
-            if gate is not None and not gate_greedy:
-                # SAMPLED margin: one per game = the learner team's round_outcome at its
-                # representative seat (== learner_team) so each game counts once. Skipped
-                # under the greedy gate — the margin comes from the mini-tournament in
-                # _on_iteration, not the sampled rollout reward (the confounded signal).
-                gate.record(opp_name, (t.reward for t in trajs if t.seat == learner_team))
-            return trajs
-
-    # Vine play advantages (ADR-0035): dedicated deterministic vine games whose
-    # paired-branch advantages REPLACE the play head's GAE group each iteration.
-    # Parallel-only (the branch playouts are the same CPU-engine work as rollouts);
-    # vine games draw from their own position-seed stream, disjoint from the main
-    # rollout's, so the play data distribution isn't correlated with the GAE data.
-    vine_cfg = config.get("vine", {})
-    vine_collect = None
-    if bool(vine_cfg.get("enabled", False)):
-        if parallel is None:
-            print("  vine requires rollout_workers>1 -> disabled", flush=True)
+    def rollout_collect(iteration: int, positions):
+        save_rollout_weights(weights_path, models, critic)
+        # Champion gate takes precedence over the league as the opponent: playing
+        # a frozen opponent is what makes the learner's round_outcomes a
+        # candidate-vs-opponent margin (self-play / a random league sample would
+        # average to ~0 and carry no promotion signal). With also_beat_bc the
+        # cycle alternates champion/BC per iter so each accumulates its own window.
+        if gate is not None:
+            opp_name, opp = gate_opp_cycle[iteration % len(gate_opp_cycle)]
         else:
-            vine_games = int(vine_cfg.get("games_per_iter", 64))
-            vine_decisions = int(vine_cfg.get("decisions_per_game", 4))
-            vine_branches = int(vine_cfg.get("branches", 4))
-            vine_seed = int(vine_cfg.get("pool_seed", 555000))
-            # Enrichment dials (v1 autopsy 2026-06-12): all-branch rows carry the
-            # corrective direction at no extra playout cost; the |A| floor drops
-            # near-tie rows that only dilute the play batch's normalization.
-            vine_emit_branches = bool(vine_cfg.get("emit_branches", False))
-            vine_min_abs_adv = float(vine_cfg.get("min_abs_advantage", 0.0))
-            vine_stratify = bool(vine_cfg.get("stratify", False))
-            # Reference Field (ADR-0040): branch continuations play under the
-            # gate's champion file — frozen between promotions, advanced only
-            # when a promotion rewrites the file (validated above).
-            vine_ref_path = (str(run_dir / "_champion.pt")
-                             if _vine_reference == "champion" else None)
+            opp_name, opp = None, (league.sample() if league is not None else None)
+        trajs = rollout.collect(
+            positions, weights_path, learner_team=learner_team,
+            base_seed=pool_seed + iteration * positions_per_iter,
+            opp_weights_path=opp,
+        )
+        if gate is not None and not gate_greedy:
+            # SAMPLED margin: one per game = the learner team's round_outcome at its
+            # representative seat (== learner_team) so each game counts once. Skipped
+            # under the greedy gate — the margin comes from the mini-tournament in
+            # _on_iteration, not the sampled rollout reward (the confounded signal).
+            gate.record(opp_name, (t.reward for t in trajs if t.seat == learner_team))
+        return trajs
 
-            def vine_collect(iteration: int):
-                # rollout_collect already saved this iteration's weights to
-                # weights_path; no update happens in between, so reuse it.
-                vpos = generate_full_position_pool(
-                    seed=vine_seed + iteration * vine_games, n=vine_games
-                )
-                return parallel.collect_vine(
-                    vpos, weights_path, decisions_per_game=vine_decisions,
-                    branches=vine_branches,
-                    base_seed=vine_seed + iteration * vine_games,
-                    emit_branches=vine_emit_branches,
-                    min_abs_advantage=vine_min_abs_adv,
-                    ref_weights_path=vine_ref_path,
-                    stratify=vine_stratify,
-                )
 
     try:
         history = train_cotrain(
@@ -1032,16 +929,12 @@ def run_cotrain_training(config, *, restart: bool = False, on_iteration=None, pr
             iterations=remaining, gamma=gamma, lam=lam,
             clip_eps=float(ppo.get("clip_eps", 0.1)), vf_coef=float(ppo.get("vf_coef", 0.5)),
             ppo_epochs=int(ppo.get("ppo_epochs", 3)), skill_decile=skill_decile,
-            learner_team=learner_team, perfect_info=perfect_info,
             on_iteration=_on_iteration, start_iter=start_iter,
             update_device=update_device, rollout_collect=rollout_collect,
-            train_wish=cotrain_wish, vine_collect=vine_collect,
-            reanchor_play_every=reanchor_play_every, train_dragon=cotrain_dragon,
-            skip_forced_play=skip_forced_play,
+            reanchor_play_every=reanchor_play_every,
         )
     finally:
-        if parallel is not None:
-            parallel.close()
+        rollout.close()
     if log_state["fh"] is not None:
         log_state["fh"].close()
 

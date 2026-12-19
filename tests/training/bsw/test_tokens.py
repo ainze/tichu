@@ -12,7 +12,7 @@ which colour we map to which `Suit` value as long as we are consistent.
 
 import pytest
 
-from tichu_engine.cards import Card, DOG, DRAGON, MAHJONG, PHOENIX, Suit
+from tichu_training.cards import Card, DOG, DRAGON, MAHJONG, PHOENIX, Suit
 from tichu_training.bsw.tokens import parse_card_token
 
 

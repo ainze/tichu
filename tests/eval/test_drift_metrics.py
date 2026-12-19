@@ -4,16 +4,11 @@ Each metric is a pure function of the `DriftLog`, tested here on small hand-buil
 logs whose answer is known. See GLOSSARY.md §"Behavioral Drift Benchmark".
 """
 
-from functools import partial
-
 import pandas as pd
 
 from tichu_eval.drift_arms import DriftLog, run_drift_arms
 from tichu_eval.drift_metrics import METRICS, metric, summarise
 from tichu_eval.full_position_pool import generate_full_position_pool
-from tichu_ml.rule_agent import RuleAgent
-
-from tests.eval.test_play_full import ScriptedCaller
 
 
 def _play(arm, deal, *, holder, action, has_beat=True, forced=False, subject=True, **kw):
@@ -60,9 +55,8 @@ def test_slam_for_and_against_are_read_from_the_subject_team():
                    ("subject", "for"): (1, 2), ("subject", "against"): (0, 2)}
 
 
-def test_summarise_reports_every_metric_with_a_bh_flag():
-    log = run_drift_arms(partial(ScriptedCaller, tichu=True), RuleAgent,
-                         generate_full_position_pool(seed=0, n=12))
+def test_summarise_reports_every_metric_with_a_bh_flag(tiny_nets):
+    log = run_drift_arms(*tiny_nets, generate_full_position_pool(seed=0, n=12), device="cpu")
     s = summarise(log, n_boot=100, seed=0, floor=0)
     assert set(s.metric) == {m.name for m in METRICS} | {"game"}
     assert set(s.arm) == {"bc", "subject", "delta"}
@@ -142,9 +136,8 @@ def test_out_position_counts_each_subject_seat_once_per_round():
     assert got[("bc", "last")] == (1, 4) and got[("bc", "3rd")] == (0, 4)
 
 
-def test_every_metric_runs_on_a_real_log():
-    log = run_drift_arms(partial(ScriptedCaller, tichu=True), RuleAgent,
-                         generate_full_position_pool(seed=0, n=10))
+def test_every_metric_runs_on_a_real_log(tiny_nets):
+    log = run_drift_arms(*tiny_nets, generate_full_position_pool(seed=0, n=10), device="cpu")
     for m in METRICS:
         counts = m.fn(log)
         assert list(counts.columns[:5]) == ["deal", "arm", "cell", "events", "opportunities"], m.name

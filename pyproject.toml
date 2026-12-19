@@ -8,6 +8,7 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
+    "pandas>=2.0",
     "pyarrow>=15.0",
     "pyyaml>=6.0",
     "tqdm>=4.66",
@@ -17,7 +18,6 @@ dependencies = [
 
 [project.optional-dependencies]
 ml = ["torch>=2.0"]
-inference = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
 dev = ["pytest>=8.0", "pip-tools>=7.0", "hypothesis>=6.0"]
 
 [project.scripts]
@@ -26,11 +26,7 @@ compute_trueskill = "tichu_training.cli.compute_trueskill:main"
 train_bc         = "tichu_training.cli.train_bc:main"
 train_calls      = "tichu_training.cli.train_calls:main"
 train_schupfen   = "tichu_training.cli.train_schupfen:main"
-train_belief     = "tichu_training.cli.train_belief:main"
-train_ppo        = "tichu_training.cli.train_ppo:main"
-eval_matrix      = "tichu_training.cli.eval_matrix:main"
 export_model     = "tichu_training.cli.export_model:main"
-serve_inference  = "tichu_inference.cli.serve:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

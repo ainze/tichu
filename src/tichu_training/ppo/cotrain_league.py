@@ -7,18 +7,17 @@ periodic frozen snapshots of the improving learner, so the learner is always und
 pressure to beat master-level play and the diversity damps cycling (ADR-0029's
 non-transitivity guard).
 
-Co-training opponents run inside spawned rollout workers, so — unlike the play-only
-in-memory `League` — this league holds weight-FILE paths: a fixed `base`
-(frozen-BC bundle, never evicted) plus up to `max_snapshots` learner snapshot files
-(oldest dropped). It round-trips through the Resume Bundle via `state` / `from_state`.
-Opt-in and parallel-only; `rollout_workers <= 1` keeps pure self-play.
+The rollout loads every opponent from a weights file, so this league holds
+weight-FILE paths: a fixed `base` (frozen-BC bundle, never evicted) plus up to
+`max_snapshots` learner snapshot files (oldest dropped). It round-trips through
+the Resume Bundle via `state` / `from_state`. Opt-in.
 """
 
 import os
 import random
 from pathlib import Path
 
-from tichu_training.ppo.rollout_parallel import save_rollout_weights
+from tichu_training.ppo.rust_rollout import save_rollout_weights
 
 
 class CoTrainLeague:

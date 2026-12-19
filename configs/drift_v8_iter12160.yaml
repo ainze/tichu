@@ -43,7 +43,6 @@ bc:
 
 pool_seed: 0
 n_deals: 20000
-workers: 10
 n_boot: 2000
 floor: 200
 output_dir: C:\workbench\tichu\data\runs\behavioral_drift_v8_iter12160

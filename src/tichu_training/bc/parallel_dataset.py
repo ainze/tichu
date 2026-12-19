@@ -73,6 +73,7 @@ def _worker_loop(
     skip_forced_play: bool,
     queue: "mp.Queue",
     stop_event,
+    engine: str = "rust",
 ) -> None:
     """Per-worker entry point. Iterates the worker's slice of the archive,
     replays each in-manifest round, yields BCExamples through `queue`.
@@ -83,11 +84,7 @@ def _worker_loop(
     try:
         from tichu_training.bsw.archive import iter_archive
         from tichu_training.bsw.parser import parse_tch
-        from tichu_training.bsw.records import game_team_totals
-        from tichu_training.bsw.replay import replay_game
-        from tichu_training.action_space import bc_target_for_concrete, legal_mask
-        from tichu_training.featurizer import featurize
-        from tichu_engine.state import DragonGivePending
+        from tichu_training.bsw.rust_replay import bc_examples
 
         game_ids = set(manifest_subset.keys())
         for stem, text in iter_archive(Path(archive_path), game_ids=game_ids):
@@ -102,90 +99,18 @@ def _worker_loop(
             sample_weight = _sample_weight_for(
                 stem, recency_cutoff, recency_weight,
             )
-            # Computed once per game; per-row game_won is team-relative from
-            # the acting player's seat. None for an Incomplete Session.
-            team_totals = game_team_totals(game)
-            valid_rounds = manifest_subset[stem]
-            for parsed_round, _start, replay in replay_game(
-                    game, only_rounds=valid_rounds):
-                if stop_event.is_set():
-                    break
-                if replay.final_state is None:
-                    continue
-                team_outcome = float(
-                    parsed_round.ergebnis[0] - parsed_round.ergebnis[1],
-                )
-                for (parsed_action, concrete), pre_state, cached_actions in zip(
-                    replay.decisions,
-                    replay.pre_decision_states,
-                    replay.legal_actions_at,
-                ):
-                    if pre_state is None:
+            for example in bc_examples(
+                    game, manifest_subset[stem], skip_forced_play=skip_forced_play,
+                    skill_lookup=skill_lookup, neutral_decile=neutral_decile,
+                    sample_weight=sample_weight):
+                # Blocking put with periodic stop_event check so the worker can
+                # be torn down mid-game when the trainer stops consuming.
+                while not stop_event.is_set():
+                    try:
+                        queue.put(example, timeout=0.5)
+                        break
+                    except queue_module.Full:
                         continue
-                    decision_type = _KIND_TO_DECISION_TYPE.get(parsed_action.kind)
-                    if decision_type is None:
-                        continue
-                    player = parsed_action.player
-                    if not 0 <= player < 4:
-                        continue
-                    private = pre_state.private_view(player)
-                    features = featurize(private)
-                    if decision_type == "dragon_assignment":
-                        pending = pre_state.public.pending_decision
-                        if not isinstance(pending, DragonGivePending):
-                            continue
-                        try:
-                            target = bc_target_for_concrete(
-                                decision_type, concrete,
-                                winner_seat=pending.winner,
-                            )
-                        except ValueError:
-                            continue
-                    else:
-                        try:
-                            target = bc_target_for_concrete(
-                                decision_type, concrete,
-                            )
-                        except ValueError:
-                            continue
-                    mask = legal_mask(
-                        decision_type, pre_state, player,
-                        cached_actions=cached_actions,
-                    )
-                    if (
-                        skip_forced_play
-                        and decision_type == "play"
-                        and int(mask.sum()) == 1
-                    ):
-                        continue  # v7 (ADR-0044): zero-gradient Forced Play row
-                    if not mask[target]:
-                        continue
-                    handle = parsed_round.handles[player]
-                    skill = skill_lookup.get(handle, neutral_decile)
-                    team = player % 2
-                    if team_totals is None:
-                        game_won: bool | None = None
-                    else:
-                        game_won = team_totals[team] > team_totals[1 - team]
-                    example = BCExample(
-                        decision_type=decision_type,
-                        features=features,
-                        target=int(target),
-                        legal_mask=mask,
-                        sample_weight=sample_weight,
-                        skill_decile=skill,
-                        round_outcome=team_outcome,
-                        game_won=game_won,
-                    )
-                    # Blocking put with periodic stop_event check so the
-                    # worker can be torn down mid-game when the trainer
-                    # stops consuming.
-                    while not stop_event.is_set():
-                        try:
-                            queue.put(example, timeout=0.5)
-                            break
-                        except queue_module.Full:
-                            continue
     except Exception as exc:  # noqa: BLE001
         # Send the exception across the queue so the parent can re-raise
         # with context rather than hanging on a dropped worker.
@@ -234,6 +159,7 @@ class ParallelParquetBCDataset:
         skip_forced_play: bool = False,
         num_workers: int | None = None,
         queue_maxsize: int | None = None,
+        engine: str = "rust",
     ) -> None:
         # Reuse ParquetBCDataset for the (relatively cheap) one-time
         # manifest build + ratings load + version-pin verification.
@@ -247,6 +173,7 @@ class ParallelParquetBCDataset:
             recency_weight=recency_weight,
             skill_buckets=skill_buckets,
             skip_forced_play=skip_forced_play,
+            engine=engine,
         )
         if num_workers is None:
             num_workers = max(1, (os.cpu_count() or 2) - 1)
@@ -301,6 +228,7 @@ class ParallelParquetBCDataset:
                     self._sequential.skip_forced_play,
                     queue,
                     stop_event,
+                    self._sequential.engine,
                 ),
                 daemon=True,
             )

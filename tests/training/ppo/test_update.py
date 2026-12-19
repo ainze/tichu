@@ -8,7 +8,7 @@ import torch
 
 from tichu_training.awr.value_baseline import ValueBaseline
 from tichu_training.bc.heads import HEAD_LOGIT_DIMS, BCModel
-from tichu_training.ppo.rollout import Trajectory, TrajectoryStep
+from tichu_training.ppo.trajectory import Trajectory, TrajectoryStep
 from tichu_training.ppo.update import (
     PPOBatch,
     build_batch,

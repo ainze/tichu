@@ -1,6 +1,6 @@
 """Behavioral Drift Benchmark — the human reference, from replayed BSW games.
 
-Human Rounds are replayed through the engine and every Decision is logged by the
+Human Rounds are replayed in Rust and every Decision is logged by the
 SAME row builder the agents use, so a human rate is the same definition as the
 agents' rate. See GLOSSARY.md §"Behavioral Drift Benchmark".
 """
@@ -13,7 +13,7 @@ import pytest
 
 from tichu_training.bsw.parser import parse_tch
 
-from tichu_eval.drift_human import human_log, record_human_round
+from tichu_eval.drift_human import human_log
 
 _DATA = Path(__file__).resolve().parents[1] / "training" / "bsw" / "data"
 
@@ -24,23 +24,28 @@ def _games():
 
 
 def _logs():
-    for g, game in enumerate(_games()):
-        for r in game.rounds:
-            logs = record_human_round(r, deal=r.round_index, game=g, subject_teams=(0, 1))
-            if logs is not None:
-                yield r, logs
+    """(parsed Round, its team-0 decision rows, its team-0 Round row, its team-1 Round row)
+    for every fixture Round that replays."""
+    games = _games()
+    log = human_log(games, name="humans", n_rounds=10_000)
+    by_round = {(g.game_id, r.round_index): r for g in games for r in g.rounds}
+    dec = log.decisions[log.decisions.half == 0]
+    groups = {k: v.to_dict("records") for k, v in dec.groupby(["game", "round_index"], sort=False)}
+    rows = {(r["game"], r["round_index"], r["half"]): r for r in log.rounds.to_dict("records")}
+    for (game, rid), decisions in groups.items():
+        yield by_round[(game, rid)], decisions, rows[(game, rid, 0)], rows[(game, rid, 1)]
 
 
 def test_every_seat_logs_its_decisions_once():
     n = 0
-    for parsed, (log0, _) in _logs():
-        kinds = Counter((d["seat"], d["kind"]) for d in log0.decisions)
+    for parsed, decisions, _, _ in _logs():
+        kinds = Counter((d["seat"], d["kind"]) for d in decisions)
         for seat in range(4):
             assert kinds[(seat, "grand")] == 1 and kinds[(seat, "schupfen")] == 1
             assert kinds[(seat, "tichu")] <= 1
             if seat in parsed.grand_tichu_callers:
                 assert kinds[(seat, "tichu")] == 0
-        for d in log0.decisions:
+        for d in decisions:
             if d["kind"] == "tichu":
                 assert d["called"] == (d["seat"] in parsed.tichu_callers)
             if d["kind"] == "grand":
@@ -54,8 +59,8 @@ def test_a_tichu_call_is_invisible_before_its_call_line():
     # would show a partner as "called" before they called. Callers must appear in
     # log order.
     checked = 0
-    for parsed, (log0, _) in _logs():
-        plays = [d for d in log0.decisions if d["kind"] == "play"]
+    for parsed, decisions, _, _ in _logs():
+        plays = [d for d in decisions if d["kind"] == "play"]
         for caller in parsed.tichu_callers:
             partner = (caller + 2) % 4
             # Non-Pass Play rows correspond one-to-one to the partner's "play" lines.
@@ -74,11 +79,10 @@ def test_a_tichu_call_is_invisible_before_its_call_line():
 
 def test_round_row_matches_the_logged_result():
     slams = 0
-    for parsed, (log0, log1) in _logs():
-        r = log0.round
+    for parsed, _, r, r1 in _logs():
         assert (r["total_0"], r["total_1"]) == parsed.ergebnis
-        assert r["subject_team"] == 0 and log1.round["subject_team"] == 1
-        if r["slam_team"] is not None:
+        assert r["subject_team"] == 0 and r1["subject_team"] == 1
+        if r["slam_team"] is not None and r["slam_team"] == r["slam_team"]:   # not None/NaN
             slams += 1
             card = [parsed.ergebnis[t] - r[f"call_bonus_{t}"] for t in (0, 1)]
             assert sorted(card) == [0, 200]
@@ -109,18 +113,12 @@ def test_all_humans_measures_both_teams_and_caps_the_sample():
     assert set(log.rounds.half) == {0, 1}
 
 
-def test_summarise_adds_the_reference_without_touching_deltas():
-    from functools import partial
-
+def test_summarise_adds_the_reference_without_touching_deltas(tiny_nets):
     from tichu_eval.drift_arms import run_drift_arms
     from tichu_eval.drift_metrics import METRICS, summarise
     from tichu_eval.full_position_pool import generate_full_position_pool
-    from tichu_ml.rule_agent import RuleAgent
 
-    from tests.eval.test_play_full import ScriptedCaller
-
-    log = run_drift_arms(partial(ScriptedCaller, tichu=True), RuleAgent,
-                         generate_full_position_pool(seed=0, n=10))
+    log = run_drift_arms(*tiny_nets, generate_full_position_pool(seed=0, n=10), device="cpu")
     games = _games()
     humans = human_log(games, name="humans", n_rounds=10_000)
     plain = summarise(log, n_boot=50, seed=0, floor=0)
@@ -148,27 +146,21 @@ def test_summarise_adds_the_reference_without_touching_deltas():
 
 def test_human_rounds_replay_from_their_round_start_game_score(monkeypatch):
     """Train/eval parity (#104): the BC rows replay each round from the game score
-    at its start, so the human reference must too, at every Decision it logs
-    (the Grand Tichu state included), never from 0-0."""
-    import tichu_eval.drift_human as drift_human
+    at its start, so the human reference must too, never from 0-0."""
+    import tichu_training.bsw.rust_replay as rust_replay
     from tichu_training.bsw.records import round_start_scores
 
     game = next(g for g in _games() if sum(1 for s in round_start_scores(g) if s != (0, 0)) >= 2)
     starts = dict(zip((r.round_index for r in game.rounds), round_start_scores(game)))
-    seen: list[tuple[str, tuple[int, int]]] = []
-    real = drift_human.decision_row
+    seen: list[tuple[int, tuple[int, int]]] = []
+    real = rust_replay.round_input
 
-    def spy(seat, kind, game_state, action, **kw):
-        seen.append((kind, game_state.public.scores_at_round_start))
-        return real(seat, kind, game_state, action, **kw)
+    def spy(parsed, start):
+        seen.append((parsed.round_index, tuple(start)))
+        return real(parsed, start)
 
-    monkeypatch.setattr(drift_human, "decision_row", spy)
+    monkeypatch.setattr(rust_replay, "round_input", spy)
     log = human_log([game], name="human", n_rounds=len(game.rounds))
-
-    by_round = log.decisions.groupby("round_index", sort=False).size()
-    assert len(by_round) >= 3
-    expected = []
-    for rid, n in by_round.items():   # rows are logged round by round, in order
-        expected += [starts[rid]] * n
-    assert [s for _kind, s in seen] == expected
-    assert {"grand", "play"} <= {k for k, s in seen if s != (0, 0)}
+    assert log.rounds.round_index.nunique() >= 3
+    assert all(start == starts[rid] for rid, start in seen)
+    assert sum(1 for _rid, start in seen if start != (0, 0)) >= 2

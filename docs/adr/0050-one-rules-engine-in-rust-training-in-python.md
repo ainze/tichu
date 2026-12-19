@@ -1,6 +1,6 @@
 # ADR-0050: One rules engine, in Rust; training stays in Python
 
-- **Status:** Accepted 2026-12-15 (Andries: "Implement all 6"). Being built; phase 0 done.
+- **Status:** Accepted 2026-12-15 (Andries: "Implement all 6"). Built 2026-12-18: the Python engine is retired (phase 6, Andries: "Move forward with delete"); its last commit is tagged `pre-phase-6`.
 - **Date:** 2026-12-14
 - **Amends:** [ADR-0049](0049-grandmaster-search-in-a-rust-service.md) §3 ("Training, evaluation and the rules they use stay in Python"). Once built, it also replaces the process pool of [ADR-0026](0026-full-strength-tournament-runs-in-parallel-processes.md) for our own nets.
 - **Related:** [migration plan](../notes/2026-12-14-rust-migration-plan.md) (measurements, phases, estimates), [co-train profile](../notes/2026-12-10-rust-cotrain-profile.md)
@@ -36,3 +36,16 @@ The large gain needs a different shape: one process that holds all Rounds and as
 - The repository gets its first CI, because a compiled module has to be built and checked on Windows and Linux.
 - After the last phase the BSW Corpus and recorded Rounds are the only outside check on the rules; there is no second engine to compare with.
 - Gate opponents from before Featurizer v8 can no longer play in the new gate. They stay measurable with the old code at its git tag.
+
+## Phase 6 (2026-12-18)
+
+The Python engine, the Python bot service and every caller that needed them are deleted; the tag `pre-phase-6` holds them. What replaced each job:
+
+- **Corpus build** (`parse_bsw`, `materialise_bc`, BC datasets): the Rust replay only. `--engine python` is refused.
+- **Co-train and its promotion gate**: the Rust rollout and the Rust match only. `rollout_engine` and `greedy_engine` default to `rust` and refuse `python`; Wish and Dragon-give are always the net's, and forced Play Decisions are always skipped.
+- **Ship checks** (`check_cotrain`, `eval_matrix`): `scripts/rust_match.py`.
+- **Behavioral Drift Benchmark**: Rust arms and the Rust human replay; `ml` exports only.
+- **Rule checks**: the Python engine's answers are frozen as fixtures (`rust/core/tests/data`, `tests/rust/data`). A rule change edits `rust/core` and those fixtures together, and the PR says which answers moved and why.
+
+Card names and slots stay in Python (`tichu_training.cards`), because the corpus parser and the exports name cards; they hold no rules.
+

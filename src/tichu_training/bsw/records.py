@@ -10,10 +10,11 @@ later replay step converts them into engine actions and verifies legality and
 score consistency.
 """
 
+import random
 from dataclasses import dataclass, field
 from typing import Iterator
 
-from tichu_engine.combinations import CardOrSpecial
+from tichu_training.cards.combinations import CardOrSpecial
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,33 @@ def grand_caller_order(parsed_round: ParsedRound) -> tuple[int, ...]:
             order.append(action.player)
     order.extend(s for s in sorted(parsed_round.grand_tichu_callers) if s not in order)
     return tuple(order)
+
+
+def visible_grand_callers(
+    order: tuple[int, ...], seat: int, *, game_id: str, round_index: int,
+) -> frozenset[int]:
+    """The Grand Tichu callers `seat` sees at its own Grand Tichu decision
+    (#103), given the round's de-duplicated caller `order`.
+
+    * A **caller** sees the callers listed before its own line.
+    * A **non-caller** has no line, so its decision time is unknown. It is
+      placed at a uniformly random slot among the k+1 positions of the k-caller
+      order and sees the callers before that slot. The slot is seeded from
+      (game_id, round_index, seat), so rows are reproducible.
+
+    Why not "a non-caller sees ALL callers": it makes what a row sees depend on
+    its label. Non-callers would always see every caller, callers only the
+    earlier ones, so a visible caller would predict "decline" even when no seat
+    reacts to anyone. In a seeded null simulation (independent calls at p=0.08,
+    random log order) that rule gave P(call | opponent call visible) = 0.042 vs
+    0.087 otherwise, a fabricated opponent-call effect. The random slot gives
+    0.080 vs 0.080. Under a real effect the random slot can only attenuate it
+    (some non-callers are shown fewer callers than they actually saw); it never
+    invents one."""
+    if seat in order:
+        return frozenset(order[:order.index(seat)])
+    rng = random.Random(f"grand-slot:{game_id}:{round_index}:{seat}")
+    return frozenset(order[:rng.randint(0, len(order))])
 
 
 def pre_schupfen_tichu_callers(parsed_round: ParsedRound) -> frozenset[int]:

@@ -84,7 +84,7 @@ Parquet manifest                                                |
         (same .bin format,       |
          drop-in for BC)         |
                  |              |
-                 |  eval_matrix  |
+                 | rust_match.py |
                  +-----+--------+
                        v
         Tournament matrix (Parquet) +
@@ -96,10 +96,10 @@ Parquet manifest                                                |
                (policy.pt, tichu_call.pt,
                 grand_tichu_call.pt)
                        |
-                       |  serve_inference
+                       |  scripts/deploy.py (rust/Dockerfile)
                        v
-          HTTP server: POST /act, GET /health,
-                      GET /metrics
+          Rust service: POST /act, POST /call,
+                 GET /health, GET /metrics
 ```
 
 Several things are worth understanding at this point:
@@ -117,26 +117,26 @@ The project requires **Python 3.11 or newer**.
 
 ```bash
 # From the repo root:
-python -m pip install -e ".[ml,inference,dev]"
+python -m pip install -e ".[ml,dev]"
+python scripts/build_rust.py      # builds the Rust engine module (needs a Rust toolchain)
 ```
 
-The three extras pull in optional dependencies:
+The two extras pull in optional dependencies:
 
 - `ml` — PyTorch (needed for all training and any model loading).
-- `inference` — FastAPI + uvicorn (needed only if you want to run the HTTP service).
 - `dev` — pytest, hypothesis, pip-tools (needed only if you want to run the tests).
 
-If you only want to run the inference service against a pre-trained artifact, install just `[inference]`. If you want to retrain from scratch you need `[ml]` too.
+The rules engine is Rust (`rust/core`, [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md)). Python loads it as the `tichu_rs` module, which `scripts/build_rust.py` compiles into `src/tichu_rust/`; rebuild it after any change under `rust/`.
 
 ---
 
 ## The command-line tools
 
-After installing the package, eight tools become available on your PATH. Each is described below. Every one of them accepts `--help` for the full flag list.
+After installing the package, six tools become available on your PATH. Each is described below. Every one of them accepts `--help` for the full flag list.
 
 ### `parse_bsw`
 
-**What it does:** Reads `.tch` files (the format that the BSW online Tichu server uses to log games), parses them into structured records, replays each round through the engine to validate it (see [ADR-0008](docs/adr/0008-bsw-replay-validation.md)), and writes the validated records out as Parquet shards — one shard per decision type. Each row represents one decision a human made: which card to play, which direction to send a schupfen card, what rank to wish for, etc. The pipeline is fully streaming — bounded memory regardless of corpus size (see [ADR-0009](docs/adr/0009-bsw-ingest-streaming-pipeline.md)).
+**What it does:** Reads `.tch` files (the format that the BSW online Tichu server uses to log games), parses them into structured records, replays each round through the Rust engine to validate it (see [ADR-0008](docs/adr/0008-bsw-replay-validation.md)), and writes the validated records out as Parquet shards — one shard per decision type. Each row represents one decision a human made: which card to play, which direction to send a schupfen card, what rank to wish for, etc. The pipeline is fully streaming — bounded memory regardless of corpus size (see [ADR-0009](docs/adr/0009-bsw-ingest-streaming-pipeline.md)).
 
 **When you'd run it:** Once at the start of your pipeline, against either a directory of raw `.tch` files or the indexed-blob archive produced by `tools/compress.py`.
 
@@ -275,54 +275,15 @@ The `--only {grand,tichu}` flag trains just one of the two networks. By default 
 
 ---
 
-### `train_belief`
+### Matches between exports: `scripts/rust_match.py`
 
-**What it does:** Trains a **belief model** — a network that, given the public game history, predicts which cards are in each opponent's hand. This is not used by the inference service in phase 1; it exists as a phase-2 enabler for search-based agents (e.g. ISMCTS) that need to sample plausible opponent hands.
-
-**When you'd run it:** Optional. Run it once you have parquet shards if you want a belief-model checkpoint for future experimentation.
+**What it does:** Plays two exported bots against each other on the Rust engine over a fixed pool of Starting Positions, every deal twice with the seats swapped, and prints the average margin per Round with a paired bootstrap CI. This is the ship check; the co-train's promotion gate plays the same match.
 
 ```bash
-train_belief --config configs/belief_smoke.yaml --run-dir runs/belief/smoke
+python scripts/rust_match.py data/export/<candidate> data/export/<champion> --deals 80000
 ```
 
-**Outputs:** `step.csv`, `epoch.csv`, `calibration.csv` (a 10-bucket reliability table — predicted probability vs. empirical frequency, your calibration sanity check), and `checkpoints/belief_final.bin`. The belief checkpoint is explicitly **not** loaded by the inference service.
-
----
-
-### `eval_matrix`
-
-**What it does:** Runs the project's headline quality benchmark. Two modes:
-
-**Tournament mode (default):** plays an all-vs-all tournament among any set of named agents over a fixed pool of 10,000 deals. For every pair of agents it plays each deal twice with the seats swapped (this cancels the structural advantage of being the Mahjong holder), then reports the average score delta with a 95% bootstrap confidence interval. The output is a tidy Parquet that's also pretty-printed to stdout.
-
-```bash
-eval_matrix --config configs/eval_matrix.yaml
-```
-
-A minimal config looks like:
-
-```yaml
-deal_pool: artifacts/deal_pool_10k.parquet   # produced by tichu_eval.deal_pool
-n_deals: 100                                  # subset of the pool head
-agents:
-  - {name: random, factory: random, kwargs: {seed: 0}}
-  - {name: rule,   factory: rule,   kwargs: {}}
-bootstrap_iters: 1000
-seed: 0
-output: artifacts/eval_matrix.parquet
-```
-
-**Held-out move-prediction mode:** loads a directory of held-out `.tch` files (games never seen during training), walks each one through the engine, and asks each agent what it would have done at every decision point. Reports top-1 accuracy always; top-5 only for agents that implement `rank_actions` (learned agents do; the rule-based and random ones don't).
-
-```bash
-eval_matrix --config configs/eval_move_pred.yaml \
-            --mode move_prediction \
-            --held-out data/held_out_tch/
-```
-
-**Outputs:** A Parquet (tournament) or CSV (move-prediction) file with one row per (agent, decision_type) — plus the same data pretty-printed to stdout so you can read it without opening the file.
-
-The smoke test for this CLI verifies that `RuleAgent` beats `RandomAgent` over 100 deals with a positive margin — if that ever fails, you know something has broken in the orchestrator, the legality checking, or the score accounting.
+The Behavioral Drift Benchmark (`python -m tichu_training.cli.drift_benchmark --config ...`) plays the same way and compares how a champion plays against its BC, metric by metric.
 
 ---
 
@@ -354,32 +315,9 @@ ONNX export is documented as a follow-up; the CLI explicitly rejects `--format o
 
 ---
 
-### `serve_inference`
+### The bot service
 
-**What it does:** Starts the HTTP inference service. The service loads four agents at startup — one per difficulty level — and serves them through three endpoints. It is **stateless**: no per-game memory between requests, so you scale it horizontally by adding replicas behind a load balancer.
-
-**When you'd run it:** When you want to actually use the trained AI inside a game server.
-
-```bash
-serve_inference --config configs/serve.yaml          # binds the port
-serve_inference --config configs/serve.yaml --no-serve  # builds the app but exits — for smoke testing
-serve_inference --config configs/serve.yaml --port 9000  # override port from CLI
-```
-
-A serve config looks like this:
-
-```yaml
-agents:
-  easy:   {factory: rule}
-  medium: {factory: ml, checkpoint: artifacts/exported/policy_small.pt}
-  hard:   {factory: ml, checkpoint: artifacts/exported/policy.pt}
-  master: {factory: ml, checkpoint: artifacts/exported/policy_awr.pt}
-port: 8000
-```
-
-The four difficulty slots are required. If any of the listed checkpoints fails its version check at startup, the service refuses to start — you get a clear error rather than silently broken predictions.
-
-The endpoint contract is described in detail in the next section.
+The service that plays on the website is written in Rust (`rust/service`, [ADR-0050](docs/adr/0050-one-rules-engine-in-rust-training-in-python.md)). `scripts/deploy.py` builds its image from `rust/Dockerfile` with an export dir and deploys it; [rust/README.md](rust/README.md) says how to build and run it by hand. The Python service was removed in phase 6 of ADR-0050 and is kept under the git tag `pre-phase-6`.
 
 ---
 
@@ -429,8 +367,8 @@ train_bc \
   --refine-from runs/bc/v1/checkpoints/<latest>.bin \
   --device  cuda --workers 11
 
-# 6. Evaluate every checkpoint against the others.
-eval_matrix --config configs/eval_matrix.yaml
+# 6. Compare a candidate export with the current one (see "Matches between exports").
+python scripts/rust_match.py artifacts/exported/ data/export/<current> --deals 80000
 
 # 7. Export the checkpoints you want to ship to TorchScript.
 export_model \
@@ -442,8 +380,8 @@ export_model \
   --output            artifacts/exported/ \
   --benchmark
 
-# 8. Start the inference server.
-serve_inference --config configs/serve.yaml
+# 8. Build and deploy the Rust service with the export (see docs/deploy.md).
+python scripts/deploy.py
 ```
 
 For early experimentation, replace each `*_full.yaml` with the matching `*_smoke.yaml`. `configs/bc_smoke.yaml` uses a synthetic dataset for engine-independent testing; `configs/bc_smoke_parquet.yaml` runs the real replay-on-the-fly path against the 100k parquet manifest with a smaller model — combine with `--max-examples` for sub-minute end-to-end smokes against real data.
@@ -452,72 +390,7 @@ For early experimentation, replace each `*_full.yaml` with the matching `*_smoke
 
 ## The inference HTTP service
 
-Once `serve_inference` is running, you interact with it through three endpoints. All payloads are JSON.
-
-### `POST /act`
-
-The single endpoint a game server uses to ask "what should this player do?".
-
-**Request body:**
-
-```json
-{
-  "difficulty": "hard",
-  "private_state": {
-    "player": 0,
-    "hand": [3, 7, 14, 21, 28, 35, 42, 49, 50, 51, 52, 53, 54, 55],
-    "public": {
-      "current_player": 0,
-      "hand_sizes": [14, 14, 14, 14],
-      "scores": [0, 0],
-      "trick": {"plays": [], "leader": null, "passes": []},
-      "mahjong_wish": null,
-      "pending_decision": null,
-      "round_points_by_player": [0, 0, 0, 0],
-      "out_order": [],
-      "tichu_callers": [],
-      "grand_tichu_callers": []
-    }
-  }
-}
-```
-
-- `difficulty` is one of `"easy"`, `"medium"`, `"hard"`, `"master"`. Each maps to a different agent loaded at startup — `easy` is rule-based (no ML), the other three are learned policies of increasing quality.
-- `private_state` is a JSON-serialized `PrivateState`: the acting player's hand plus everything they can see about the public game state. **Cards are encoded as integer IDs from 0 to 55**, matching the canonical deck order in `tichu_engine.deck.fresh_deck()`. The codec round-trips: whatever the codec serializes, it can also deserialize back to an exact `PrivateState`.
-
-**Response body:**
-
-```json
-{
-  "action": {"kind": "Pair", "cards": [3, 7]},
-  "action_index": null,
-  "fallback_used": false
-}
-```
-
-- `action` is the engine action the AI chose, serialized the same way the codec serializes combinations. The `kind` tag tells you which variant (e.g. `"Single"`, `"Pair"`, `"Triple"`, `"FullHouse"`, `"Straight"`, `"PairStep"`, `"FourOfAKindBomb"`, `"StraightFlushBomb"`, `"Pass"`, `"DragonGive"`, `"MahjongWish"`, `"SchupfenPass"`).
-- `fallback_used` is `true` if the inference path failed (NaN logits, model exception, no legal action with positive probability) and the service fell back to picking a random legal action. **The action returned is always legal**, even in the fallback case — the game never stalls.
-
-**Error responses:**
-
-- `400 Bad Request` if the difficulty is unknown or the `private_state` payload is malformed.
-- The service returns `503` from `/health` if any agent failed to load, but `/act` itself won't hit that case — startup would have raised before binding the port.
-
-### `GET /health`
-
-Returns 200 with `{"status": "ok", "agents": ["easy", "hard", "master", "medium"]}` when every configured agent is loaded and ready. Use this as a load-balancer health probe.
-
-### `GET /metrics`
-
-Returns Prometheus-format text. Exposed metrics:
-
-- `tichu_requests_total{difficulty="..."}` — counter, total `/act` requests per difficulty.
-- `tichu_fallback_total{difficulty="..."}` — counter, total fallback events per difficulty.
-- `tichu_latency_p50_ms`, `tichu_latency_p95_ms`, `tichu_latency_p99_ms` — gauges, rolling-window latency over the last 200 requests.
-
-### What "stateless" means here
-
-The service holds no per-game or per-session memory. Every request carries the full game state. This is on purpose: it means you can run multiple replicas behind a load balancer and route requests to whichever is free, without having to pin a game to a specific replica.
+The Rust service answers `POST /act`, `POST /call`, `GET /health` and `GET /metrics`. The JSON bodies are defined in `rust/core/src/wire.rs`; [rust/README.md](rust/README.md) describes the service. It holds no per-game memory: every request carries the whole game, so replicas can sit behind a load balancer.
 
 ---
 
@@ -525,22 +398,21 @@ The service holds no per-game or per-session memory. Every request carries the f
 
 ```
 src/
-  tichu_engine/             # rules engine: cards, combinations, legality, scoring
-  tichu_ml/                 # the Agent interface + Random/Rule baselines + registry
   tichu_training/           # everything that produces a checkpoint
-    bsw/                    #   .tch parser, replay validator, parquet writer
+    cards/                  #   Card names and the 56 card slots (no rules)
+    bsw/                    #   .tch parser, records, parquet and bundle writer (replays in Rust)
     ratings/                #   TrueSkill rating computation
     bc/                     #   trunk + heads + masked loss + training loop
     awr/                    #   value baseline + AWR weight + refinement loop
-    belief/                 #   opponent-hand prediction model + training
+    ppo/                    #   co-training: Rust rollout, update, promotion gate
     cli/                    #   one module per CLI tool
-    action_space.py         #   the canonical 1,809-action space
-    featurizer.py           #   PrivateState -> 224-dim feature vector (v4)
+    action_space.py         #   the Action Space layout (1,809 Intents, v1)
+    featurizer.py           #   the Feature Vector layout (965 dims, v8)
     checkpoint.py           #   versioned on-disk checkpoint wrapper
-  tichu_eval/               # tournament harness + held-out move prediction
+  tichu_eval/               # Starting-Position Pool, Rust matches, drift benchmark
   tichu_export/             # TorchScript export primitive + latency benchmark
-  tichu_inference/          # FastAPI service + ML agent adapter + codec
-    cli/serve.py            #   the serve_inference CLI
+  tichu_rust/               # loads the tichu_rs module built from rust/python
+rust/                       # the Rust engine, the bot service and the tichu_rs module
 
 tests/                      # mirrors the src/ layout — one test dir per package
 configs/                    # example YAML configs (each command has a *_smoke.yaml)
@@ -553,14 +425,14 @@ tools/                      # standalone scripts (uv-script format) — data ing
 
 A couple of design notes worth knowing:
 
-- **`tichu_engine` is import-free of any ML side.** The engine knows nothing about PyTorch, the action space, or the featurizer. This means it stays small and easy to test, and it remains usable if you ever want to plug in a different ML stack.
+- **One rules engine, in Rust.** Training, matches, the corpus build and the bot service all run `rust/core`; Python trains nets and never decides a rule. A rule change goes into `rust/core` with its fixtures (`rust/README.md`, "Checks").
 - **The training side never imports the inference side, and vice versa.** Once an artifact is exported, the inference service can load it without any training dependencies. This is enforced by structure: `tichu_export.torchscript.load_exported` lives in a package that depends only on torch.
 
 ---
 
 ## Running the tests
 
-The test suite is the most thorough piece of documentation. There are 624 tests and they run in about 2 minutes.
+The test suite is the most thorough piece of documentation. The Python suite (about 680 tests) runs in about 2 minutes once `scripts/build_rust.py` has built the engine module; `cargo test --workspace --exclude tichu-py` in `rust/` checks the rules against the frozen fixtures.
 
 ```bash
 # Run everything except the slow-marked tests:
@@ -570,11 +442,8 @@ python -m pytest -q
 # latency gate):
 python -m pytest -q -m ""
 
-# Run just the inference-side tests:
-python -m pytest tests/inference -q
-
 # Run a single test by name:
-python -m pytest tests/eval/test_tournament.py::test_rule_beats_random_on_100_deals
+python -m pytest tests/eval/test_drift_arms.py::test_aa_null_run_finds_no_drift
 ```
 
 Every CLI has a smoke test that does the full thing on a tiny synthetic dataset. Reading those tests is a good way to see what a real invocation looks like.
@@ -588,8 +457,7 @@ State as of 2026-12-08, with featurizer v8 served (`cotrain_v8_rulesfix_iter9728
 **Serving and the website (tichu-nuxt)**
 
 - **No closing-Pass Bomb Window on the website.** The served model is trained with the final-pass Bomb Window of [ADR-0047](docs/adr/0047-final-pass-bomb-window.md), but tichu-nuxt does not poll at the closing Pass yet, so the live bot never gets that chance. Polls into an empty trick are answered with Pass.
-- **Strict serving mode is off in the Docker image.** `require_v7` / `require_v8` are on in the v8 serve configs, but `configs/serve_docker.yaml` does not enable them, so a client that drops a v6–v8 field is served on zero-filled inputs instead of getting a 400.
-- **Parity on recorded website games is not built.** `scripts/check_parity.py` checks the training drivers and `/act` bodies; replaying recorded tichu-nuxt matches needs an exporter on the tichu-nuxt side (see `docs/notes/2026-12-05-training-loop-rules-review.md`).
+- **Parity on recorded website games is not built.** Replaying recorded tichu-nuxt matches needs an exporter on the tichu-nuxt side (see `docs/notes/2026-12-05-training-loop-rules-review.md`).
 
 **Rules the training contract leaves out on purpose** (`docs/notes/2026-12-05-training-loop-rules-review.md`, §2)
 

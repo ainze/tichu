@@ -37,17 +37,16 @@ _RATE_WINDOW = 100
 log = logging.getLogger("parse_bsw")
 
 
-# Tasks the consolidated pass can materialise (ADR-0020). Belief is valid as
-# an explicit task (ADR-0021) but is GATED OUT of `all`: it is play-scale and
-# Phase-2-only, so it is materialised only when named explicitly.
-_IMPLEMENTED_BUNDLE_TASKS: tuple[str, ...] = ("bc", "calls", "schupfen", "belief")
+# Tasks the consolidated pass can materialise (ADR-0020). The belief task
+# (ADR-0021) went with the Python engine in phase 6 of ADR-0050.
+_IMPLEMENTED_BUNDLE_TASKS: tuple[str, ...] = ("bc", "calls", "schupfen")
 _DEFAULT_ALL_TASKS: tuple[str, ...] = ("bc", "calls", "schupfen")
 
 
 def _resolve_bundle_dirs(root: str | None, tasks_arg: str) -> dict[str, Path] | None:
     """Map `--bundle-out-dir ROOT` + `--bundle-tasks` to a {task: ROOT/task}
-    dict, or None if no root was given. `all` expands to every task except the
-    gated belief. Raises ValueError on unknown tasks."""
+    dict, or None if no root was given. `all` expands to every task. Raises
+    ValueError on unknown tasks."""
     if not root:
         return None
     if tasks_arg.strip() == "all":
@@ -76,8 +75,7 @@ def main(argv: list[str] | None = None) -> int:
                         "Select tasks with --bundle-tasks. Omit for manifest-only runs.")
     p.add_argument("--bundle-tasks", default="all", metavar="LIST",
                    help="Comma-separated tasks to materialise when --bundle-out-dir is set: any of "
-                        f"{','.join(_IMPLEMENTED_BUNDLE_TASKS)}, or 'all' (= all implemented; belief "
-                        "is gated and must be named explicitly once available). Default 'all'.")
+                        f"{','.join(_IMPLEMENTED_BUNDLE_TASKS)}, or 'all'. Default 'all'.")
     p.add_argument("--skip-forced-play", action="store_true",
                    help="Drop Forced Play Decisions (exactly one legal Intent) from the bc bundle "
                         "(ADR-0044). Same rows as materialise_bc --skip-forced-play; without it the "
@@ -102,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workers", type=int, default=1, metavar="N",
                    help="Number of replay worker processes (default 1 = single-threaded). "
                         "Forced to 1 when --game-id is set so debug output remains in-process.")
+    p.add_argument("--engine", choices=("rust",), default="rust",
+                   help="Engine that replays the Rounds: the Rust engine (ADR-0050).")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -207,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_forced_play=args.skip_forced_play,
             bundle_resume=args.bundle_resume,
             on_game_done=_on_game_done,
+            engine=args.engine,
         )
     finally:
         bar.close()

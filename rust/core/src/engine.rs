@@ -476,7 +476,7 @@ impl Game {
 
     /// When the current seat's Pass would end the trick and somebody may still bomb:
     /// the state after that Pass with the trick open, and the seats to ask in order.
-    fn final_pass_window(&self) -> Option<(Game, VecDeque<u8>)> {
+    pub fn final_pass_window(&self) -> Option<(Game, VecDeque<u8>)> {
         let p = &self.public;
         let passer = p.current;
         let leader = p.trick.leader?;

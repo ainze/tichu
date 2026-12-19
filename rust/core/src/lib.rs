@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod belief;
 pub mod bot;
+pub mod bsw;
 pub mod cards;
 pub mod codec;
+pub mod drift;
 pub mod engine;
 pub mod features;
 pub mod kernels;
@@ -11,4 +13,5 @@ pub mod ranges;
 pub mod rule;
 pub mod search;
 pub mod table;
+pub mod trace;
 pub mod wire;

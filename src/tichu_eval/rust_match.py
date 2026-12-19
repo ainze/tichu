@@ -1,12 +1,10 @@
 """Seat-swapped matches played by the Rust engine, nets forwarded in batches on
 one device (ADR-0050 phase 3).
 
-`play_positions_rust` is a drop-in for `tournament._play_pair_full` and
-`lockstep.play_positions_lockstep` with greedy v8 `MLAgent`s: the same
+`play_positions_rust` plays greedy v8 exports against each other and returns
 `(totals, call_bonuses)`, two entries per Position. Rust plays every Round
-(`tichu_rs.Table`) and decides from the logits the way `MLAgent` does
-(`rust/core/src/bot.rs`, checked by `answer_check`); Python only runs the four
-nets of each agent on all waiting Decisions at once.
+(`tichu_rs.Table`) and decides from the logits (`rust/core/src/bot.rs`); Python
+only runs the four nets of each agent on all waiting Decisions at once.
 """
 from __future__ import annotations
 
@@ -15,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from tichu_engine.card_slots import card_slot
+from tichu_training.cards.slots import card_slot
 
 
 @dataclass
@@ -30,10 +28,18 @@ class MatchNets:
 
 def load_match_nets(checkpoint_path, schupfen_path, tichu_call_path, grand_call_path,
                     *, device: str = "cpu", **_ignored) -> MatchNets:
-    """Load an export the way `MLAgent` does (version checks included); takes the
-    gate's agent kwargs. Only v8 exports that take the legal mask are supported."""
-    from tichu_inference.ml_agent import (
-        exported_uses_legal_mask, load_policy_module, load_standalone_net)
+    """Load an export with its version checks (the featurizer and, for the policy,
+    the action space); takes the gate's agent kwargs. Only v8 exports that take the legal mask are supported."""
+    from tichu_export.torchscript import exported_uses_legal_mask, load_exported
+    from tichu_training.action_space import ACTION_SPACE_VERSION
+    from tichu_training.featurizer import FEATURIZER_VERSION
+
+    def load_policy_module(p):
+        return load_exported(p, expected_featurizer_version=FEATURIZER_VERSION,
+                             expected_action_space_version=ACTION_SPACE_VERSION)
+
+    def load_standalone_net(p):
+        return load_exported(p, expected_featurizer_version=FEATURIZER_VERSION)
 
     if not exported_uses_legal_mask(checkpoint_path):
         raise ValueError(f"{checkpoint_path}: the Rust match needs a policy that takes the legal mask")
@@ -54,9 +60,9 @@ def _bits(cards) -> int:
 def _table_inputs(positions):
     hands, prefixes, scores, agents = [], [], [], []
     for pos in positions:
-        h = [_bits(x) for x in pos.state.hands]
+        h = [_bits(x) for x in pos.hands]
         p = [_bits(x) for x in pos.grand_prefixes]
-        s = tuple(pos.state.public.scores)
+        s = tuple(pos.scores)
         for seating in ((0, 1, 0, 1), (1, 0, 1, 0)):
             hands.append(h)
             prefixes.append(p)

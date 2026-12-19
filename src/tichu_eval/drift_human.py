@@ -1,8 +1,8 @@
 """Behavioral Drift Benchmark — the human reference, from replayed BSW games.
 
-Each human Round is replayed through the engine (`replay_round`) and every
-Decision is logged by the SAME `decision_row` the agents use, so a human rate has
-exactly the agents' definition. The result is a `DriftLog` with its own `arm`
+Each human Round is replayed in Rust (`tichu_rs.drift_bsw`) and every Decision
+is logged by the SAME row code as the agents' Rounds, so a human rate has exactly
+the agents' definition. The result is a `DriftLog` with its own `arm`
 name, shaped like the BC arm: every measured team is one `half` (half = team),
 so every metric runs on it unchanged.
 
@@ -20,84 +20,13 @@ The replay pre-populates every Tichu caller from the start of the Round. A
 recorder reading that directly would show a partner as "called" before they
 called, so callers are re-added in the order their call lines appear.
 """
-
 from __future__ import annotations
-
-import dataclasses
-from collections import Counter
 
 import pandas as pd
 
-from tichu_engine.legality import BombInterrupt, Pass
-from tichu_engine.state import GameState, grand_tichu_decision_state
-from tichu_eval.drift_arms import DriftLog
-from tichu_eval.drift_recorder import RoundLog, RoundTracker, decision_row, round_row
-from tichu_eval.play_full import _call_bonus, _decision_kind
-from tichu_training.bsw.records import rounds_with_start_scores
-from tichu_training.bsw.replay import replay_round
+from tichu_eval.drift_arms import DriftLog, _decision_rows, _round_row
 
 _TARGET = 1000
-
-
-def record_human_round(parsed, *, deal: int, game, subject_teams,
-                       start_scores: tuple[int, int] = (0, 0)) -> list[RoundLog] | None:
-    """Replay one parsed human Round and log it once per team in `subject_teams`
-    (half = team). None when the Round does not replay cleanly. `start_scores` is
-    the game score at the start of the Round (#104): the Round replays from it,
-    as the BC rows do."""
-    result = replay_round(parsed, start_scores=start_scores)
-    if result.illegal_action is not None:
-        return None
-    grand = frozenset(parsed.grand_tichu_callers)
-    tracker = RoundTracker()
-    rows: list[tuple] = []   # (seat, kind, state, action)
-
-    for seat in range(4):
-        # The same state shape `play_full_round` asks the agents on.
-        grand_state = grand_tichu_decision_state(
-            parsed.pre_deal_hands, seat, start_scores=start_scores)
-        rows.append((seat, "grand", grand_state, seat in grand))
-
-    called: set[int] = set()
-    asked_tichu: set[int] = set()
-    for (parsed_action, action), state in zip(result.decisions, result.pre_decision_states):
-        if parsed_action.kind in ("tichu", "grand_tichu"):
-            if parsed_action.kind == "tichu":
-                called.add(parsed_action.player)
-            continue
-        if state is None:                          # a phantom BSW pass line
-            continue
-        if isinstance(action, BombInterrupt):      # a taken Bomb Window: declines are unlogged
-            tracker.observe("play", action.bomb)
-            continue
-        view = _with_callers(state, grand=grand, tichu=called)
-        kind = _decision_kind(state.public.pending_decision)
-        seat = parsed_action.player
-        if (kind == "play" and not isinstance(action, Pass)
-                and seat not in asked_tichu and seat not in grand):
-            # The agents are asked for Tichu once, at their first non-Pass Play.
-            asked_tichu.add(seat)
-            before_own = _with_callers(state, grand=grand, tichu=called - {seat})
-            rows.append((seat, "tichu", before_own, seat in parsed.tichu_callers))
-        tracker.observe(kind, action)
-        rows.append((seat, kind, view, action))
-
-    out_order = _out_order(parsed.plays)
-    first_out = out_order[0] if out_order else None
-    bonus = _call_bonus(grand, frozenset(parsed.tichu_callers), first_out)
-    logs = []
-    for team in subject_teams:
-        subject = frozenset((team, team + 2))
-        log = RoundLog()
-        log.decisions = [decision_row(seat, kind, st, a, deal=deal, half=team, subject=subject)
-                         for seat, kind, st, a in rows]
-        log.round = round_row(
-            deal=deal, half=team, subject_team=team, totals=parsed.ergebnis, call_bonus=bonus,
-            grand_callers=sorted(grand), tichu_callers=sorted(parsed.tichu_callers),
-            out_order=out_order, tricks_won=None, tricks_total=None, tracker=tracker,
-        )
-        logs.append(log)
-    return logs
 
 
 def human_log(games, *, name: str, n_rounds: int, decile_of: dict | None = None,
@@ -110,6 +39,11 @@ def human_log(games, *, name: str, n_rounds: int, decile_of: dict | None = None,
     Every row carries the Game it came from (`game`, `round_index`) and each
     Round the Game's real length in Rounds (`game_length`, NaN if the Game never
     reached 1000) for the Rounds-per-Game reference."""
+    import tichu_rust
+    from tichu_training.bsw.records import rounds_with_start_scores
+    from tichu_training.bsw.rust_replay import _bits, round_input
+
+    rs = tichu_rust.load()
     decisions: list[dict] = []
     rounds: list[dict] = []
     deal = 0
@@ -119,21 +53,25 @@ def human_log(games, *, name: str, n_rounds: int, decile_of: dict | None = None,
             teams = _teams(parsed, decile_of, min_decile)
             if not teams:
                 continue
-            logs = record_human_round(parsed, deal=deal, game=game.game_id,
-                                      subject_teams=teams, start_scores=start)
-            if logs is None:
+            try:
+                inp = round_input(parsed, start)
+            except ValueError:
                 continue
+            got = rs.drift_bsw([(inp, [_bits(h) for h in parsed.pre_deal_hands],
+                                 tuple(parsed.ergebnis), sum(1 << s for s in parsed.tichu_callers))])[0]
+            if got is None:
+                continue
+            rows, o = got
             extra = {"arm": name, "game": game.game_id, "round_index": parsed.round_index}
-            for log in logs:
-                decisions.extend({**d, **extra} for d in log.decisions)
-                rounds.append({**log.round, **extra, "game_length": length})
+            for team in teams:
+                subject = frozenset((team, team + 2))
+                decisions.extend(_decision_rows([dict(r) for r in rows], deal=deal, half=team,
+                                                subject=subject, extra=extra))
+                rounds.append({**_round_row(o, deal=deal, half=team, subject_team=team),
+                               **extra, "game_length": length})
             deal += 1
             if deal >= n_rounds:
-                return _to_log(decisions, rounds)
-    return _to_log(decisions, rounds)
-
-
-def _to_log(decisions, rounds) -> DriftLog:
+                return DriftLog(decisions=pd.DataFrame(decisions), rounds=pd.DataFrame(rounds))
     return DriftLog(decisions=pd.DataFrame(decisions), rounds=pd.DataFrame(rounds))
 
 
@@ -144,24 +82,6 @@ def _teams(parsed, decile_of, min_decile) -> tuple[int, ...]:
         handle = parsed.handles[seat]
         return bool(handle) and (decile_of or {}).get(handle, -1) >= min_decile
     return tuple(t for t in (0, 1) if strong(t) and strong(t + 2))
-
-
-def _with_callers(state: GameState, *, grand, tichu) -> GameState:
-    public = dataclasses.replace(state.public, grand_tichu_callers=frozenset(grand),
-                                 tichu_callers=frozenset(tichu))
-    return dataclasses.replace(state, public=public)
-
-
-def _out_order(plays) -> tuple[int, ...]:
-    """Seats in the order they emptied their 14-card Hand (Bomb interrupts count)."""
-    played: Counter = Counter()
-    out: list[int] = []
-    for a in plays:
-        if a.kind == "play":
-            played[a.player] += len(a.cards)
-            if played[a.player] >= 14 and a.player not in out:
-                out.append(a.player)
-    return tuple(out)
 
 
 def _game_length(game) -> float:
