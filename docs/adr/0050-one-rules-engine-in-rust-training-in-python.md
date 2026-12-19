@@ -48,4 +48,6 @@ The Python engine, the Python bot service and every caller that needed them are 
 - **Rule checks**: the Python engine's answers are frozen as fixtures (`rust/core/tests/data`, `tests/rust/data`). A rule change edits `rust/core` and those fixtures together, and the PR says which answers moved and why.
 
 Card names and slots stay in Python (`tichu_training.cards`), because the corpus parser and the exports name cards; they hold no rules.
+Older ADRs and notes name modules, scripts and configs that phase 6 deleted. Those paths are records, not pointers into today's tree: look them up at the tag, e.g. `git show pre-phase-6:src/tichu_engine/engine.py`.
+
 

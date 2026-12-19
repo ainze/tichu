@@ -1,6 +1,6 @@
 # ADR-0044: Featurizer v7 — additive Rich History block, Legal-Mask Trunk Input, forced-row corpus drop
 
-- **Status:** Accepted (design). Not yet built.
+- **Status:** Accepted and built (v7, served as iter-15360). The layout is superseded by [ADR-0046](0046-featurizer-v8-non-additive-seat-relative.md) (v8). The Rich History Block, the Legal-Mask Trunk Input and the Forced Play Decision drop are still in use.
 - **Date:** 2026-08-01
 - **Reclaims the "v7" name from** [ADR-0039](0039-featurizer-v7-trick-point-stakes-and-current-winner.md), which proposed a *different* v7 (trick point-stakes + current-trick winner), was **Rejected**, and was never built. No `FEATURIZER_VERSION` ever shipped as `"v7"`, so the stamp is free. A reader finding two "v7" ADRs should read 0039 as a dead proposal and this one as the live definition.
 - **Related:** [ADR-0038](0038-featurizer-v6-played-by-and-schupfen-received.md) (the v6 engine-accumulator pattern this extends), [ADR-0028](0028-belief-input-compressed-history-projections.md) (B-core, which the Rich History Block supersets), [ADR-0041](0041-belief-ev-value-gate.md) (where the block came from), [ADR-0040](0040-frozen-reference-vine-pooled-ratchet.md) (the −2.69 wishfix-vs-cpfix3328 gap this run must close), [PR #80](https://github.com/ainze/tichu/pull/80) (the legal-mask pre-check), [ADR-0014](0014-pre-featurise-bc-corpus.md) / [ADR-0019](0019-bit-pack-materialised-bundle.md) (the bundle this re-materialises).

@@ -1,6 +1,6 @@
 # ADR-0026: The Full-strength Tournament parallelises across processes, chunked over Positions
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md): matches run in one process on the Rust engine, with the nets batched on the GPU. The process pool is deleted.
 - **Date:** 2026-06-01
 - **Related:** [ADR-0025](0025-full-strength-tournament-is-the-only-variant-and-includes-calls.md)
 

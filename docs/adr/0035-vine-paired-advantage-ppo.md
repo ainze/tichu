@@ -4,6 +4,8 @@ status: closed
 
 # Vine / paired-advantage PPO — give the play head the luck-free signal PPO never had
 
+> **Update 2026-12-18:** the code (`ppo/vine.py` and its scripts), "retained" when this closed, was deleted in [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6 and is at tag `pre-phase-6`.
+
 > **CLOSED 2026-06-13.** Built and run across three variants. Fixed-anchor vine is
 > EV-neutral-and-safe but flat (v1 +0.45 @ 2400, v2 +0.23 @ 75); the re-anchoring
 > escalation regressed −23.59 via self-play co-drift (full arc in the addenda

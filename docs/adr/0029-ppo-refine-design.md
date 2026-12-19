@@ -1,4 +1,6 @@
-# PPO Refine design
+# ADR-0029: PPO Refine design
+
+- **Status:** Closed 2026-06-03. Built and run; v1 never beat `master`, so nothing shipped (see *Run result* below). The successor that did work is [ADR-0034](0034-full-stack-cotraining-ppo.md); the on-turn-only limit on bombs is lifted by [ADR-0045](0045-interrupt-cotrain-bomb-windows-always-on.md).
 
 We will sharpen the BC Checkpoint with **PPO Refine** — online self-play through
 the rules engine, warm-started from BC and KL-anchored to the frozen BC policy —

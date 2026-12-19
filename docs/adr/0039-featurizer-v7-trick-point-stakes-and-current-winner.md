@@ -8,7 +8,7 @@
 This ADR's H2 rests on the claim that `trick.leader` is the *opener* and the
 current *winner* (`plays[-1].player`) is a distinct, un-featurised player. **That
 is wrong for this engine.** `Trick.add_play` sets `leader = player` on every play
-([state.py:53](../../src/tichu_engine/state.py)), so `Trick.leader` is always the
+([state.py:53](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_engine/state.py)), so `Trick.leader` is always the
 last player to play the top Combination — i.e. the current winner itself. There is
 no separate opener. Therefore `current_trick_winner` = `(plays[-1].player - self)%4`
 is **byte-identical to v6's `trick_leader[4]`** = `(leader - self)%4`, and H2 adds

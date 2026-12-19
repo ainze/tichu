@@ -1,6 +1,6 @@
 # The Rust engine
 
-One rules engine for serving and, as ADR-0050 lands, for training. Three crates:
+The one rules engine, for serving, matches and training (ADR-0050). Three crates:
 
 - `core/` (`tichu-core`): rules, Featurizer, Action Space, nets, search, and the check tools in `core/src/bin`.
 - `service/` (`tichu-service`): the web service below.
@@ -10,9 +10,8 @@ One rules engine for serving and, as ADR-0050 lands, for training. Three crates:
 
 ## The service
 
-The bot service in Rust: the same `/act`, `/call`, `/health` and `/metrics` as
-`src/tichu_inference`, with all five Difficulties. Medium, Hard and Master play what
-Python plays. Grandmaster runs the Value Search of ADR-0049, but deals its imagined
+The bot service answers `/act`, `/call`, `/health` and `/metrics` with all five
+Difficulties ([contract](../documentation/INFERENCE_API.md)). Grandmaster runs the Value Search of ADR-0049, but deals its imagined
 hands with a ranges net (ADR-0051, `ranges.rs`) instead of at random, and plays them
 out with an int8 net. The export dir must hold `ranges.safetensors` next to the four
 nets; `scripts/train_ranges_net.py` trains it on self-play of the same net.
@@ -25,9 +24,11 @@ core/src/
 ├── bot.rs, rule.rs         # one answer from the nets; the Easy bot
 ├── search.rs               # Value Search, all play-outs of a stage in one batch
 ├── ranges.rs, belief.rs    # the ranges net and dealing by it; weighing past moves
-├── codec.rs                # the 14-byte action format of the frozen fixtures
+├── table.rs                # many rounds side by side: matches and the co-train rollout
+├── bsw.rs, drift.rs        # corpus replay; Behavioral Drift Benchmark rows
+├── codec.rs, trace.rs      # the 14-byte action format of the frozen fixtures, and their check
 ├── wire.rs                 # JSON of the web API
-└── bin/                    # netbench, replaybench, trace_check, answer_check, match, belief_test
+└── bin/                    # match, belief_test, trace_check, answer_check, netbench, replaybench, searchbench
 service/src/main.rs         # the web service
 python/src/lib.rs           # tichu_rs
 ```

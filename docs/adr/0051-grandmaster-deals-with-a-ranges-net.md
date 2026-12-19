@@ -1,6 +1,6 @@
 # ADR-0051: Grandmaster deals its imagined hands with a ranges net
 
-- **Status:** Accepted 2026-12-15. In the image; not deployed yet.
+- **Status:** Accepted 2026-12-15. In the image (not deployed on that date).
 - **Date:** 2026-12-15
 - **Related:** [ADR-0049](0049-grandmaster-search-in-a-rust-service.md), [notes](../notes/2026-12-14-belief-weighted-deals.md)
 
@@ -20,7 +20,7 @@ of that (error 2.7), but needs 2,048 deals and about 3 seconds a move.
    then each rank Ace to 2) it predicts how many of those cards each of the other three
    seats holds, slot by slot, each split conditioned on the earlier ones. Suits are then
    dealt at random. Hard facts (hand sizes, the passed cards, a wish not followed) are
-   respected exactly; impossible splits are masked out. `rust/src/ranges.rs`,
+   respected exactly; impossible splits are masked out. `rust/core/src/ranges.rs`,
    `belief::deal_by_slots`.
 2. **Same input as the play net** (the 965 v8 features of the seat that searches), trunk
    3×512, a head of 256 per slot, 35 possible splits per slot.
@@ -50,7 +50,7 @@ Matches, every deal played twice with the teams swapped, points a round (95%):
 | **Ranges Grandmaster against iter15360** | **+28.1 [+24.8, +31.3]** | 5,000 |
 | Grandmaster (uniform) against iter15360 | +14.8 [+11.3, +18.1] | same 5,000 |
 
-The iter15360 matches run through `scripts/bridge_match.py` (v7 in Python, the service
+The iter15360 matches ran through `scripts/bridge_match.py` (deleted in phase 6 of ADR-0050, kept at tag `pre-phase-6`; v7 in Python, the service
 over HTTP); a control through the same bridge against Master gave +21.5 [+17.5, +25.3],
 in line with the direct +23.4.
 

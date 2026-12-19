@@ -1,6 +1,7 @@
 # ADR-0027: The Docker serving image maps difficulty tiers to skill deciles of a single BC checkpoint
 
 - **Status:** Accepted — amends [ADR-0024](0024-master-tier-conditions-on-top-skill-decile.md) for the containerised serving deployment
+- **Update 2026-12-18:** the Python image is replaced by the Rust service ([ADR-0049](0049-grandmaster-search-in-a-rust-service.md), [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6). Still in force: one export serves every ML tier, at Skill Decile 3 / 6 / 9.
 - **Date:** 2026-06-02
 - **Related:** [ADR-0003](0003-easy-difficulty-is-a-baseline.md), [ADR-0005](0005-inference-time-skill-conditioning.md), [ADR-0024](0024-master-tier-conditions-on-top-skill-decile.md)
 

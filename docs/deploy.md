@@ -7,17 +7,19 @@ that calls it at `http://tichu-inference:8000`. Images live in ECR repository
 pushes and points the service at a new tag. Stdlib Python only, no venv needed.
 
 ```powershell
-python scripts/deploy.py --model cotrain_v8_reanchor_all_iter12160            # build HEAD + that export, push, then ask
-python scripts/deploy.py --model cotrain_v8_reanchor_all_iter12160 --deploy   # build, push, deploy
-python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter12160   # promote / roll back, no build
+python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376            # build HEAD + that export, push, then ask
+python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376 --deploy   # build, push, deploy
+python scripts/deploy.py --tag <yyyyMMdd>-<sha>-cotrain_v8_rulesfix_iter37376   # promote / roll back, no build
 ```
 
 - **The image is code + weights.** Code is `HEAD` (a dirty tree is refused;
   a branch other than `main` or behind `origin/main` asks first). Weights are
   an export dir under `C:\workbench\tichu\data\export` (override with
   `--export-root`), passed as a BuildKit named context.
-  The dir must hold `policy.pt`, `schupfen.pt`, `tichu_call.pt` and
-  `grand_tichu_call.pt`.
+  The dir must hold `policy.pt`, `schupfen.pt`, `tichu_call.pt`,
+  `grand_tichu_call.pt` and `ranges.safetensors`. The last one is the ranges
+  net trained for that export (ADR-0051); the README pipeline shows how to
+  make it. Without it the script stops before it builds.
 - **Tags** are `yyyyMMdd-<git short sha>-<model>`. No `:latest`; the VM pins exact tags.
 - Built for `linux/amd64` with `docker buildx build --push`.
 - **Every question comes first** (branch warning, deploy menu, retyping the
@@ -27,17 +29,20 @@ python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter1216
   `.env.bak`), restarts only `tichu-inference`, waits up to 90s for `/health`,
   and checks the running container uses the new image. It prints the tag it
   replaced, so a rollback is `--tag <previous>`.
-- **Check the client contract.** `/health` reports `featurizer_version` and
-  `requires_v7` / `requires_v8`. A model that needs a newer featurizer than
-  tichu-nuxt sends answers `/act` with 400s, and the backend then falls back
-  to the rule bot. Healthy is not enough; compare these before and after.
+- **Check the client contract.** `/health` reports `featurizer_version`,
+  `model_id` and `requires_v7` / `requires_v8`. Strict input is off in the
+  image, so a field tichu-nuxt does not send is read as zeros and the bot
+  plays worse without an error. With `TICHU_REQUIRE_V7=1` and
+  `TICHU_REQUIRE_V8=1` in the compose block it answers 400 instead, and the
+  backend falls back to the rule bot. Healthy is not enough; compare these
+  before and after.
 - **Grandmaster** (ADR-0049): watch `tichu_search_total` (timeouts and errors
   serve Master's move) and `tichu_search_latency_p95_ms` on `/metrics` after a
   deploy. The website offers the level only when an admin switches it on.
 - **The image is the Rust service** (`rust/`) and holds one binary: no shell, no
   Python. Ask it for its health with
   `docker compose exec tichu-inference /tichu-service health`. Before the first
-  deploy, check that the `tichu-inference` block in `~/usolan/docker-compose.yml`
+  deploy of this image, check that the `tichu-inference` block in `~/usolan/docker-compose.yml`
   has no `command:` or `healthcheck:` written for the Python image. The server
   needs a CPU with AVX2; the script checks that before it builds.
 
@@ -58,7 +63,7 @@ ssh alias with `TICHU_SSH_HOST` and the AWS profile with `AWS_PROFILE`.
 with the currently running tag in `~/usolan/.env`:
 
 ```
-TICHU_INFERENCE_TAG=cotrain-v7-iter15360
+TICHU_INFERENCE_TAG=<yyyyMMdd>-<sha>-<model>
 ```
 
 The deploy script refuses to run until both are in place.

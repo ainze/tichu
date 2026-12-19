@@ -1,6 +1,6 @@
 # ADR-0038: Featurizer v6 — per-player `played_by`, self-only `schupfen_received`, cross-Trick negative-info channels, trick leader
 
-- **Status:** Proposed
+- **Status:** Accepted and built (v6). The layout is superseded by [ADR-0044](0044-featurizer-v7-rich-history-legal-mask-forced-row-drop.md) (v7) and [ADR-0046](0046-featurizer-v8-non-additive-seat-relative.md) (v8, the live one); the sections it introduced live on there, except `declined_top`, `lead_summary` and `pass_pressure`, which v8 dropped.
 - **Date:** 2026-06-14
 - **Supersedes (in part):** [ADR-0015](0015-featurizer-v3-drop-leaky-and-redundant-sections.md) — **Finding 3** (the rules-violation classification of `schupfen_received`) is **factually wrong** and is reversed here. ADR-0015's deferral of `played_by` (its rationale 5) is taken up here.
 - **Related:** [ADR-0017](0017-featurizer-v4-compact-trick-top-combo.md), [ADR-0019](0019-bit-pack-materialised-bundle.md), [ADR-0028](0028-belief-input-compressed-history-projections.md), [ADR-0024](0024-master-tier-conditions-on-top-skill-decile.md), [ADR-0027](0027-docker-serving-decile-mapped-single-bc-checkpoint.md), [ADR-0033](0033-perfect-info-critic-escape.md), [ADR-0034](0034-full-stack-cotraining-ppo.md)
@@ -15,7 +15,7 @@ The v5 featurizer (224 dims) carries **`seen_cards[56]`** — a position-less mu
 
 Two engine facts gate the change:
 
-1. **No play attribution exists in state.** `PublicState.played_cards_this_round` is a bare `frozenset[CardOrSpecial]` ([state.py:110](../../src/tichu_engine/state.py)). Per-player provenance is available *during* replay (the engine processes plays one at a time) but is discarded into the set. ADR-0015 rationale 5 flagged that `played_by` *"would require engine changes … adding fields to `PublicState` triggers ADR-level work."*
+1. **No play attribution exists in state.** `PublicState.played_cards_this_round` is a bare `frozenset[CardOrSpecial]` ([state.py:110](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_engine/state.py)). Per-player provenance is available *during* replay (the engine processes plays one at a time) but is discarded into the set. ADR-0015 rationale 5 flagged that `played_by` *"would require engine changes … adding fields to `PublicState` triggers ADR-level work."*
 
 2. **`schupfen_received` was removed on a false rules premise.** ADR-0015 Finding 3 deleted the v2 `schupfen_received` block (3 directions × 56) as a **rules violation** — *"the rules do not let them know which opponent vs their partner gave them which card."* This is **incorrect for Tichu / BSW**: Schupfen passes to *specific seats* and is collected from *specific seats*; the face-down rule enforces *simultaneity* (no one commits after seeing others' passes), **not anonymity of source**. The receiver legitimately knows the provenance of all three received cards. ADR-0015's secondary objection (a train/deploy mismatch because the signal "won't be there in honest play") therefore also evaporates — the **Wire PrivateState** can carry it honestly at inference. The feature was deleted on a factual error about the rules.
 
@@ -47,7 +47,7 @@ It is also the **input rung** of the belief ladder (see "Decisions not taken"): 
 
 ### 4. `trick_leader` — current-Trick leader, featurizer-only
 
-Add **`trick_leader[4]`** (relative-seat `[self, next, partner, previous]`, all-zero on an empty Trick) — *who led the current Trick*. Genuinely missing and tactically central (mid-Trick the features can't say whether **partner** or an **opponent** led — i.e. whether to step aside or contest); not derivable from `{top_combo, passes, current_player}`. **Free:** `Trick.leader: int | None` already exists ([state.py:42](../../src/tichu_engine/state.py)) and `pub.trick` is already read by the featurizer — it is simply never emitted. **No engine change, no codec, no replay impact.** Net dim: **+4.**
+Add **`trick_leader[4]`** (relative-seat `[self, next, partner, previous]`, all-zero on an empty Trick) — *who led the current Trick*. Genuinely missing and tactically central (mid-Trick the features can't say whether **partner** or an **opponent** led — i.e. whether to step aside or contest); not derivable from `{top_combo, passes, current_player}`. **Free:** `Trick.leader: int | None` already exists ([state.py:42](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_engine/state.py)) and `pub.trick` is already read by the featurizer — it is simply never emitted. **No engine change, no codec, no replay impact.** Net dim: **+4.**
 
 (`tricks_won` *count* was considered and dropped: partly derivable from `round_points_by_player`, weak tempo signal, and it *would* need a new `PublicState` counter — `trick_leader` is the genuinely-new, free slice it was groping toward.)
 

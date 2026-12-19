@@ -4,6 +4,8 @@ status: closed
 
 # piKL: inference-time KL-regularized better-response on the frozen anchor
 
+> **Update 2026-12-18:** the code (`search/pikl.py` and its scripts), "retained" when this closed, was deleted in [ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6 and is at tag `pre-phase-6`.
+
 > **CLOSED 2026-06-14 — built, run, and falsified into the self-inconsistency
 > failure family.** The λ=0.1 probe regressed **−58.66/round** (n=1600); a
 > per-decision diagnosis (`scripts/diag_pikl.py`) traced it not to noise or a bug

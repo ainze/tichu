@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: closed
 ---
 
 # Owner-free EV-probing via a deterministic Claim Solver
+
+> **Update 2026-12-18:** closed, hypothesis refuted. The probes were neutral to harmful (*Final synthesis* below). The Claim Solver was never served and is at tag `pre-phase-6`.
 
 [ADR-0031](0031-search-and-learning-loop.md) "Final synthesis" closed the entire
 Phase-2 line: every self-play / search lever — search-only on frozen nets,
@@ -117,7 +119,7 @@ corrupts the probe; a false negative only shrinks n.
 
 ### Build order
 
-Unbeatable-Lead primitive (near-free off [enumeration.py](../../src/tichu_engine/enumeration.py)
+Unbeatable-Lead primitive (near-free off [enumeration.py](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_engine/enumeration.py)
 over the Unseen Cards) → chain out-solver → regain-the-lead recursion. Stage-1
 screen before any tournament. TDD, as the project follows.
 

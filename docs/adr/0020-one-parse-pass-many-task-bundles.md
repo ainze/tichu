@@ -1,6 +1,7 @@
 # ADR-0020: One parse pass, many task bundles
 
 - **Status:** Accepted
+- **Update 2026-12-18:** the tasks are `bc`, `calls` and `schupfen`. The belief task was deleted with the Python belief package ([ADR-0050](0050-one-rules-engine-in-rust-training-in-python.md) phase 6).
 - **Date:** 2026-05-31
 - **Related:** [ADR-0016](0016-consolidate-parse-and-materialise-into-one-replay.md) (consolidated BC into the replay pass — this generalises it), [ADR-0014](0014-pre-featurise-bc-corpus.md) (the bundle format), [ADR-0019](0019-bit-pack-materialised-bundle.md) (bit-packing), [ADR-0007](0007-calls-are-standalone-networks.md) (calls standalone), [ADR-0012](0012-schupfen-is-a-standalone-network.md) (schupfen standalone), [ADR-0018](0018-tichu-call-featurises-at-first-non-pass-play.md) (tichu featurise moment), [ADR-0021](0021-belief-trains-on-a-replay-derived-bundle.md) (belief's bundle, decided alongside this one)
 
@@ -28,7 +29,7 @@ parse-bound training tasks each still run their **own** archive pass:
   Featurises a *synthetic pre-schupfen* `GameState` from `start_hands` —
   **no replay** (`_schupfen_examples_for_round`, `:223`).
 - **Belief** (`train_belief`,
-  [`belief/dataset.py`](../../src/tichu_training/belief/dataset.py)).
+  [`belief/dataset.py`](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/belief/dataset.py)).
   Synthetic-only today; the real replay-derived path is decided in
   [ADR-0021](0021-belief-trains-on-a-replay-derived-bundle.md) and is
   genuinely replay-bound (labels = hidden Hands at each Play Decision).
@@ -140,7 +141,7 @@ emit function the standalone dataset calls.
 - A new `_grand_tichu_examples_for_round(parsed_round, …)` and
   `_tichu_examples_for_round(parsed_round, replay, …)` are factored out
   of `_call_examples_for_game` into a **new module
-  [`bc/call_emit.py`](../../src/tichu_training/bc/call_emit.py)**. The
+  [`bc/call_emit.py`](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/bc/call_emit.py)**. The
   Tichu variant consumes the *passed-in* `ReplayResult` (the consolidated
   pass's full replay) instead of re-replaying — this is the Tichu
   replay-reuse. Both `ParquetCallDataset` and the consolidated pass

@@ -16,7 +16,7 @@ scale check is warranted before betting the expensive policy-retrain on belief.
 3000-game subset, B-full belief bundle (307-dim), three trainings selecting the
 nested tier prefix (A=:224, B-core=:251, B-full=:307). Floor = the max-entropy
 predictor that knows only opponent hand sizes
-([scripts/belief_naive_baseline.py](../../scripts/belief_naive_baseline.py)).
+([scripts/belief_naive_baseline.py](https://github.com/ainze/tichu/blob/pre-phase-6/scripts/belief_naive_baseline.py)).
 
 ## Results
 

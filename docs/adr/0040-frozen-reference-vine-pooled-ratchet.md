@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: closed
 ---
 
 # Frozen-reference vine + pooled-verdict ratchet (vine v3)
+
+> **Update 2026-12-18:** closed, killed 2026-07-26 (*Outcome* below). The vine code is at tag `pre-phase-6`. The Pooled Verdict survives: the promotion gate still uses it (`promotion_gate.pooled`).
 
 The 2026-07-24/25 diagnose sessions
 ([2026-07-24-advantage-snr-probe-critic-bias.md](../notes/2026-07-24-advantage-snr-probe-critic-bias.md))

@@ -117,3 +117,14 @@ file archives.
 | `--index` | `<archive>.idx` | Path to the sidecar index if not co-located with the archive |
 
 The output directory is created automatically if it does not exist.
+
+---
+
+## 4. Plots and diagnostics
+
+| Script | What it does |
+|--------|--------------|
+| `plot_step_csv.py` | Plots a `train_bc` run directory (BC or AWR) |
+| `plot_cotrain_csv.py` | Plots a `train_cotrain` run directory |
+| `plot_ppo_csv.py` | Plots the log of the older PPO Refine runs |
+| `diag_order_shift.py` | Shows whether the rows of a `bc` bundle change along its order (from the v5 runs) |

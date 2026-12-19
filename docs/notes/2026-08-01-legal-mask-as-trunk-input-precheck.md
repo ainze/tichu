@@ -112,7 +112,7 @@ separated (+1.2 to +1.6% for mask arms, −0.69% for the placebo).
 
 - **"Nothing to gain / it's all capacity."** The negative placebo kills that.
 - **"It's the forced-decision story."** `n_legal` / `is_forced` alone is worth
-  **zero** (−0.07%). Not the [39%-forced](../../src/tichu_training/ppo/rollout.py)
+  **zero** (−0.07%). Not the [39%-forced](https://github.com/ainze/tichu/blob/pre-phase-6/src/tichu_training/ppo/rollout.py)
   mechanism.
 - **"A compact summary is the right form"** (the ADR-0017 analogy). The 30-dim
   summary recovers under half the lift → the signal is fine-grained action-set
