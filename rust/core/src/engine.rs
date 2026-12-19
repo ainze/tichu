@@ -551,6 +551,17 @@ impl Round {
         self.step(action, actor)
     }
 
+    /// A bomb by any seat, at any moment the trick is open: how a recorded human
+    /// Round can bomb outside a Bomb Window. Self-play never asks for this.
+    pub fn interrupt(&mut self, action: Action) -> bool {
+        self.resume = None;
+        let actor = match action {
+            Action::Bomb(seat, _) => seat,
+            _ => panic!("interrupt takes a bomb"),
+        };
+        self.step(action, actor)
+    }
+
     fn step(&mut self, action: Action, actor: u8) -> bool {
         let done = self.game.step(action);
         self.queue =
