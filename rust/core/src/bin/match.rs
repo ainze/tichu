@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use std::io::Write;
-use tichu_service::belief::{search_weighted, Logged};
-use tichu_service::bot::Nets;
-use tichu_service::cards::Cards;
-use tichu_service::engine::{Game, Pending, Public};
-use tichu_service::net::Weights;
-use tichu_service::ranges::RangesNet;
-use tichu_service::search::{is_searched, search, search_in, Config, Rng};
+use tichu_core::belief::{search_weighted, Logged};
+use tichu_core::bot::Nets;
+use tichu_core::cards::Cards;
+use tichu_core::engine::{Game, Pending, Public};
+use tichu_core::net::Weights;
+use tichu_core::ranges::RangesNet;
+use tichu_core::search::{is_searched, search, search_in, Config, Rng};
 
 const MASTER: usize = 9;
 
@@ -50,7 +50,7 @@ fn play_round(nets: &Nets, bots: [Option<&Bot>; 2], deck: &[u8], seed: u64, t: &
         let mut public = Public::new(s, [8; 4], [0, 0], Pending::None);
         public.grand = grand;
         let hands = dealt.map(|d| set(&d[..8]));
-        let state = Game { hands, public, received: [[tichu_service::cards::NO_CARD; 3]; 4] };
+        let state = Game { hands, public, received: [[tichu_core::cards::NO_CARD; 3]; 4] };
         grand |= (nets.calls_grand(&state.view(s), MASTER) as u8) << s;
     }
     let mut table = Logged::new(Game::at_schupfen(dealt.map(set), [0, 0], grand));

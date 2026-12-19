@@ -8,10 +8,13 @@ FROM rust:1-slim AS build
 WORKDIR /build
 # Static, so the final image needs nothing but the binary.
 ENV RUSTFLAGS="-C target-feature=+crt-static"
+# The whole workspace: cargo needs every member's manifest. Only the service is built.
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
+COPY core ./core
+COPY service ./service
+COPY python ./python
 ENV CARGO_PROFILE_RELEASE_STRIP=true
-RUN cargo build --release --target x86_64-unknown-linux-gnu --bin tichu-service
+RUN cargo build --release --target x86_64-unknown-linux-gnu -p tichu-service --bin tichu-service
 
 # The exported nets are TorchScript; this stage writes their weights as safetensors.
 FROM python:3.13-slim AS weights

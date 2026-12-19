@@ -1,0 +1,16 @@
+[package]
+name = "tichu-py"
+version = "0.1.0"
+edition = "2021"
+description = "The engine as a Python module, `tichu_rs` (ADR-0050)"
+build = "build.rs"
+
+[lib]
+name = "tichu_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+crc32fast = "1"
+numpy = "0.29"
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311", "generate-import-lib"] }
+tichu-core = { path = "../core" }

@@ -16,3 +16,6 @@ dist/
 .env
 .env.*
 !.env.example
+
+# Built by scripts/build_rust.py
+src/tichu_rust/tichu_rs.*

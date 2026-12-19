@@ -1,11 +1,11 @@
 //! Compare Rust's answers with those recorded by `parity/answers.py`.
 use serde_json::Value;
 use std::collections::BTreeMap;
-use tichu_service::bot::Nets;
-use tichu_service::engine::{Action, Pending};
-use tichu_service::net::Weights;
-use tichu_service::search::{is_searched, play_out, world, Config};
-use tichu_service::wire::{action_to_json, observation};
+use tichu_core::bot::Nets;
+use tichu_core::engine::{Action, Pending};
+use tichu_core::net::Weights;
+use tichu_core::search::{is_searched, play_out, world, Config};
+use tichu_core::wire::{action_to_json, observation};
 
 /// Python lists the cards of a set in no fixed order.
 fn sorted(v: &Value) -> Value {

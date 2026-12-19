@@ -3,7 +3,7 @@
 //! The directory holds `weights.safetensors` and, per net, `<net>.x` (dense inputs)
 //! and `<net>.y` (PyTorch's outputs at Skill Decile 9) as raw f32.
 use std::time::Instant;
-use tichu_service::{features::FEATURES, kernels, net::*};
+use tichu_core::{features::FEATURES, kernels, net::*};
 
 fn floats(p: String) -> Vec<f32> {
     let raw = std::fs::read(&p).expect(&p);

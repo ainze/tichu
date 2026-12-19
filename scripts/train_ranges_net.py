@@ -112,7 +112,7 @@ def nll(model, data, rows, device, size=8192):
 
 
 def export(state, path):
-    """Write a state dict as safetensors for `rust/src/ranges.rs`."""
+    """Write a state dict as safetensors for `rust/core/src/ranges.rs`."""
     header, blobs, offset = {}, [], 0
     for key, tensor in state.items():
         data = tensor.detach().to(torch.float32).cpu().contiguous().numpy().tobytes()

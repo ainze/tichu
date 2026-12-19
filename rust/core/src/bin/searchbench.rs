@@ -2,7 +2,7 @@
 //!
 //!     searchbench WEIGHTS STATES.jsonl
 use std::time::Instant;
-use tichu_service::{bot::Nets, net::Weights, search::*, wire::observation};
+use tichu_core::{bot::Nets, net::Weights, search::*, wire::observation};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

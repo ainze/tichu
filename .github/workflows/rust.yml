@@ -1,0 +1,48 @@
+# The Rust engine (ADR-0050): builds on Windows and Linux, the Python module
+# loads, and it replays Python's Rounds with zero differences.
+name: rust
+
+on:
+  push:
+    paths: ["rust/**", "src/**", "tests/rust/**", "scripts/build_rust.py", ".github/workflows/rust.yml"]
+  pull_request:
+    paths: ["rust/**", "src/**", "tests/rust/**", "scripts/build_rust.py", ".github/workflows/rust.yml"]
+
+jobs:
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test --workspace --locked --exclude tichu-py  # the extension module links only inside Python
+      - name: Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+      - name: Build the Python module
+        run: python scripts/build_rust.py
+      - name: Python tests of the module
+        run: python -m pytest -q tests/rust
+      - name: Replay 300 random Rounds in Rust
+        run: |
+          python rust/parity/trace.py t.bin --rounds 300 --seed 1
+          cargo run --release --locked --manifest-path rust/Cargo.toml -p tichu-core --bin trace_check t.bin | tee out.txt
+          grep -q "differences: {}" out.txt
