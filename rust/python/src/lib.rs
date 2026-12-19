@@ -1,6 +1,10 @@
 //! `tichu_rs`: the Rust engine for Python (ADR-0050). Load it through
 //! `tichu_rust.load()`, which checks it was built from the code next to it.
-use numpy::{IntoPyArray, PyArray1};
+use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
+use pyo3::types::PyTuple;
+use tichu_core::net::Head;
+use tichu_core::table::{Ask, Net, TableRound};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -188,6 +192,166 @@ impl Round {
     }
 }
 
+/// Many Rounds played at once by nets in Python (ADR-0050 phase 3): see
+/// `tichu_core::table` and `tichu_eval.rust_match`.
+#[pyclass(module = "tichu_rs")]
+struct Table {
+    rounds: Vec<TableRound>,
+    pending: Vec<Option<Ask>>,
+    /// The rows of each group the last `asks` handed out.
+    groups: Vec<(Net, Vec<usize>)>,
+}
+
+const NETS: [(Net, &str); 4] =
+    [(Net::Grand, "grand"), (Net::Schupfen, "schupfen"), (Net::Tichu, "tichu"), (Net::Policy, "policy")];
+
+#[pymethods]
+impl Table {
+    /// One Round per entry: the four 14-card hands and their first 8 cards as bit
+    /// sets, the game score at its start, and the agent (an id of the caller's)
+    /// in each seat.
+    #[new]
+    fn new(hands: Vec<[u64; 4]>, prefixes: Vec<[u64; 4]>, scores: Vec<(i32, i32)>, agents: Vec<[u8; 4]>) -> PyResult<Self> {
+        let n = hands.len();
+        if prefixes.len() != n || scores.len() != n || agents.len() != n {
+            return Err(PyValueError::new_err("hands, prefixes, scores and agents need one entry per Round"));
+        }
+        for (h, p) in hands.iter().zip(&prefixes) {
+            if h.iter().fold(0u64, |a, x| a | x).count_ones() != 56
+                || (0..4).any(|s| h[s].count_ones() != 14 || p[s].count_ones() != 8 || p[s] & !h[s] != 0)
+            {
+                return Err(PyValueError::new_err("each Round needs 4 hands of 14 cards and 8-card prefixes of them"));
+            }
+        }
+        let mut rounds: Vec<TableRound> = (0..n)
+            .map(|i| TableRound::new(hands[i], prefixes[i], [scores[i].0, scores[i].1], agents[i]))
+            .collect();
+        let pending = rounds.iter_mut().enumerate().map(|(i, r)| r.advance(i)).collect();
+        Ok(Table { rounds, pending, groups: Vec::new() })
+    }
+
+    /// The Decisions waiting for a net, as a list of (net, agent, rounds,
+    /// features[B, FEATURES], mask[B, PLAY_ACTIONS] or None); `net` is "grand",
+    /// "schupfen", "tichu" or "policy". The mask is the legal plays the policy
+    /// trunk takes (zeros for a Wish or Dragon Decision). Empty when every Round
+    /// is over.
+    fn asks<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+        let mut by: std::collections::BTreeMap<(Net, u8), Vec<usize>> = Default::default();
+        for (i, a) in self.pending.iter().enumerate() {
+            if let Some(a) = a {
+                by.entry((a.net, a.agent)).or_default().push(i);
+            }
+        }
+        self.groups.clear();
+        let mut out = Vec::new();
+        for ((net, agent), rows) in by {
+            let mut x = Array2::<f32>::zeros((rows.len(), FEATURES));
+            let mut mask = (net == Net::Policy).then(|| Array2::<f32>::zeros((rows.len(), PLAY_ACTIONS)));
+            for (r, i) in rows.iter().enumerate() {
+                let input = &self.pending[*i].as_ref().unwrap().input;
+                for (k, v) in input.index.iter().zip(&input.value) {
+                    let k = *k as usize;
+                    if k < FEATURES {
+                        x[[r, k]] += v;
+                    } else if let Some(m) = mask.as_mut() {
+                        m[[r, k - FEATURES]] = *v;
+                    }
+                }
+            }
+            let name = NETS.iter().find(|n| n.0 == net).unwrap().1;
+            let rounds = PyArray1::from_vec(py, rows.iter().map(|i| *i as u32).collect());
+            let mask = match mask {
+                Some(m) => m.into_pyarray(py).into_any(),
+                None => py.None().into_bound(py),
+            };
+            out.push(PyTuple::new(py, [
+                name.into_pyobject(py)?.into_any(),
+                agent.into_pyobject(py)?.into_any(),
+                rounds.into_any(),
+                x.into_pyarray(py).into_any(),
+                mask,
+            ])?);
+            self.groups.push((net, rows));
+        }
+        Ok(out)
+    }
+
+    /// The nets' answers to the last `asks`, one per group in order: the logits
+    /// array, or for "policy" a tuple (play[B, 1809], wish[B, 14], dragon[B, 2]).
+    fn answer(&mut self, answers: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        if answers.len() != self.groups.len() {
+            return Err(PyValueError::new_err("one answer per group of the last asks()"));
+        }
+        let groups = std::mem::take(&mut self.groups);
+        for ((net, rows), ans) in groups.iter().zip(answers) {
+            let arrays: Vec<PyReadonlyArray2<f32>> = if *net == Net::Policy {
+                let t: (PyReadonlyArray2<f32>, PyReadonlyArray2<f32>, PyReadonlyArray2<f32>) = ans.extract()?;
+                vec![t.0, t.1, t.2]
+            } else {
+                vec![ans.extract()?]
+            };
+            let views: Vec<_> = arrays.iter().map(|a| a.as_array()).collect();
+            for v in &views {
+                if v.nrows() != rows.len() {
+                    return Err(PyValueError::new_err("an answer needs one row per asked Round"));
+                }
+            }
+            for (r, i) in rows.iter().enumerate() {
+                let which = if *net == Net::Policy {
+                    match self.rounds[*i].policy_head() {
+                        Head::Play => 0,
+                        Head::Wish => 1,
+                        Head::Dragon => 2,
+                    }
+                } else {
+                    0
+                };
+                let row = views[which].row(r);
+                let row = row.as_slice().map(|s| s.to_vec()).unwrap_or_else(|| row.to_vec());
+                if row.iter().any(|x| !x.is_finite()) {
+                    return Err(PyValueError::new_err("non-finite logits"));
+                }
+                self.pending[*i] = self.rounds[*i].answer(*i, *net, &row);
+            }
+        }
+        Ok(())
+    }
+
+    /// The Decisions of Round `i` in order, for checks: (seat, action in the
+    /// trace format), or (seat, "grand" / "tichu", called) for a Call.
+    fn log<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+        use tichu_core::table::Logged;
+        let r = self.rounds.get(i).ok_or_else(|| PyValueError::new_err("no such Round"))?;
+        r.log.iter().map(|e| match e {
+            Logged::Move(seat, a) => PyTuple::new(py, [seat.into_pyobject(py)?.into_any(), PyBytes::new(py, &encode(a)).into_any()]),
+            Logged::Call { seat, grand, called } => PyTuple::new(py, [
+                seat.into_pyobject(py)?.into_any(),
+                (if *grand { "grand" } else { "tichu" }).into_pyobject(py)?.into_any(),
+                pyo3::types::PyBool::new(py, *called).to_owned().into_any(),
+            ]),
+        }).collect()
+    }
+
+    /// How many Rounds are still being played.
+    fn unfinished(&self) -> usize {
+        self.rounds.iter().filter(|r| !r.done()).count()
+    }
+
+    /// Per Round: [total team 0, total team 1, call bonus team 0, call bonus team 1],
+    /// the game score change and the Calls' part of it.
+    fn outcomes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i32>>> {
+        let mut out = Array2::<i32>::zeros((self.rounds.len(), 4));
+        for (i, r) in self.rounds.iter().enumerate() {
+            let o = r.outcome().ok_or_else(|| PyValueError::new_err("a Round is not over"))?;
+            out[[i, 0]] = o.total[0];
+            out[[i, 1]] = o.total[1];
+            out[[i, 2]] = o.bonus[0];
+            out[[i, 3]] = o.bonus[1];
+        }
+        Ok(out.into_pyarray(py))
+    }
+}
+
 /// The cards of a bit set, for tests.
 #[pyfunction]
 fn cards_of(bits: u64) -> Vec<u8> {
@@ -202,6 +366,7 @@ fn tichu_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PLAY_ACTIONS", PLAY_ACTIONS)?;
     m.add("SOURCE_HASH", env!("TICHU_SOURCE_HASH"))?;
     m.add_class::<Round>()?;
+    m.add_class::<Table>()?;
     m.add_function(wrap_pyfunction!(cards_of, m)?)?;
     Ok(())
 }

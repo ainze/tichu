@@ -10,4 +10,5 @@ pub mod net;
 pub mod ranges;
 pub mod rule;
 pub mod search;
+pub mod table;
 pub mod wire;

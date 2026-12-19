@@ -119,7 +119,7 @@ def greedy_pair_margins(
     learner_kwargs: dict, opp_kwargs: dict, positions, *,
     skill_decile: int, workers: int = 1,
     opp_featurizer_version: str = FEATURIZER_VERSION, lockstep: bool = False,
-    device: str = "cpu", pool=None,
+    device: str = "cpu", pool=None, engine: str = "python",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Seat-swapped greedy learner-minus-opponent margins over `positions` as
     `(totals, call_bonuses)` — 2*len(positions) values each, one per paired
@@ -138,6 +138,17 @@ def greedy_pair_margins(
 
     `device` != "cpu" (greedy_device) puts each worker's agent nets on that GPU via
     `OnDevice`; the agents' decisions are unchanged (same greedy argmax)."""
+    if engine == "rust" and opp_featurizer_version == FEATURIZER_VERSION:
+        # ADR-0050 phase 3: Rust plays every Round in one process, the nets run in
+        # batches on `device`. Same greedy decisions as MLAgent except ties between
+        # equal realisations of one Intent; an older-generation opponent stays on
+        # the Python path below.
+        from tichu_eval.rust_match import load_match_nets, play_positions_rust
+        return play_positions_rust(
+            load_match_nets(**learner_kwargs, device=device),
+            load_match_nets(**opp_kwargs, device=device),
+            positions, skill_decile=skill_decile)
+
     from tichu_training.ppo.on_device import agent_on_device
     from tichu_training.ppo.opponent_files import build_ml_agent_for
 
@@ -158,7 +169,7 @@ def record_greedy_window(
     gate, learner_models: dict, opp_cycle, *,
     arch_cfg: dict, positions, skill_decile: int, workers: int, export_root,
     featurizer_versions: dict[str, str] | None = None, lockstep: bool = False,
-    device: str = "cpu", pool=None,
+    device: str = "cpu", pool=None, engine: str = "python", rust_device: str = "cpu",
 ) -> None:
     """Run ONE greedy mini-tournament of the live learner vs EACH pool opponent in
     `opp_cycle` (`[(name, weights_path), ...]`) and record the per-deal margins into
@@ -178,8 +189,8 @@ def record_greedy_window(
         totals, call_bonus = greedy_pair_margins(
             learner_kwargs, opp_kwargs, positions,
             skill_decile=skill_decile, workers=workers, opp_featurizer_version=version,
-            device=device, pool=pool,
-            lockstep=lockstep,
+            device=rust_device if engine == "rust" else device, pool=pool,
+            lockstep=lockstep, engine=engine,
         )
         # The promote decision stays on `totals`; the split rides along as diagnostics
         # so a card-play-for-call-bonus trade is visible per window instead of only at
