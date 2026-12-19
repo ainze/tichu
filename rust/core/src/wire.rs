@@ -318,6 +318,11 @@ fn public(v: &Value, require_v7: bool) -> Result<Public> {
 }
 
 pub fn observation(v: &Value, require_v7: bool, require_v8: bool) -> Result<Observation> {
+    if require_v8 {
+        for key in ["schupfen_received", "schupfen_given"] {
+            field(v, key).map_err(|e| format!("wire PrivateState: {e} (require_v8)"))?;
+        }
+    }
     let o = Observation {
         seat: seat(field(v, "player")?)?,
         hand: cards(field(v, "hand")?)?,
@@ -330,4 +335,52 @@ pub fn observation(v: &Value, require_v7: bool, require_v8: bool) -> Result<Obse
                     (require_v8)".into());
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> Value {
+        json!({
+            "player": 0, "hand": [5],
+            "schupfen_received": [1, 2, 3], "schupfen_given": [4, 6, 7],
+            "public": {
+                "current_player": 0, "hand_sizes": [1, 14, 14, 14], "scores": [0, 0], "trick": {},
+                "round_points_by_player": [0, 0, 0, 0],
+                "played_cards_by_player": [[], [], [], []],
+                "declined_top_by_player": vec![[0; 6]; 4],
+                "lead_summary_by_player": vec![[0; 2]; 4],
+                "pass_stats_by_player": vec![[0; 2]; 4],
+                "rich_history": null,
+            },
+        })
+    }
+
+    #[test]
+    fn strict_input_refuses_each_missing_field() {
+        observation(&state(), true, true).unwrap();
+        for key in ["schupfen_received", "schupfen_given"] {
+            let mut s = state();
+            s.as_object_mut().unwrap().remove(key);
+            assert!(observation(&s, true, true).is_err(), "{key}");
+            observation(&s, false, false).unwrap();
+        }
+        for key in FEATURE_KEYS.iter().chain(&["rich_history"]) {
+            let mut s = state();
+            s["public"].as_object_mut().unwrap().remove(*key);
+            assert!(observation(&s, true, true).is_err(), "{key}");
+            observation(&s, false, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn strict_input_accepts_empty_slots_before_the_exchange() {
+        let mut s = state();
+        s["schupfen_received"] = json!([null, null, null]);
+        s["schupfen_given"] = json!([null, null, null]);
+        observation(&s, true, true).unwrap();
+        s["schupfen_received"] = json!([1, 2, 3]);
+        assert!(observation(&s, true, true).is_err());
+    }
 }

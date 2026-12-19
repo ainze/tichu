@@ -466,7 +466,7 @@ State as of 2026-12-18. The newest champion is `cotrain_v8_rust` iteration 49,40
 
 **Serving and the website (tichu-nuxt)**
 
-- **Strict input is off unless you turn it on.** The image does not set `TICHU_REQUIRE_V7` / `TICHU_REQUIRE_V8`, so a client that leaves out a field gets moves chosen on zeros, without an error ([INFERENCE_API.md](documentation/INFERENCE_API.md), §3.4).
+- **Strict input is on in the image, off in a bare binary.** The image sets `TICHU_REQUIRE_V7=1` and `TICHU_REQUIRE_V8=1`, so a client that leaves out a field gets a 400. Without them the bot plays on zeros, without an error ([INFERENCE_API.md](documentation/INFERENCE_API.md), §3.4).
 - **Parity on recorded website games is not built.** Replaying recorded tichu-nuxt matches needs an exporter on the tichu-nuxt side (see `docs/notes/2026-12-05-training-loop-rules-review.md`).
 
 **Rules the training contract leaves out on purpose** (`docs/notes/2026-12-05-training-loop-rules-review.md`, §2)

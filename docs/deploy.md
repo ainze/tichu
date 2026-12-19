@@ -30,12 +30,13 @@ python scripts/deploy.py --tag <yyyyMMdd>-<sha>-cotrain_v8_rulesfix_iter37376   
   and checks the running container uses the new image. It prints the tag it
   replaced, so a rollback is `--tag <previous>`.
 - **Check the client contract.** `/health` reports `featurizer_version`,
-  `model_id` and `requires_v7` / `requires_v8`. Strict input is off in the
-  image, so a field tichu-nuxt does not send is read as zeros and the bot
-  plays worse without an error. With `TICHU_REQUIRE_V7=1` and
-  `TICHU_REQUIRE_V8=1` in the compose block it answers 400 instead, and the
-  backend falls back to the rule bot. Healthy is not enough; compare these
-  before and after.
+  `model_id` and `requires_v7` / `requires_v8`. Strict input is on in the
+  image: when tichu-nuxt leaves out a field the service answers 400, and the
+  website plays its own simple safe move (`bot_error` counts them). To undo it
+  without a new image, set `TICHU_REQUIRE_V7: 0` and `TICHU_REQUIRE_V8: 0` in
+  the compose block; a missing field is then read as zeros and the bot plays
+  worse without an error. Healthy is not enough; compare these before and
+  after.
 - **Grandmaster** (ADR-0049): watch `tichu_search_total` (timeouts and errors
   serve Master's move) and `tichu_search_latency_p95_ms` on `/metrics` after a
   deploy. The website offers the level only when an admin switches it on.
