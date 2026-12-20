@@ -23,6 +23,7 @@ core/src/
 ├── kernels.rs, net.rs      # float and int8 matrix code (AVX2 / AVX-512), the four nets
 ├── bot.rs, rule.rs         # one answer from the nets; the Easy bot
 ├── search.rs               # Value Search, all play-outs of a stage in one batch
+├── endgame.rs              # Endgame Solver: exact play once two seats hold cards (ADR-0052)
 ├── ranges.rs, belief.rs    # the ranges net and dealing by it; weighing past moves
 ├── table.rs                # many rounds side by side: matches and the co-train rollout
 ├── bsw.rs, drift.rs        # corpus replay; Behavioral Drift Benchmark rows

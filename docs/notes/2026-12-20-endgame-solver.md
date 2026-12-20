@@ -1,6 +1,6 @@
 # Exact solver for the last two seats: is it worth it? (2026-12-20)
 
-**Verdict: yes.** Measured with throwaway code (`rust/core/src/endgame.rs`, `rust/core/src/bin/endgame_test.rs`); nothing is served.
+**Verdict: yes.** Measured with throwaway code (`rust/core/src/endgame.rs` and `rust/core/src/bin/endgame_test.rs` at commit 846c65c). Built afterwards as [ADR-0052](../adr/0052-grandmaster-solves-the-last-two-seats.md).
 
 With two seats left they are always opponents (two partners out first is a Slam and ends the Round), and the other hand is exactly the Unseen Cards. So it is a finite two-player zero-sum game with open cards: every position has an exact value and at least one best move, leading or following. The solver is alpha-beta over `Round`, so Bomb Windows, the Dragon gift and wishes are the engine's own; values are final score differences.
 

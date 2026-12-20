@@ -51,8 +51,11 @@ impl Default for Solver {
 /// it is not a Bomb Window (those keep the policy's answer, as in Value Search).
 pub fn is_solvable(v: &View) -> bool {
     let p = v.public;
+    // Who went out first decides where points go: without it nothing can be solved.
+    let &[first, second] = p.out_order.get() else { return false };
     v.hand != 0
-        && p.hand_sizes.iter().filter(|n| **n > 0).count() == 2
+        && first % 2 != second % 2
+        && (0..4).all(|s| (p.hand_sizes[s as usize] == 0) == (s == first || s == second))
         && !matches!(p.pending, Pending::Schupfen(_))
         && !p.is_bomb_window_seat(v.seat)
 }
