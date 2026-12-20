@@ -1,18 +1,25 @@
-//! Exact play with all hands known: team against team to the end of the round
-//! (throwaway measurement for docs/notes/2026-12-20-endgame-solver.md).
+//! The Endgame Solver (ADR-0052): exact play once two seats hold cards.
 //!
-//! Alpha-beta over `Round`, so Bomb Windows, the Dragon gift and wishes are the
-//! engine's own. Values are the points still to come, team 0 minus team 1.
+//! The two are opponents (partners out first and second end the Round), and the other
+//! hand is exactly the unseen cards, so nothing is hidden. Alpha-beta over `Round`:
+//! Bomb Windows, the Dragon give and the Wish inside the tree are the engine's own.
+//! Values are the points still to come, team 0 minus team 1.
 
 use crate::cards::*;
-use crate::engine::{Action, Pending, Round};
+use crate::engine::{Action, Pending, Round, View};
+use crate::search::world;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 const INF: i32 = 10_000;
+/// Positions one Decision may look at: about half a second.
+pub const LIMIT: u64 = 900_000;
+/// Entries kept, just under what fits 2^20 slots: 18 MB, 27 MB while growing to it.
+const MAX_ENTRIES: usize = 900_000;
 
+/// The keys are hashes already.
 #[derive(Default)]
-pub struct KeyHasher(u64);
+struct KeyHasher(u64);
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
         self.0
@@ -20,21 +27,55 @@ impl Hasher for KeyHasher {
     fn write(&mut self, _: &[u8]) {
         unreachable!()
     }
-    fn write_u128(&mut self, k: u128) {
-        self.0 = (k >> 64) as u64 ^ k as u64;
+    fn write_u64(&mut self, k: u64) {
+        self.0 = k;
     }
 }
 
-#[derive(Default)]
+/// Keeps what it has worked out, so later Decisions of one Round are mostly lookups.
+/// Not for another Round: the Tichu Calls are not part of a position.
 pub struct Solver {
-    /// Lower and upper bound per state.
-    table: HashMap<u128, (i32, i32), BuildHasherDefault<KeyHasher>>,
-    pub nodes: u64,
-    pub limit: u64,
+    /// Lower and upper bound per position.
+    table: HashMap<u64, (i16, i16), BuildHasherDefault<KeyHasher>>,
+    nodes: u64,
+    limit: u64,
 }
 
-pub fn diff(r: &Round) -> i32 {
+impl Default for Solver {
+    fn default() -> Self {
+        Solver::new(LIMIT)
+    }
+}
+
+/// Whether this Decision can be solved: the seat holds cards, one other seat does, and
+/// it is not a Bomb Window (those keep the policy's answer, as in Value Search).
+pub fn is_solvable(v: &View) -> bool {
+    let p = v.public;
+    v.hand != 0
+        && p.hand_sizes.iter().filter(|n| **n > 0).count() == 2
+        && !matches!(p.pending, Pending::Schupfen(_))
+        && !p.is_bomb_window_seat(v.seat)
+}
+
+/// The one deal that fits a solvable view.
+fn open_round(v: &View) -> Round {
+    let mut hands = [0; 4];
+    hands[v.seat as usize] = v.hand;
+    let other = (0..4).find(|s| *s != v.seat as usize && v.public.hand_sizes[*s] > 0);
+    hands[other.expect("two seats with cards")] = ALL_CARDS & !v.hand & !v.public.played();
+    Round::new(world(v, hands))
+}
+
+fn diff(r: &Round) -> i32 {
     r.game.public.scores[0] - r.game.public.scores[1]
+}
+
+/// The state after `a`, the points it gained, and whether the Round is over.
+fn after(r: &Round, a: Action) -> (Round, i32, bool) {
+    let mut next = r.clone();
+    let done = next.apply(a);
+    let gained = diff(&next) - diff(r);
+    (next, gained, done)
 }
 
 fn has_flush(hand: Cards) -> bool {
@@ -57,7 +98,7 @@ fn mix(k: u128, x: u64) -> u128 {
     k ^ (k >> 61)
 }
 
-/// Every move of the next actor, ways to play one thing that leave like hands once.
+/// Every move of the next actor; of the ways to play one thing that leave equal hands, one.
 pub fn moves(r: &Round) -> Vec<Action> {
     let (actor, _) = r.next_actor();
     let g = &r.game;
@@ -97,24 +138,7 @@ pub fn moves(r: &Round) -> Vec<Action> {
     }
 }
 
-/// Whether two actions are the same move up to suits.
-pub fn same(r: &Round, a: &Action, b: &Action) -> bool {
-    let hand = r.game.hands[r.next_actor().0 as usize];
-    match (a, b) {
-        (Action::Play(x), Action::Play(y)) | (Action::Bomb(_, x), Action::Bomb(_, y)) => {
-            (x.kind, x.rank, x.len, x.aux, shape(hand & !x.cards))
-                == (y.kind, y.rank, y.len, y.aux, shape(hand & !y.cards))
-        }
-        (Action::Wish(x), Action::Wish(y)) => {
-            let held: Cards = r.game.hands.iter().fold(0, |m, h| m | h);
-            let real = |w: u8| if w != 0 && of_rank(held, w) != 0 { w } else { 0 };
-            real(*x) == real(*y)
-        }
-        _ => a == b,
-    }
-}
-
-fn key(r: &Round) -> u128 {
+fn key(r: &Round) -> u64 {
     let p = &r.game.public;
     let (actor, _) = r.next_actor();
     let mut k = 0x9E37_79B9u128;
@@ -150,31 +174,50 @@ fn key(r: &Round) -> u128 {
         let counts = slam_open || (moves_side && p.hand_sizes[s] > 0);
         k = mix(k, if counts { (p.round_points[s] + 200) as u64 } else { 0 });
     }
-    k
+    (k >> 64) as u64 ^ k as u64
 }
 
 impl Solver {
     pub fn new(limit: u64) -> Self {
-        Solver { limit, ..Default::default() }
+        Solver { table: HashMap::default(), nodes: 0, limit }
     }
 
-    /// Points still to come after `r` under best play, or None past the node limit.
+    /// Positions looked at for the last Decision, and positions kept.
+    pub fn work(&self) -> (u64, usize) {
+        (self.nodes, self.table.len())
+    }
+
+    /// An exactly best move for a solvable view: `preferred` if it is one, else the
+    /// first such in `ranked`. None when the limit came first.
+    pub fn choose(&mut self, v: &View, preferred: Action, ranked: &[Action]) -> Option<Action> {
+        let found = self.best(&open_round(v), preferred, ranked);
+        if found.is_none() {
+            self.table = HashMap::default();
+        }
+        found
+    }
+
+    fn best(&mut self, r: &Round, preferred: Action, ranked: &[Action]) -> Option<Action> {
+        self.nodes = 0;
+        let value = self.search(r, -INF, INF)?;
+        let maximise = r.next_actor().0 % 2 == 0;
+        for a in std::iter::once(preferred).chain(ranked.iter().copied()).chain(moves(r)) {
+            let (next, gained, done) = after(r, a);
+            // Is it worth `value`? It cannot be worth more.
+            let rest = value - gained;
+            let (alpha, beta) = if maximise { (rest - 1, rest) } else { (rest, rest + 1) };
+            let v = if done { 0 } else { self.search(&next, alpha, beta)? };
+            if if maximise { v >= rest } else { v <= rest } {
+                return Some(a);
+            }
+        }
+        unreachable!("no move is worth the value of the position")
+    }
+
+    /// Points still to come after `r` under best play, or None past the limit.
     pub fn value(&mut self, r: &Round) -> Option<i32> {
+        self.nodes = 0;
         self.search(r, -INF, INF)
-    }
-
-    /// The exact value of `a` from here, its own points included.
-    pub fn value_of(&mut self, r: &Round, a: Action) -> Option<i32> {
-        let mut next = r.clone();
-        let before = diff(r);
-        let done = next.apply(a);
-        let gained = diff(&next) - before;
-        Some(gained + if done { 0 } else { self.value(&next)? })
-    }
-
-    /// Every move with its exact value.
-    pub fn all(&mut self, r: &Round) -> Option<Vec<(Action, i32)>> {
-        moves(r).into_iter().map(|a| Some((a, self.value_of(r, a)?))).collect()
     }
 
     fn search(&mut self, r: &Round, mut alpha: i32, mut beta: i32) -> Option<i32> {
@@ -184,14 +227,11 @@ impl Solver {
         }
         let options = moves(r);
         if options.len() == 1 {
-            let mut next = r.clone();
-            let before = diff(r);
-            let done = next.apply(options[0]);
-            let g = diff(&next) - before;
+            let (next, g, done) = after(r, options[0]);
             return Some(g + if done { 0 } else { self.search(&next, alpha - g, beta - g)? });
         }
         let k = key(r);
-        let (lo, hi) = self.table.get(&k).copied().unwrap_or((-INF, INF));
+        let (lo, hi) = self.table.get(&k).map_or((-INF, INF), |e| (e.0 as i32, e.1 as i32));
         if lo >= beta || lo == hi {
             return Some(lo);
         }
@@ -204,10 +244,7 @@ impl Solver {
         let maximise = r.next_actor().0 % 2 == 0;
         let mut best = if maximise { -INF } else { INF };
         for a in options {
-            let mut next = r.clone();
-            let before = diff(r);
-            let done = next.apply(a);
-            let g = diff(&next) - before;
+            let (next, g, done) = after(r, a);
             let v = g + if done { 0 } else { self.search(&next, alpha - g, beta - g)? };
             if maximise {
                 best = best.max(v);
@@ -220,15 +257,15 @@ impl Solver {
                 break;
             }
         }
-        if self.table.len() > 8_000_000 {
-            self.table = Default::default();
+        if self.table.len() >= MAX_ENTRIES {
+            self.table.clear();
         }
-        let e = self.table.entry(k).or_insert((-INF, INF));
+        let e = self.table.entry(k).or_insert((-INF as i16, INF as i16));
         if best > a0 {
-            e.0 = e.0.max(best);
+            e.0 = e.0.max(best as i16);
         }
         if best < b0 {
-            e.1 = e.1.min(best);
+            e.1 = e.1.min(best as i16);
         }
         Some(best)
     }

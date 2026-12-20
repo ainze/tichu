@@ -27,11 +27,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tichu_core::actions::ACTION_SPACE_VERSION;
 use tichu_core::bot::Nets;
-use tichu_core::engine::Action;
+use tichu_core::endgame::Solver;
+use tichu_core::engine::{Action, Game};
 use tichu_core::features::FEATURIZER_VERSION;
 use tichu_core::net::Weights;
 use tichu_core::ranges::RangesNet;
-use tichu_core::search::{inconsistent, is_searched, search, search_in, Config};
+use tichu_core::search::{grandmaster, inconsistent, is_considered, sample_world, Answer, Config, Rng};
 use tichu_core::wire::{action_to_json, observation, Observation};
 use tichu_core::{kernels, rule};
 use tokio::sync::Semaphore;
@@ -47,6 +48,8 @@ const TIERS: [(&str, Option<usize>); 5] = [
 const GRAND_TICHU_HAND_SIZE: u32 = 8;
 const LATENCY_WINDOW: usize = 200;
 const OUTCOMES: [&str; 4] = ["kept", "changed", "timeout", "error"];
+/// Endgame Solver: finished, or past its limit (then the Value Search's move stands).
+const SOLVES: [&str; 2] = ["solved", "limit"];
 
 struct App {
     nets: Nets,
@@ -65,6 +68,7 @@ struct Metrics {
     requests: HashMap<&'static str, u64>,
     fallbacks: HashMap<&'static str, u64>,
     searches: HashMap<&'static str, u64>,
+    endgames: HashMap<&'static str, u64>,
     latency: VecDeque<f64>,
     search_latency: VecDeque<f64>,
 }
@@ -171,7 +175,7 @@ impl App {
             "grandmaster" => {
                 let worlds = self.search.stages.last()?;
                 let ranges = if self.ranges.is_some() { "+ranges" } else { "" };
-                self.model_id.as_ref().map(|m| format!("{m}+search{worlds}{ranges}"))
+                self.model_id.as_ref().map(|m| format!("{m}+search{worlds}{ranges}+endgame"))
             }
             _ => self.model_id.clone(),
         }
@@ -243,14 +247,18 @@ async fn act(State(app): State<Arc<App>>, body: Bytes) -> Response {
         return refuse("malformed private_state: no legal move".into());
     };
     let mut outcome = None;
-    if tier == "grandmaster" && !fallback && is_searched(&o.view()) {
+    if tier == "grandmaster" && !fallback && is_considered(&o.view()) {
         // The same Decision imagines the same deals, so a reported move can be replayed.
         let seed = crc32fast::hash(body["private_state"].to_string().as_bytes()) as u64;
-        let found = searched(&app, o, ranked, seed, deadline).await;
+        let found = searched(&app, o, action, ranked, seed, deadline).await;
+        if let Ok(Some(Answer { solved: Some(solved), .. })) = &found {
+            let name = SOLVES[!solved as usize];
+            *app.metrics.lock().unwrap().endgames.entry(name).or_default() += 1;
+        }
         outcome = Some(match found {
-            Ok(Some(best)) if best == action => "kept",
+            Ok(Some(best)) if best.action == action => "kept",
             Ok(Some(best)) => {
-                action = best;
+                action = best.action;
                 "changed"
             }
             Ok(None) => "timeout",
@@ -279,8 +287,8 @@ async fn act(State(app): State<Arc<App>>, body: Bytes) -> Response {
 
 /// Ok(None) when the time ran out, waiting for a free worker included.
 async fn searched(
-    app: &Arc<App>, o: Arc<Observation>, ranked: Vec<Action>, seed: u64, deadline: Instant,
-) -> Result<Option<Action>, String> {
+    app: &Arc<App>, o: Arc<Observation>, policy: Action, ranked: Vec<Action>, seed: u64, deadline: Instant,
+) -> Result<Option<Answer>, String> {
     if let Some(why) = inconsistent(&o.view()) {
         return Err(why);
     }
@@ -290,9 +298,13 @@ async fn searched(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let v = o.view();
+        let mut solver = Solver::default();
+        let mut answer = |deal: &mut dyn FnMut(&mut Rng) -> Game| {
+            grandmaster(&app.nets, &app.search, &v, policy, &ranked, seed, Some(deadline), deal, Some(&mut solver))
+        };
         match &app.ranges {
-            Some(net) => search_in(&app.nets, &app.search, &v, &ranked, seed, Some(deadline), &mut net.dealer(&v)),
-            None => search(&app.nets, &app.search, &v, &ranked, seed, Some(deadline)),
+            Some(net) => answer(&mut net.dealer(&v)),
+            None => answer(&mut |rng| sample_world(&v, rng)),
         }
     })
     .await
@@ -367,6 +379,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     counter("requests", "Inference requests per difficulty.", "difficulty", &tiers, &m.requests);
     counter("fallback", "Answers by the rule bot after a net failed.", "difficulty", &tiers, &m.fallbacks);
     counter("search", "Searched Decisions per outcome.", "outcome", &OUTCOMES, &m.searches);
+    counter("endgame", "Decisions given to the Endgame Solver.", "outcome", &SOLVES, &m.endgames);
     for (name, what, window) in [
         ("latency", "inference", &m.latency),
         ("search_latency", "search", &m.search_latency),
