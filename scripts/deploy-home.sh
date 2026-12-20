@@ -8,9 +8,9 @@
 #
 #   bash -s -- <NAME> <SIDECAR> <REF> <REGISTRY> <ENV_FILE>
 #
-# The bot container NAME runs inside the network of the Tailscale container
-# SIDECAR (docs/deploy.md → Home server), so it is reachable only over the
-# tailnet. It reads TICHU_API_TOKEN and TICHU_SEARCH_WORKERS from ENV_FILE.
+# The bot container NAME runs inside the network of the WireGuard container
+# SIDECAR (docs/deploy.md → Home server), so it is reachable only through the
+# tunnel. It reads TICHU_API_TOKEN and TICHU_SEARCH_WORKERS from ENV_FILE.
 # The ECR login lives in a throwaway docker config that is deleted after the
 # pull: the home server keeps no AWS credentials.
 #

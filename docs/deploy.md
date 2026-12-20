@@ -86,30 +86,34 @@ sides change together with one `docker compose up -d`.
 
 A second copy of the service runs on a home server (Unraid) and the website
 asks it first, falling back to `tichu-inference` on the VM. The two are joined
-by Tailscale; nothing is opened on the home router.
+by a WireGuard tunnel that the home side dials out; nothing is opened on the
+home router.
 
-**Tailscale.** The tailnet policy holds two tags, `tag:tichu-web` (the VM) and
-`tag:tichu-bot` (the home bot), and one grant that lets the VM reach the bot
-on `tcp:8000` and nothing else. The VM runs Tailscale on the host
-(`tailscale up --auth-key=<tag:tichu-web key> --hostname=tichu-web`);
-containers reach the bot through it by its `100.x` address.
+**Tunnel.** Subnet `10.77.0.0/24`: the VM is `10.77.0.1`, the home bot
+`10.77.0.2`. The VM runs WireGuard on the host (`/etc/wireguard/wg0.conf`,
+`wg-quick@wg0`), listening on UDP 51820, which is the one port the AWS
+security group opens. Containers on the VM reach the bot at
+`http://10.77.0.2:8000` through the host's tunnel; Docker masquerades them as
+`10.77.0.1`, the only address the home side lets in.
 
-**Home containers.** Unraid's own per-container Tailscale switch needs a
-shell inside the image, and this image has none, so the bot shares the
-network of a Tailscale container instead:
+**Home containers.** The tunnel does not end on the Unraid host, which would
+put the Unraid web UI, SSH and shares within reach of the VM. It ends in a
+container, and the bot shares that container's network:
 
-- `tichu-bot-ts`: image `tailscale/tailscale:stable`, bridge network, no ports,
-  `--cap-add=NET_ADMIN --device=/dev/net/tun`, variables
-  `TS_AUTHKEY=<tag:tichu-bot key>`, `TS_HOSTNAME=tichu-bot`,
-  `TS_STATE_DIR=/var/lib/tailscale`, `TS_USERSPACE=false`, and
-  `/mnt/user/appdata/tichu-bot-ts` mapped to `/var/lib/tailscale`.
+- `tichu-bot-wg`: image `lscr.io/linuxserver/wireguard`, bridge network, no
+  ports, `--cap-add=NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1`,
+  `/mnt/user/appdata/tichu-bot-wg` mapped to `/config`. Its
+  `/config/wg_confs/wg0.conf` is the client side: `Address = 10.77.0.2/32`,
+  one peer (the VM) with `AllowedIPs = 10.77.0.1/32`, `Endpoint = <VM>:51820`
+  and `PersistentKeepalive = 25`. Its `PostUp` drops everything arriving on
+  `wg0` except TCP 8000.
 - `tichu-bot`: made by the deploy script, with
-  `--network container:tichu-bot-ts`, read-only, no capabilities, and
+  `--network container:tichu-bot-wg`, read-only, no capabilities, and
   `--env-file /mnt/user/appdata/tichu-bot/bot.env`. That file holds
   `TICHU_API_TOKEN=<the VM's BOT_API_TOKEN>` and `TICHU_SEARCH_WORKERS=<cores
   for Grandmaster>`.
 
-If `tichu-bot-ts` is restarted, restart `tichu-bot` after it: a container
+If `tichu-bot-wg` is restarted, restart `tichu-bot` after it: a container
 that shares another's network loses it when that one restarts. The website
 plays through the VM meanwhile.
 

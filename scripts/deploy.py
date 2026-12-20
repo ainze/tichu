@@ -43,7 +43,7 @@ SERVICE = "tichu-inference"
 # The home server (docs/deploy.md → Home server): unset = no home server.
 HOME_SSH_HOST = os.environ.get("TICHU_HOME_SSH_HOST")
 HOME_NAME = "tichu-bot"
-HOME_SIDECAR = os.environ.get("TICHU_HOME_SIDECAR") or "tichu-bot-ts"
+HOME_SIDECAR = os.environ.get("TICHU_HOME_SIDECAR") or "tichu-bot-wg"
 HOME_ENV_FILE = os.environ.get("TICHU_HOME_ENV_FILE") or "/mnt/user/appdata/tichu-bot/bot.env"
 TAG_KEY = "TICHU_INFERENCE_TAG"
 # The weights live in the MAIN checkout's data/, not in a worktree.
@@ -239,7 +239,7 @@ def finish_home(tag: str) -> None:
     prev_tag = prev.rsplit(":", 1)[-1] if prev else None
     rollback = f"Roll back with: python scripts/deploy.py --target home --tag {prev_tag}" if prev_tag else ""
     if state["no_sidecar"]:
-        fail(f"The Tailscale container {HOME_SIDECAR} is not running on the home server. "
+        fail(f"The WireGuard container {HOME_SIDECAR} is not running on the home server. "
              "Do the one-time home setup in docs/deploy.md. Nothing was changed.")
     if state["no_env_file"]:
         fail(f"{HOME_ENV_FILE} on the home server is missing or has no TICHU_API_TOKEN=. "
