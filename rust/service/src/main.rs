@@ -8,6 +8,8 @@
 //!   TICHU_REQUIRE_V7, _V8    1 = refuse states without the newer fields
 //!   TICHU_RANGES             ranges net: Grandmaster searches in its deals (unset: uniform
 //!                            deals; the image sets it, ADR-0051)
+//!   TICHU_API_TOKEN          when set, /act, /call and /metrics need
+//!                            `Authorization: Bearer <token>`; /health stays open
 //!   PORT                     default 8000
 //!
 //! `tichu-service health` prints a running service's /health and fails if it is not
@@ -107,11 +109,23 @@ async fn main() -> Result<(), String> {
         "serving model_id={:?} cpu={:?} searches_at_once={workers}",
         app.model_id, kernels::isa()
     );
-    let router = Router::new()
-        .route("/health", get(health))
+    let token: Option<Arc<str>> = var("TICHU_API_TOKEN").map(Into::into);
+    if token.is_none() {
+        println!("TICHU_API_TOKEN unset: /act, /call and /metrics answer anyone who can reach the port");
+    }
+    // The token guards the decisions and the counters; /health stays open so the
+    // container's own health check and a deploy can ask it without the secret.
+    let guarded = Router::new()
         .route("/metrics", get(metrics))
         .route("/act", post(act))
         .route("/call", post(call))
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let token = token.clone();
+            async move { require_token(token.as_deref(), req, next).await }
+        }));
+    let router = Router::new()
+        .route("/health", get(health))
+        .merge(guarded)
         .layer(middleware::from_fn(log_time))
         .with_state(app);
     let listener =
@@ -144,6 +158,30 @@ async fn stop_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// 401 unless the request carries `Authorization: Bearer <token>`. No token set:
+/// everyone is let through, as before.
+async fn require_token(token: Option<&str>, req: Request, next: Next) -> Response {
+    let Some(token) = token else { return next.run(req).await };
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    match given {
+        Some(given) if same_secret(given.as_bytes(), token.as_bytes()) => next.run(req).await,
+        _ => (StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response(),
+    }
+}
+
+/// Compares two secrets in time that depends only on their lengths, so the
+/// answer time does not tell a caller how many leading bytes were right.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn log_time(ConnectInfo(from): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
@@ -381,4 +419,52 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
         }
     }
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], out).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn guarded(token: Option<&str>) -> Router {
+        let token: Option<Arc<str>> = token.map(Into::into);
+        Router::new()
+            .route("/act", post(|| async { "ok" }))
+            .layer(middleware::from_fn(move |req: Request, next: Next| {
+                let token = token.clone();
+                async move { require_token(token.as_deref(), req, next).await }
+            }))
+    }
+
+    async fn status(router: Router, auth: Option<&str>) -> StatusCode {
+        let mut req = Request::builder().method("POST").uri("/act");
+        if let Some(a) = auth {
+            req = req.header(header::AUTHORIZATION, a);
+        }
+        router.oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn token_is_required_when_set() {
+        assert_eq!(status(guarded(Some("s3cret")), None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(guarded(Some("s3cret")), Some("Bearer wrong!")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(guarded(Some("s3cret")), Some("Bearer s3cre")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(guarded(Some("s3cret")), Some("s3cret")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(guarded(Some("s3cret")), Some("Bearer s3cret")).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn no_token_lets_everyone_through() {
+        assert_eq!(status(guarded(None), None).await, StatusCode::OK);
+        assert_eq!(status(guarded(None), Some("Bearer anything")).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn same_secret_compares_whole_secrets() {
+        assert!(same_secret(b"abc", b"abc"));
+        assert!(!same_secret(b"abc", b"abd"));
+        assert!(!same_secret(b"abc", b"abcd"));
+        assert!(!same_secret(b"", b"a"));
+    }
 }

@@ -68,3 +68,56 @@ TICHU_INFERENCE_TAG=<yyyyMMdd>-<sha>-<model>
 ```
 
 The deploy script refuses to run until both are in place.
+
+**5. VM: the bot token.** The service answers `/act`, `/call` and `/metrics`
+only with `Authorization: Bearer <TICHU_API_TOKEN>` when that is set; `/health`
+stays open. In `~/usolan/docker-compose.yml` give `tichu-inference`
+
+```yaml
+    environment:
+      TICHU_API_TOKEN: ${BOT_API_TOKEN}
+```
+
+and set `BOT_API_TOKEN` in `~/usolan/.env` to a long random value
+(`openssl rand -hex 32`). The website already sends `BOT_API_TOKEN`, so both
+sides change together with one `docker compose up -d`.
+
+## Home server
+
+A second copy of the service runs on a home server (Unraid) and the website
+asks it first, falling back to `tichu-inference` on the VM. The two are joined
+by Tailscale; nothing is opened on the home router.
+
+**Tailscale.** The tailnet policy holds two tags, `tag:tichu-web` (the VM) and
+`tag:tichu-bot` (the home bot), and one grant that lets the VM reach the bot
+on `tcp:8000` and nothing else. The VM runs Tailscale on the host
+(`tailscale up --auth-key=<tag:tichu-web key> --hostname=tichu-web`);
+containers reach the bot through it by its `100.x` address.
+
+**Home containers.** Unraid's own per-container Tailscale switch needs a
+shell inside the image, and this image has none, so the bot shares the
+network of a Tailscale container instead:
+
+- `tichu-bot-ts`: image `tailscale/tailscale:stable`, bridge network, no ports,
+  `--cap-add=NET_ADMIN --device=/dev/net/tun`, variables
+  `TS_AUTHKEY=<tag:tichu-bot key>`, `TS_HOSTNAME=tichu-bot`,
+  `TS_STATE_DIR=/var/lib/tailscale`, `TS_USERSPACE=false`, and
+  `/mnt/user/appdata/tichu-bot-ts` mapped to `/var/lib/tailscale`.
+- `tichu-bot`: made by the deploy script, with
+  `--network container:tichu-bot-ts`, read-only, no capabilities, and
+  `--env-file /mnt/user/appdata/tichu-bot/bot.env`. That file holds
+  `TICHU_API_TOKEN=<the VM's BOT_API_TOKEN>` and `TICHU_SEARCH_WORKERS=<cores
+  for Grandmaster>`.
+
+If `tichu-bot-ts` is restarted, restart `tichu-bot` after it: a container
+that shares another's network loses it when that one restarts. The website
+plays through the VM meanwhile.
+
+**Deploying.** Set `TICHU_HOME_SSH_HOST` to the ssh alias of the home server
+(root on Unraid). `deploy.py` then deploys to the VM first and the home server
+second (`--target both`, the default when the variable is set), so the home
+server never serves a model the VM does not; the website keeps a home server
+with another `model_id` out of play anyway. `--target home` deploys only
+there. The ECR login for the home pull is made on your machine and used in a
+throwaway docker config on the server, so the home server holds no AWS
+credentials.

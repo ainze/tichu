@@ -577,6 +577,7 @@ dependencies = [
  "serde_json",
  "tichu-core",
  "tokio",
+ "tower",
 ]
 
 [[package]]
