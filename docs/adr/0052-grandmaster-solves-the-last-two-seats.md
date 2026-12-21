@@ -30,7 +30,18 @@ the choice mattered it picked a move that was not best in 3% of leads and 9% of 
 
 ## Evidence
 
-@@EVIDENCE@@
+Net `cotrain_v8_rulesfix_iter37376`, ranges deals on both teams, points per Round, 95% interval.
+
+| Match | Result | Deals |
+|---|---|---|
+| **Grandmaster with the solver against Grandmaster** | **+1.54 [+1.28, +1.81]** | 3,000, seat-swapped |
+| Prototype, same endings finished both ways | +1.45 ± 0.19 | 5,000 |
+| Prototype, against the human-imitation net | +0.53 ± 0.16 | 5,000 |
+
+- In the match, 98.7% of 19,384 solved Decisions finished within the limit: mean 16 ms, 99% under 0.52 s, slowest 0.62 s.
+- Peak memory of one solve that hit the limit: 13 MB (`rust/core/tests/endgame_memory.rs`).
+- 200 deals of Grandmaster against itself took 662 s with the solver on both teams, against 656 s without.
+- Tests: on 1,500 random endings of up to 9 cards, values equal plain minimax, and the chosen move keeps the value whatever move is preferred.
 
 ## Consequences
 
