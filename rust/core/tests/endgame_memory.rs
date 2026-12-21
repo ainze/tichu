@@ -38,7 +38,7 @@ fn a_solve_past_the_limit_stays_under_50_mb() {
     PEAK.store(before, Relaxed);
     assert_eq!(solver.choose(&game.view(0), Action::Pass, &[]), None);
     let peak = (PEAK.load(Relaxed) - before) as f64 / 1e6;
-    println!("{:?} positions, peak {peak:.1} MB", solver.work());
     assert!(solver.work().0 > LIMIT && peak < 50.0, "{peak} MB");
-    assert_eq!(NOW.load(Relaxed), before, "a solver that gave up keeps nothing");
+    // Other threads of the test runner allocate too, so look at the table, not the total.
+    assert_eq!(solver.work().1, 0, "a solver that gave up keeps nothing");
 }
