@@ -10,6 +10,9 @@ the Nuxt backend `tichu_production` that calls it.
         build, push and deploy without the menu (you still retype the tag)
     python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter12160
         deploy an existing image (promote / roll back) — no build
+    ... --target vm|home|both
+        where to deploy. With TICHU_HOME_SSH_HOST set the default is both, so
+        the home server and the VM always serve the same model.
 
 The image is code (HEAD) + weights (an export dir OUTSIDE the repo, passed as a
 BuildKit named context see rust/Dockerfile). Tags are
@@ -37,6 +40,11 @@ IMAGE = "tichu"
 PLATFORM = "linux/amd64"  # the VM's arch
 SSH_HOST = os.environ.get("TICHU_SSH_HOST") or os.environ.get("USOLAN_SSH_HOST") or "uso"
 SERVICE = "tichu-inference"
+# The home server (docs/deploy.md → Home server): unset = no home server.
+HOME_SSH_HOST = os.environ.get("TICHU_HOME_SSH_HOST")
+HOME_NAME = "tichu-bot"
+HOME_SIDECAR = os.environ.get("TICHU_HOME_SIDECAR") or "tichu-bot-wg"
+HOME_ENV_FILE = os.environ.get("TICHU_HOME_ENV_FILE") or "/mnt/user/appdata/tichu-bot/bot.env"
 TAG_KEY = "TICHU_INFERENCE_TAG"
 # The weights live in the MAIN checkout's data/, not in a worktree.
 DEFAULT_EXPORT_ROOT = Path(r"C:\workbench\tichu\data\export")
@@ -194,6 +202,55 @@ def deploy(tag: str) -> tuple[int, dict]:
     return proc.wait(), state
 
 
+def deploy_home(tag: str, password: str) -> tuple[int, dict]:
+    """Run `tag` on the home server over ssh; returns (exit code, parsed markers)."""
+    print(f"\n==> Deploying {tag} to {HOME_NAME} on the home server via ssh {HOME_SSH_HOST}")
+    script = (ROOT / "scripts" / "deploy-home.sh").read_bytes().replace(b"\r\n", b"\n")
+    # The password travels on stdin, in front of the script, never on a command line.
+    if "'" in password:
+        fail("Unexpected character in the ECR password.")
+    head = f"ECR_PASSWORD='{password}'\n".encode()
+    ref = f"{REGISTRY}/{IMAGE}:{tag}"
+    remote_cmd = " ".join(["bash", "-s", "--", HOME_NAME, HOME_SIDECAR, ref, REGISTRY, HOME_ENV_FILE])
+    state: dict = {"previous_ref": None, "no_sidecar": False, "no_env_file": False, "healthy": False}
+    proc = subprocess.Popen(["ssh", HOME_SSH_HOST, remote_cmd], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert proc.stdin and proc.stdout
+    proc.stdin.write(head + script)
+    proc.stdin.close()
+    for raw in proc.stdout:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("@@PREVIOUS_REF="):
+            state["previous_ref"] = line.split("=", 1)[1] or None
+        elif line == "@@NO_SIDECAR":
+            state["no_sidecar"] = True
+        elif line == "@@NO_ENV_FILE":
+            state["no_env_file"] = True
+        elif line == "@@HEALTHY":
+            state["healthy"] = True
+        else:
+            print(line, flush=True)
+    return proc.wait(), state
+
+
+def finish_home(tag: str) -> None:
+    password = capture(["aws", "ecr", "get-login-password", "--region", REGION])[1].strip()
+    code, state = deploy_home(tag, password)
+    prev = state["previous_ref"]
+    prev_tag = prev.rsplit(":", 1)[-1] if prev else None
+    rollback = f"Roll back with: python scripts/deploy.py --target home --tag {prev_tag}" if prev_tag else ""
+    if state["no_sidecar"]:
+        fail(f"The WireGuard container {HOME_SIDECAR} is not running on the home server. "
+             "Do the one-time home setup in docs/deploy.md. Nothing was changed.")
+    if state["no_env_file"]:
+        fail(f"{HOME_ENV_FILE} on the home server is missing or has no TICHU_API_TOKEN=. "
+             "Do the one-time home setup in docs/deploy.md. Nothing was changed.")
+    if code != 0 or not state["healthy"]:
+        fail(f"Home deploy failed (exit {code}).\n{rollback}")
+    print(f"\n✔ {HOME_NAME} (home): {prev_tag or '?'} → {tag} (healthy)")
+    if prev_tag and prev_tag != tag:
+        print(f"  {rollback}")
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # ✔/✖ on a cp1252 console
@@ -205,7 +262,13 @@ def main() -> None:
     src.add_argument("--tag", help="existing ECR tag to deploy (promote / roll back, no build)")
     p.add_argument("--export-root", type=Path, default=DEFAULT_EXPORT_ROOT, help=f"default {DEFAULT_EXPORT_ROOT}")
     p.add_argument("--deploy", action="store_true", help="deploy after the build without the menu")
+    p.add_argument("--target", choices=("vm", "home", "both"), default="both" if HOME_SSH_HOST else "vm",
+                   help="where to deploy (default: both when TICHU_HOME_SSH_HOST is set, else vm)")
     args = p.parse_args()
+    to_vm = args.target in ("vm", "both")
+    to_home = args.target in ("home", "both")
+    if to_home and not HOME_SSH_HOST:
+        fail("--target home/both needs TICHU_HOME_SSH_HOST (the ssh alias of the home server).")
 
     if args.tag and not TAG_RE.match(args.tag):
         fail(f"Not a valid image tag: {args.tag}")
@@ -230,7 +293,8 @@ def main() -> None:
     do_deploy = not build or args.deploy
     if build and not args.deploy:
         print(f"\nBuild {tag}, then:")
-        print(f"  1) deploy to production ({SERVICE})")
+        where = " and ".join(([SERVICE] if to_vm else []) + ([f"{HOME_NAME} (home)"] if to_home else []))
+        print(f"  1) deploy to production ({where})")
         print("  0) build and push only")
         do_deploy = ask("> ") == "1"
 
@@ -238,9 +302,10 @@ def main() -> None:
         typed = ask(f"\nProduction deploy. Retype the tag to confirm ({tag}): ")
         if typed != tag:
             fail("Tag did not match — nothing built or deployed.")
-        if build:
+        if build and to_vm:
             check_vm_cpu()
-        report_vm_disk()
+        if to_vm:
+            report_vm_disk()
 
     print(
         f"\n==> {'Build ' + tag if build else 'Image ' + tag}"
@@ -268,6 +333,10 @@ def main() -> None:
         print(f"\nNot deployed. Later: python scripts/deploy.py --tag {tag}")
         return
 
+    if not to_vm:
+        finish_home(tag)
+        return
+
     code, state = deploy(tag)
     prev = state["previous_tag"]
     rollback = f"Roll back with: python scripts/deploy.py --tag {prev}" if prev else ""
@@ -287,6 +356,10 @@ def main() -> None:
     if prev and prev != tag:
         print(f"  {rollback}")
     print("  Check the /health contract above (featurizer_version, requires_v7/v8) matches what tichu-nuxt sends.")
+    if to_home:
+        # After the VM, so the home server never serves a model the VM does not:
+        # the website keeps a home server with another model out of play anyway.
+        finish_home(tag)
 
 
 if __name__ == "__main__":

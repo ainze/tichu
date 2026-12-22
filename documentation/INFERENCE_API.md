@@ -19,6 +19,7 @@ Settings are environment variables:
 | `TICHU_SEARCH_WORKERS` | one per core | Searches at once. |
 | `TICHU_SEARCH_TIME_LIMIT` | `10` | Seconds, waiting for a worker included, before Grandmaster plays Master's move. |
 | `TICHU_REQUIRE_V7`, `TICHU_REQUIRE_V8` | off (the image sets `1`) | `1` turns strict input on (§3.4). |
+| `TICHU_API_TOKEN` | unset | When set, `/act`, `/call`, `/review` and `/metrics` answer `401` unless the request carries `Authorization: Bearer <token>`. `/health` stays open. |
 | `PORT` | `8000` | |
 
 ---

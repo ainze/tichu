@@ -46,6 +46,10 @@ services:
     image: ${REGISTRY}/tichu:${TICHU_INFERENCE_TAG}
     container_name: tichu-inference
     restart: unless-stopped
+    environment:
+      # The same secret the backend sends: /act, /call and /metrics answer 401
+      # without it. The home server's bot.env holds the same value.
+      TICHU_API_TOKEN: ${BOT_API_TOKEN}
     # Host port publish is OPTIONAL — container-to-container calls use the
     # Compose network, not this mapping. Keep it only if you want to reach the
     # inference API from the host (e.g. for debugging); drop it to keep the bot
