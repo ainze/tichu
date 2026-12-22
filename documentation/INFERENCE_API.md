@@ -199,7 +199,7 @@ Answer:
 }
 ```
 
-The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null. `best` indexes the highest `mean`; `points_lost` is its `lead`.
+The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`.
 
 Errors: `400` when the decision is not an on-turn play with a choice (calls, wish, Dragon, Schupfen and Bomb Window polls are not reviewed), `played` is not legal, or the input is malformed; `503` when the review timed out.
 

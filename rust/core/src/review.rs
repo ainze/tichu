@@ -11,8 +11,9 @@ use crate::engine::{Action, Game, View};
 use crate::search::{is_searched, play_out, Config, Rng};
 use std::time::Instant;
 
-/// One scored move. Points are the reviewed seat's team minus the other team's at the
-/// end of the round, Tichu bonuses and double wins included.
+/// One scored move. Points are the round's result: the reviewed seat's team minus the
+/// other team's, over the whole round (tricks already taken included), Tichu bonuses
+/// and double wins included; the match score before the round is left out.
 #[derive(Clone, Debug)]
 pub struct Scored {
     pub action: Action,
@@ -85,6 +86,10 @@ pub fn review(
         None => None,
     };
 
+    // play_out reports match scores; the round's result leaves out where the round began.
+    let start = v.public.scores_at_round_start();
+    let team = v.seat as usize % 2;
+    let offset = (start[team] - start[1 - team]) as f64;
     let candidates: Vec<Scored> = ranks
         .iter()
         .enumerate()
@@ -95,11 +100,11 @@ pub fn review(
             Scored {
                 action: moves[c],
                 policy_rank: *rank,
-                mean: values[c].iter().sum::<f64>() / values[c].len() as f64,
+                mean: values[c].iter().sum::<f64>() / values[c].len() as f64 - offset,
                 lead,
                 t,
                 wins,
-                real: real.as_ref().map(|r| r[c][0]),
+                real: real.as_ref().map(|r| r[c][0] - offset),
             }
         })
         .collect();
@@ -174,7 +179,9 @@ mod tests {
     fn reviews_a_decision() {
         let nets = Nets::load(&Weights::random(7)).unwrap();
         let cfg = Config::default();
-        let round = first_reviewed(&nets, 11);
+        let mut round = first_reviewed(&nets, 11);
+        // A match score before the round must not show in the round's result.
+        round.game.public.scores = [round.game.public.scores[0] + 300, round.game.public.scores[1] + 100];
         let v = round.game.view(round.next_actor().0);
         let mut ranked = Vec::new();
         nets.act(&v, 9, Some(&mut ranked));
@@ -192,6 +199,8 @@ mod tests {
         assert_eq!(r.candidates[1].policy_rank, 0);
         assert_eq!((r.candidates[0].lead, r.candidates[0].wins), (0.0, 0.0));
         assert!(r.candidates.iter().all(|c| c.real.is_some()));
+        // A round moves at most 400 + 200 + 100 points for one side (calls, double win, cards).
+        assert!(r.candidates.iter().all(|c| c.mean.abs() <= 1000.0 && c.real.unwrap().abs() <= 1000.0));
         let best = &r.candidates[r.best];
         assert!(r.candidates.iter().all(|c| c.mean <= best.mean));
         assert_eq!(r.points_lost(), best.mean - r.candidates[0].mean);
