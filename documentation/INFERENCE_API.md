@@ -63,7 +63,7 @@ Teams are fixed: **team 0 = seats 0 and 2, team 1 = seats 1 and 3**. Partners si
 
 - `easy` is the rule-based baseline (ADR-0003). It serves legal `/act` moves and always declines `/call`.
 - `medium`, `hard` and `master` are the same networks read at Skill Decile 3, 6 and 9 (ADR-0027). The co-train optimised decile 9 only.
-- `grandmaster` is `master` plus Value Search (ADR-0049, ADR-0051). Only on-turn plays with a choice are searched; calls, the wish, the Dragon give, Schupfen and Bomb Window polls get Master's answer.
+- `grandmaster` is `master` plus Value Search (ADR-0049, ADR-0051). Only on-turn plays with a choice are searched; calls, the wish, the Dragon give, Schupfen and Bomb Window polls get Master's answer. Once two seats hold cards, the Endgame Solver (ADR-0052) answers plays, the wish and the Dragon give exactly; it needs `out_order`.
 
 Every response carries an `X-Process-Time-Ms` header. Every error is a `400` with the body `{"detail": "..."}`, a body that is not JSON included.
 
@@ -81,7 +81,7 @@ Every response carries an `X-Process-Time-Ms` header. Every error is a `400` wit
     "medium": "cotrain_v8_rulesfix_iter37376",
     "hard": "cotrain_v8_rulesfix_iter37376",
     "master": "cotrain_v8_rulesfix_iter37376",
-    "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges"
+    "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges+endgame"
   },
   "requires_v7": true,
   "requires_v8": true,
@@ -161,6 +161,7 @@ Prometheus text:
 - `tichu_requests_total{difficulty=...}`
 - `tichu_fallback_total{difficulty=...}`
 - `tichu_search_total{outcome=...}`: searched plays by outcome (`kept`, `changed`, `timeout`, `error`)
+- `tichu_endgame_total{outcome=...}`: Decisions given to the Endgame Solver: `solved`, or `limit` when it gave up and the searched move stood
 - `tichu_latency_p50_ms`, `_p95_ms`, `_p99_ms`: rolling window over the last 200 `/act` requests that were not searched
 - `tichu_search_latency_p50_ms`, `_p95_ms`, `_p99_ms`: the same over the last 200 searched ones
 

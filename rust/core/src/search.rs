@@ -6,6 +6,7 @@
 
 use crate::bot::{is_call, Nets, Question};
 use crate::cards::*;
+use crate::endgame::{is_solvable, Solver};
 use crate::engine::{Action, Game, Pending, Public, Round, View};
 use crate::features::featurize;
 use crate::net::{Query, Scratch, SparseInput};
@@ -48,6 +49,37 @@ pub fn is_searched(v: &View) -> bool {
     plays.len() + pass as usize > 1
 }
 
+/// What Grandmaster plays, and how it got there.
+pub struct Answer {
+    pub action: Action,
+    /// With two seats left: whether the Endgame Solver finished within its limit.
+    pub solved: Option<bool>,
+}
+
+/// Whether Grandmaster looks past the policy's answer at this Decision.
+pub fn is_considered(v: &View) -> bool {
+    is_searched(v) || is_solvable(v)
+}
+
+/// Grandmaster's move: the Value Search, and with two seats left the Endgame Solver,
+/// which keeps the search's move when that is exactly best. `policy` is the policy's
+/// own answer, `solver` None to leave the solver out. None when the deadline passed.
+#[allow(clippy::too_many_arguments)]
+pub fn grandmaster(
+    nets: &Nets, cfg: &Config, v: &View, policy: Action, ranked: &[Action], seed: u64,
+    deadline: Option<Instant>, deal: &mut dyn FnMut(&mut Rng) -> Game, solver: Option<&mut Solver>,
+) -> Option<Answer> {
+    let action = match is_searched(v) {
+        true => search_in(nets, cfg, v, ranked, seed, deadline, deal)?,
+        false => policy,
+    };
+    let Some(solver) = solver.filter(|_| is_solvable(v)) else {
+        return Some(Answer { action, solved: None });
+    };
+    let best = solver.choose(v, action, ranked);
+    Some(Answer { action: best.unwrap_or(action), solved: Some(best.is_some()) })
+}
+
 /// The move to play, given every legal move best first (`ranked`). None when the
 /// deadline passed first.
 pub fn search(
@@ -66,7 +98,9 @@ pub fn search_in(
     let mut live: Vec<usize> = (0..candidates.len()).collect();
     let mut values = vec![Vec::new(); candidates.len()];
     let mut done = 0;
-    for (i, stage) in cfg.stages.iter().enumerate() {
+    // With two seats left every imagined deal is the true one: play it out once.
+    let stages = if is_solvable(v) { &[1][..] } else { &cfg.stages };
+    for (i, stage) in stages.iter().enumerate() {
         let worlds: Vec<Game> = (done..*stage).map(|_| deal(&mut rng)).collect();
         let moves: Vec<Action> = live.iter().map(|c| candidates[*c]).collect();
         let block = play_out(nets, cfg, v.seat, &moves, &worlds, deadline)?;
@@ -74,7 +108,7 @@ pub fn search_in(
             values[*c].extend(block);
         }
         done = *stage;
-        if i + 1 < cfg.stages.len() {
+        if i + 1 < stages.len() {
             live.retain(|c| *c == 0 || lead(&values[*c], &values[0]).0 >= cfg.min_lead);
         }
         if live.len() == 1 {
@@ -91,7 +125,7 @@ pub fn search_in(
     Some(candidates[best.0])
 }
 
-/// Mean of `a - b` and its t-statistic.
+/// Mean of `a - b` and its t-statistic (infinite for a single deal).
 fn lead(a: &[f64], b: &[f64]) -> (f64, f64) {
     let n = a.len() as f64;
     let mean = a.iter().zip(b).map(|(a, b)| a - b).sum::<f64>() / n;

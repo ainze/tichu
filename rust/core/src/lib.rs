@@ -5,6 +5,7 @@ pub mod bsw;
 pub mod cards;
 pub mod codec;
 pub mod drift;
+pub mod endgame;
 pub mod engine;
 pub mod features;
 pub mod kernels;
