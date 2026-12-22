@@ -168,7 +168,7 @@ Prometheus text:
 
 ### 2.5 `POST /review`
 
-Game Review of one past on-turn play, Mahjong Wish or Dragon gift (ADR-0053). The played move and the policy's next choices are each played to the end of the round in the same imagined deals (ranges net when `TICHU_RANGES` is set), with the policy on all seats. Reviews run in their own pool (`TICHU_REVIEW_WORKERS`, default 1) and never take a Grandmaster search slot; `TICHU_REVIEW_TIME_LIMIT` (default 30 s, waiting included) bounds one.
+Game Review of one past decision (ADR-0053): an on-turn play, the Mahjong Wish, the Dragon gift, an out-of-turn bomb, the Schupfen, or a Tichu or Grand Tichu call. The played move and the policy's next choices are each played to the end of the round in the same imagined deals (ranges net when `TICHU_RANGES` is set), with the policy on all seats. Reviews run in their own pool (`TICHU_REVIEW_WORKERS`, default 1) and never take a Grandmaster search slot; `TICHU_REVIEW_TIME_LIMIT` (default 30 s, waiting included) bounds one.
 
 ```json
 {
@@ -181,7 +181,14 @@ Game Review of one past on-turn play, Mahjong Wish or Dragon gift (ADR-0053). Th
 }
 ```
 
-- `played`: `{"kind": "Pass"}` or a combination (section 4.1) for a play; `{"kind": "MahjongWish", "rank": 2..14 or null}` for the Wish; `{"kind": "DragonGive", "target": seat}` for the Dragon gift. It must be a legal move here.
+- `played`, what the seat did; it must be legal here:
+  - a play: `{"kind": "Pass"}` or a combination (section 4.1);
+  - `{"kind": "MahjongWish", "rank": 2..14 or null}`; `{"kind": "DragonGive", "target": seat}`;
+  - `{"kind": "BombInterrupt", "bomb": combination}`: an out-of-turn bomb, judged against not bombing then;
+  - `{"kind": "SchupfenPass", "to_next": card, "to_partner": card, "to_previous": card}`: judged against the Schupfen net's pass and its variants (one card swapped for the next best); the other seats pass by the net, the deals are uniform;
+  - `{"kind": "CallTichu", "call": bool}`: before the seat's first card; `false` reviews playing the first card without calling. Judged against the other answer;
+  - `{"kind": "CallGrandTichu", "call": bool}`: on the first eight cards (`private_state` with an 8-card hand); the other six and every other hand are dealt uniformly, every Schupfen is the net's, no `real_hands`.
+  Candidates come back in the same shapes (`policy_rank` 0 is the net's own answer).
 - `real_hands` (optional): every seat's hand at the moment of the decision, card ids, seats numbered as in `private_state`. Each candidate is then also played once in the real deal. They must match `hand` and `hand_sizes`.
 - `deals` 1 to 512 (default 64), `alternatives` 1 to 8 (default 3), `seed` (default: from the state, so the same request gives the same answer).
 
@@ -202,7 +209,7 @@ Answer:
 
 The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`. `likely` gives per seat (numbered as in `private_state`, empty for the reviewed seat) each card held in at least 5% of the imagined deals and that share: the opponents' likely cards as the review saw them.
 
-Errors: `400` when the decision is not an on-turn play with a choice, the Wish or the Dragon gift (calls, Schupfen and Bomb Window polls are not reviewed), `played` is not legal, or the input is malformed; `503` when the review timed out.
+Errors: `400` when the decision is not one of these with a choice, `played` is not legal, or the input is malformed; `503` when the review timed out.
 
 ---
 

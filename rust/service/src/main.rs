@@ -30,11 +30,11 @@ use std::time::{Duration, Instant};
 use tichu_core::actions::ACTION_SPACE_VERSION;
 use tichu_core::bot::Nets;
 use tichu_core::endgame::Solver;
-use tichu_core::engine::{Action, Game};
+use tichu_core::engine::{Action, Game, Pending};
 use tichu_core::features::FEATURIZER_VERSION;
 use tichu_core::net::Weights;
 use tichu_core::ranges::RangesNet;
-use tichu_core::review::{review, Refusal};
+use tichu_core::review::{is_reviewed, review, review_call, Choice, Refusal};
 use tichu_core::search::{grandmaster, inconsistent, is_considered, sample_world, world, Answer, Config, Rng};
 use tichu_core::wire::{action_to_json, combo_from_json, observation, Observation};
 use tichu_core::cards::Cards;
@@ -321,8 +321,15 @@ async fn searched(
 }
 
 /// The parts of a `/review` request past `private_state`.
+/// What the reviewed seat did.
+enum Played {
+    Move(Action),
+    /// A Tichu (`grand` false) or Grand Tichu call, made or not.
+    Call { grand: bool, called: bool },
+}
+
 struct ReviewAsk {
-    played: Action,
+    played: Played,
     real: Option<[Cards; 4]>,
     deals: usize,
     alternatives: usize,
@@ -334,18 +341,32 @@ const MAX_REVIEW_ALTERNATIVES: usize = 8;
 
 fn review_ask(body: &Value) -> Result<ReviewAsk, String> {
     let played = body.get("played").ok_or("played is required")?;
+    let card = |key: &str| {
+        played[key].as_u64().filter(|c| *c < 56).map(|c| c as u8).ok_or(format!("malformed played: {key} is a card id"))
+    };
+    let called = || played["call"].as_bool().ok_or("malformed played: call is true or false");
     let played = match played["kind"].as_str() {
-        Some("Pass") => Action::Pass,
-        Some("MahjongWish") => match &played["rank"] {
+        Some("CallTichu") => Played::Call { grand: false, called: called()? },
+        Some("CallGrandTichu") => Played::Call { grand: true, called: called()? },
+        Some("SchupfenPass") => {
+            Played::Move(Action::Schupfen([card("to_next")?, card("to_partner")?, card("to_previous")?]))
+        }
+        // The seat is the reviewed one; set once private_state is read.
+        Some("BombInterrupt") => Played::Move(Action::Bomb(
+            0,
+            combo_from_json(&played["bomb"]).map_err(|e| format!("malformed played: {e}"))?,
+        )),
+        Some("Pass") => Played::Move(Action::Pass),
+        Some("MahjongWish") => Played::Move(match &played["rank"] {
             Value::Null => Action::Wish(0),
             r => Action::Wish(
                 r.as_u64().filter(|r| (2..=14).contains(r)).ok_or("malformed played: wish rank 2 to 14 or null")? as u8,
             ),
-        },
-        Some("DragonGive") => Action::Dragon(
+        }),
+        Some("DragonGive") => Played::Move(Action::Dragon(
             played["target"].as_u64().filter(|t| *t < 4).ok_or("malformed played: Dragon target 0 to 3")? as u8,
-        ),
-        _ => Action::Play(combo_from_json(played).map_err(|e| format!("malformed played: {e}"))?),
+        )),
+        _ => Played::Move(Action::Play(combo_from_json(played).map_err(|e| format!("malformed played: {e}"))?)),
     };
     let count = |key: &str, default: usize, max: usize| match body.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -405,7 +426,9 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
         Ok(ask) => ask,
         Err(e) => return refuse(e),
     };
-    if let Some(why) = inconsistent(&o.view()) {
+    // A Grand Tichu call is made on eight cards, before the rest is dealt.
+    let on_eight = matches!(ask.played, Played::Call { grand: true, .. });
+    if let Some(why) = inconsistent(&o.view()).filter(|_| !on_eight) {
         return refuse(format!("inconsistent private_state: {why}"));
     }
     if let Some(hands) = ask.real {
@@ -425,16 +448,32 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let done = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let v = o.view();
-        let mut ranked = Vec::new();
-        a.nets.act(&v, a.search.decile, Some(&mut ranked));
         let real = ask.real.map(|hands| world(&v, hands));
-        let run = |deal: &mut dyn FnMut(&mut Rng) -> Game| {
-            review(
-                &a.nets, &a.search, &v, ask.played, &ranked, alternatives, deals, seed,
-                Some(deadline), deal, real.as_ref(),
-            )
+        let run = |deal: &mut dyn FnMut(&mut Rng) -> Game| match ask.played {
+            Played::Call { grand, called } => review_call(
+                &a.nets, &a.search, &v, grand, called, deals, seed, Some(deadline), deal, real.as_ref(),
+            ),
+            Played::Move(played) => {
+                let played = match played {
+                    Action::Bomb(_, c) => Action::Bomb(v.seat, c),
+                    p => p,
+                };
+                let mut ranked = Vec::new();
+                if let Action::Schupfen(_) = played {
+                    ranked = a.nets.schupfen_options(&v, a.search.decile);
+                } else if is_reviewed(&v) {
+                    a.nets.act(&v, a.search.decile, Some(&mut ranked));
+                }
+                review(
+                    &a.nets, &a.search, &v, played, &ranked, alternatives, deals, seed, Some(deadline), deal,
+                    real.as_ref(),
+                )
+            }
         };
         match &a.ranges {
+            _ if on_eight => run(&mut |_| unreachable!("a Grand Tichu review deals its own")),
+            // The ranges net reads play; at the Schupfen every unseen card is equally likely.
+            _ if matches!(v.public.pending, Pending::Schupfen(_)) => run(&mut |rng| sample_world(&v, rng)),
             Some(net) => run(&mut net.dealer(&v)),
             None => run(&mut |rng| sample_world(&v, rng)),
         }
@@ -443,7 +482,7 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let r = match done {
         Ok(Ok(r)) => r,
         Ok(Err(Refusal::NotReviewed)) => {
-            return refuse("only an on-turn play with a choice, the Wish or the Dragon gift is reviewed".into());
+            return refuse("not a reviewed decision here (calls, Bomb Window polls with no bomb, ...)".into());
         }
         Ok(Err(Refusal::NotLegal)) => return refuse("played is not a legal move here".into()),
         Ok(Err(Refusal::Timeout)) => {
@@ -460,7 +499,7 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
         .iter()
         .map(|c| {
             json!({
-                "action": action_to_json(&c.action),
+                "action": choice_to_json(&c.choice),
                 "policy_rank": c.policy_rank,
                 "mean": c.mean,
                 "lead": c.lead,
@@ -485,6 +524,14 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let note = format!("review lost={:.1} deals={}", r.points_lost(), r.deals);
     res.extensions_mut().insert(Note(note));
     res
+}
+
+fn choice_to_json(c: &Choice) -> Value {
+    match c {
+        Choice::Move(a) => action_to_json(a),
+        Choice::Tichu(call) => json!({"kind": "CallTichu", "call": call}),
+        Choice::Grand(call) => json!({"kind": "CallGrandTichu", "call": call}),
+    }
 }
 
 /// Per seat (as `private_state` numbers them), the cards held in at least 5% of the

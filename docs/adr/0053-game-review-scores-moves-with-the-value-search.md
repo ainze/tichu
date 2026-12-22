@@ -20,12 +20,14 @@ in the real deal vanish across deals the player could not rule out.
 2. **Points lost** is the best candidate's mean minus the played move's, paired by deal, in
    round points (team minus opponents, bonuses included). Each candidate is also played once
    in the real deal when the hands are sent, which says whether a result was luck.
-3. **On-turn plays with a choice, the Mahjong Wish and the Dragon gift** are reviewed: the
-   play-out already plays all three, and the policy's wish and Dragon heads rank their
-   options. Calls, Schupfen and Bomb Windows are left for later (Schupfen would need the
-   Schupfen net inside the play-out, calls a test of whether one round's value judges them).
-   The answer also gives each other seat's share of every card over the imagined deals, so a
-   player can see which cards the review thought an opponent held.
+3. **Every decision a player makes** is reviewed: on-turn plays, the Mahjong Wish and the
+   Dragon gift (the play-out already plays them; the policy's heads rank the options),
+   out-of-turn bombs (against not bombing then: the bomb interrupts the trick, Pass lets play
+   go on), the Schupfen (the play-out now starts at the Schupfen, the other seats passing by
+   the Schupfen net; options are the net's pass and that pass with one card swapped for the
+   next best) and Tichu and Grand Tichu calls (both answers played out; a Grand Tichu deals
+   the other six cards and every other hand uniformly). The answer also gives each other
+   seat's share of every card over the imagined deals.
 4. **`POST /review`** serves it, in its own worker pool so reviews never delay a live
    Grandmaster move. The labels (Best, Inaccuracy, Mistake, Blunder, ...) are the website's;
    the service only reports numbers.
