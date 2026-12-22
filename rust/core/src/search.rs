@@ -140,11 +140,31 @@ pub fn play_out(
     nets: &Nets, cfg: &Config, seat: u8, candidates: &[Action], worlds: &[Game],
     deadline: Option<Instant>,
 ) -> Option<Vec<Vec<f64>>> {
-    let net = if cfg.compressed { &nets.fast } else { &nets.policy };
-    let mut runs: Vec<PlayOut> = candidates
+    let starts: Vec<(Game, Start)> = candidates
         .iter()
-        .flat_map(|c| worlds.iter().map(|w| PlayOut::start(w.clone(), *c)))
+        .flat_map(|c| worlds.iter().map(|w| (w.clone(), Start::Act(*c))))
         .collect();
+    play_out_starts(nets, cfg, seat, starts, worlds.len(), deadline)
+}
+
+/// How a play-out begins from its world.
+#[derive(Clone, Copy, Debug)]
+pub enum Start {
+    /// The next actor takes this action (a Tichu ask first, as in play).
+    Act(Action),
+    /// An out-of-turn bomb, at any moment the trick is open.
+    Interrupt(Action),
+    /// Nobody acts first; the seats in the mask are not asked to call Tichu again.
+    Continue(u8),
+}
+
+/// Like `play_out`, from prepared starts: `per` starts make one candidate's row.
+pub fn play_out_starts(
+    nets: &Nets, cfg: &Config, seat: u8, starts: Vec<(Game, Start)>, per: usize,
+    deadline: Option<Instant>,
+) -> Option<Vec<Vec<f64>>> {
+    let net = if cfg.compressed { &nets.fast } else { &nets.policy };
+    let mut runs: Vec<PlayOut> = starts.into_iter().map(|(w, s)| PlayOut::begin(w, s)).collect();
     let (mut out, mut s) = (Vec::new(), Scratch::default());
     loop {
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -182,7 +202,7 @@ pub fn play_out(
         let scores = r.round.game.public.scores;
         (scores[team] - scores[1 - team]) as f64
     };
-    Some(runs.chunks(worlds.len()).map(|r| r.iter().map(value).collect()).collect())
+    Some(runs.chunks(per.max(1)).map(|r| r.iter().map(value).collect()).collect())
 }
 
 enum Need {
@@ -215,6 +235,43 @@ impl PlayOut {
             run.play(first);
         }
         run
+    }
+
+    fn begin(world: Game, start: Start) -> Self {
+        match start {
+            Start::Act(first) => PlayOut::start(world, first),
+            Start::Interrupt(bomb) => {
+                let mut run = PlayOut::start_idle(world, 0);
+                if !run.round.interrupt(bomb) {
+                    run.resume();
+                }
+                run
+            }
+            Start::Continue(asked) => {
+                let mut run = PlayOut::start_idle(world, asked);
+                run.resume();
+                run
+            }
+        }
+    }
+
+    fn start_idle(world: Game, asked: u8) -> Self {
+        let asked = world.public.asked_tichu() | world.public.grand | asked;
+        PlayOut { round: Round::new(world), asked, question: Question::default(), need: Need::Nothing }
+    }
+
+    /// Go on to the next Decision with a choice, nobody having acted.
+    fn resume(&mut self) {
+        let view = self.round.game.view(self.round.next_actor().0);
+        match self.question.ask(&view) {
+            None => self.need = Need::Move,
+            Some(only) => {
+                let action = only.expect("a seat to act has a legal move");
+                if !self.ask_call(action) {
+                    self.play(action);
+                }
+            }
+        }
     }
 
     fn answer_move(&mut self, logits: &[f32]) {

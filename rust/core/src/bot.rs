@@ -65,6 +65,28 @@ impl Nets {
         Some(schupfen_from_logits(v.hand, &self.small(&self.schupfen, v, v.seat, decile)))
     }
 
+    /// Schupfen options, the policy's own first: the greedy pass, then for each
+    /// receiver the pass with that card swapped for its next best.
+    pub fn schupfen_options(&self, v: &View, decile: usize) -> Vec<Action> {
+        if v.hand.count_ones() < 3 {
+            return Vec::new();
+        }
+        let logits = self.small(&self.schupfen, v, v.seat, decile);
+        let Action::Schupfen(best) = schupfen_from_logits(v.hand, &logits) else { unreachable!() };
+        let mut out = vec![Action::Schupfen(best)];
+        for slot in 0..3 {
+            let others = best.iter().enumerate().filter(|(i, _)| *i != slot).fold(0 as Cards, |m, (_, c)| m | 1 << c);
+            let next = iter(v.hand & !others & !(1 << best[slot]))
+                .max_by(|a, b| logits[slot * 56 + *a as usize].total_cmp(&logits[slot * 56 + *b as usize]));
+            if let Some(card) = next {
+                let mut pass = best;
+                pass[slot] = card;
+                out.push(Action::Schupfen(pass));
+            }
+        }
+        out
+    }
+
     pub fn calls_tichu(&self, v: &View, decile: usize) -> bool {
         is_call(&self.small(&self.tichu, v, v.public.current, decile))
     }

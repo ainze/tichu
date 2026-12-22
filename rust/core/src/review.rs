@@ -7,9 +7,9 @@
 
 use crate::bot::Nets;
 use crate::cards::Kind;
-use crate::cards::iter;
+use crate::cards::{iter, Cards, ALL_CARDS, NO_CARD};
 use crate::engine::{Action, Game, Pending, View};
-use crate::search::{is_searched, play_out, Config, Rng};
+use crate::search::{is_searched, play_out_starts, Config, Rng, Start};
 use std::time::Instant;
 
 /// One scored move. Points are the round's result: the reviewed seat's team minus the
@@ -17,7 +17,7 @@ use std::time::Instant;
 /// and double wins included; the match score before the round is left out.
 #[derive(Clone, Debug)]
 pub struct Scored {
-    pub action: Action,
+    pub choice: Choice,
     /// Its place in the policy's ranking, 0 = the policy's own move.
     pub policy_rank: usize,
     pub mean: f64,
@@ -62,9 +62,22 @@ pub enum Refusal {
     Timeout,
 }
 
+/// A reviewed choice: a move (play, Pass, Wish, Dragon gift, bomb, Schupfen) or a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Choice {
+    Move(Action),
+    /// Call Tichu now (true) or play the first card without calling (false).
+    Tichu(bool),
+    /// Call Grand Tichu on the first eight cards, or not.
+    Grand(bool),
+}
+
 /// The Decision of `v`'s seat, where `played` was played. `ranked` is every legal move,
 /// the policy's best first; the `alternatives` best of them are scored next to the
 /// played move in `deals` deals made by `deal`. `real` is the true deal, if known.
+///
+/// On-turn plays, the Wish, the Dragon gift, out-of-turn bombs (against not bombing)
+/// and Schupfen (against the policy's pass and its variants) are reviewed.
 #[allow(clippy::too_many_arguments)]
 pub fn review(
     nets: &Nets, cfg: &Config, v: &View, played: Action, ranked: &[Action], alternatives: usize,
@@ -74,44 +87,151 @@ pub fn review(
     if !is_reviewed(v) {
         return Err(Refusal::NotReviewed);
     }
-    let rank_of_played = find(ranked, &played).ok_or(Refusal::NotLegal)?;
+    let mut ranked = ranked.to_vec();
+    let rank_of_played = match find(&ranked, &played) {
+        Some(r) => r,
+        // A Schupfen of the player's own: any three distinct held cards.
+        None if is_schupfen_of(v, &played) => {
+            ranked.push(played);
+            ranked.len() - 1
+        }
+        None => return Err(Refusal::NotLegal),
+    };
     // The played move first, then the policy's best that are not it.
     let mut ranks = vec![rank_of_played];
     ranks.extend((0..ranked.len()).filter(|r| *r != rank_of_played).take(alternatives));
-    let moves: Vec<Action> = ranks.iter().map(|r| ranked[*r]).collect();
+    let choices: Vec<(Choice, usize)> = ranks.iter().map(|r| (Choice::Move(ranked[*r]), *r)).collect();
 
     let mut rng = Rng(seed);
     let worlds: Vec<Game> = (0..deals.max(1)).map(|_| deal(&mut rng)).collect();
+    let others = schupfen_of_others(nets, cfg, v, &worlds);
+    let start = |w: &Game, i: usize, c: &Choice| -> (Game, Start) {
+        let Choice::Move(a) = c else { unreachable!() };
+        match a {
+            Action::Schupfen(_) => (exchange(w, v.seat, Some(*a), &others[i]), Start::Continue(0)),
+            Action::Bomb(..) if v.public.is_bomb_window_seat(v.seat) => (w.clone(), Start::Interrupt(*a)),
+            Action::Pass if v.public.is_bomb_window_seat(v.seat) => (w.clone(), Start::Continue(0)),
+            _ => (w.clone(), Start::Act(*a)),
+        }
+    };
+    let real_others = real.map(|g| schupfen_of_others(nets, cfg, v, std::slice::from_ref(g)));
+    let real_start = |w: &Game, c: &Choice| match (c, &real_others) {
+        (Choice::Move(a @ Action::Schupfen(_)), Some(o)) => (exchange(w, v.seat, Some(*a), &o[0]), Start::Continue(0)),
+        _ => start(w, 0, c),
+    };
+    score(nets, cfg, v, &choices, &worlds, real, deadline, &start, &real_start)
+}
+
+/// The Tichu (`grand` false) or Grand Tichu call of `v`'s seat: `called` is what it did.
+/// A Tichu call is judged against not calling before the first card; a Grand Tichu call
+/// on the first eight cards, with the other six and every other hand dealt at random
+/// and the Schupfen played by the policy.
+#[allow(clippy::too_many_arguments)]
+pub fn review_call(
+    nets: &Nets, cfg: &Config, v: &View, grand: bool, called: bool, deals: usize, seed: u64,
+    deadline: Option<Instant>, deal: &mut dyn FnMut(&mut Rng) -> Game, real: Option<&Game>,
+) -> Result<Review, Refusal> {
+    let seat = v.seat;
+    let mine = 1u8 << seat;
+    let p = v.public;
+    let open = p.played_by[seat as usize] == 0 && (p.tichu | p.grand) & mine == 0;
+    let at_eight = v.hand.count_ones() == 8;
+    if !open || grand != at_eight || !matches!(p.pending, Pending::None | Pending::Schupfen(_)) {
+        return Err(Refusal::NotReviewed);
+    }
+    let make = |b: bool| if grand { Choice::Grand(b) } else { Choice::Tichu(b) };
+    // The policy's own answer is rank 0.
+    let says = if grand { nets.calls_grand(v, cfg.decile) } else { nets.calls_tichu(v, cfg.decile) };
+    let rank = |b: bool| usize::from(b != says);
+    let choices = vec![(make(called), rank(called)), (make(!called), rank(!called))];
+
+    let mut rng = Rng(seed);
+    let worlds: Vec<Game> = if grand {
+        (0..deals.max(1)).map(|_| deal_from_eight(v, &mut rng)).collect()
+    } else {
+        (0..deals.max(1)).map(|_| deal(&mut rng)).collect()
+    };
+    let others = schupfen_of_others(nets, cfg, v, &worlds);
+    let start = |w: &Game, i: usize, c: &Choice| -> (Game, Start) {
+        let mut g = w.clone();
+        match c {
+            Choice::Grand(b) => {
+                if *b {
+                    g.public.grand |= mine;
+                }
+                // Everybody's Schupfen by the policy, the reviewed seat's too.
+                let g = exchange(&g, seat, None, &others[i]);
+                (exchange_mine(nets, cfg, g, seat), Start::Continue(mine))
+            }
+            Choice::Tichu(b) => {
+                if *b {
+                    g.public.tichu |= mine;
+                }
+                if matches!(g.public.pending, Pending::Schupfen(_)) {
+                    g = exchange_mine(nets, cfg, exchange(&g, seat, None, &others[i]), seat);
+                }
+                (g, Start::Continue(mine))
+            }
+            Choice::Move(_) => unreachable!(),
+        }
+    };
+    // The real deal is known only once all fourteen cards are dealt.
+    let real = if grand { None } else { real };
+    let real_start = |w: &Game, c: &Choice| {
+        let mut g = w.clone();
+        if let Choice::Tichu(true) = c {
+            g.public.tichu |= mine;
+        }
+        if matches!(g.public.pending, Pending::Schupfen(_)) {
+            let o = schupfen_of_others(nets, cfg, v, std::slice::from_ref(&g));
+            g = exchange_mine(nets, cfg, exchange(&g, seat, None, &o[0]), seat);
+        }
+        (g, Start::Continue(mine))
+    };
+    score(nets, cfg, v, &choices, &worlds, real, deadline, &start, &real_start)
+}
+
+/// Plays every choice out in every world (and once in the real deal) and compares.
+#[allow(clippy::too_many_arguments)]
+fn score(
+    nets: &Nets, cfg: &Config, v: &View, choices: &[(Choice, usize)], worlds: &[Game], real: Option<&Game>,
+    deadline: Option<Instant>, start: &dyn Fn(&Game, usize, &Choice) -> (Game, Start),
+    real_start: &dyn Fn(&Game, &Choice) -> (Game, Start),
+) -> Result<Review, Refusal> {
     let mut holds = [[0f32; 56]; 4];
-    for w in &worlds {
+    for w in worlds {
         for (seat, hand) in w.hands.iter().enumerate().filter(|(s, _)| *s != v.seat as usize) {
             for card in iter(*hand) {
                 holds[seat][card as usize] += 1.0 / worlds.len() as f32;
             }
         }
     }
-    let values = play_out(nets, cfg, v.seat, &moves, &worlds, deadline).ok_or(Refusal::Timeout)?;
+    let starts: Vec<(Game, Start)> = choices
+        .iter()
+        .flat_map(|(c, _)| worlds.iter().enumerate().map(move |(i, w)| start(w, i, c)))
+        .collect();
+    let values = play_out_starts(nets, cfg, v.seat, starts, worlds.len(), deadline).ok_or(Refusal::Timeout)?;
     let real = match real {
         Some(game) => {
-            let r = play_out(nets, cfg, v.seat, &moves, std::slice::from_ref(game), deadline);
-            Some(r.ok_or(Refusal::Timeout)?)
+            let starts = choices.iter().map(|(c, _)| real_start(game, c)).collect();
+            Some(play_out_starts(nets, cfg, v.seat, starts, 1, deadline).ok_or(Refusal::Timeout)?)
         }
         None => None,
     };
 
     // play_out reports match scores; the round's result leaves out where the round began.
-    let start = v.public.scores_at_round_start();
+    let begin = v.public.scores_at_round_start();
     let team = v.seat as usize % 2;
-    let offset = (start[team] - start[1 - team]) as f64;
-    let candidates: Vec<Scored> = ranks
+    let offset = (begin[team] - begin[1 - team]) as f64;
+    let candidates: Vec<Scored> = choices
         .iter()
         .enumerate()
-        .map(|(c, rank)| {
+        .map(|(c, (choice, rank))| {
             let (lead, t) = paired(&values[c], &values[0]);
             let wins = values[c].iter().zip(&values[0]).filter(|(a, b)| a > b).count() as f64
                 / values[0].len() as f64;
             Scored {
-                action: moves[c],
+                choice: *choice,
                 policy_rank: *rank,
                 mean: values[c].iter().sum::<f64>() / values[c].len() as f64 - offset,
                 lead,
@@ -127,12 +247,109 @@ pub fn review(
     Ok(Review { candidates, played: 0, best, deals: worlds.len(), holds })
 }
 
-/// Whether the Decision of `v`'s seat is reviewed: an on-turn play with a choice,
-/// the Mahjong Wish or the Dragon gift.
+/// Per world, the Schupfen the policy makes for every seat but `v`'s (empty when the
+/// world is past the Schupfen).
+fn schupfen_of_others(nets: &Nets, cfg: &Config, v: &View, worlds: &[Game]) -> Vec<[Option<[u8; 3]>; 4]> {
+    worlds
+        .iter()
+        .map(|w| {
+            let Pending::Schupfen(done) = w.public.pending else { return [None; 4] };
+            let mut out = [None; 4];
+            for s in (0..4u8).filter(|s| *s != v.seat) {
+                out[s as usize] = Some(if done[s as usize][0] != NO_CARD {
+                    done[s as usize]
+                } else {
+                    match nets.act(&w.view(s), cfg.decile, None) {
+                        Some(Action::Schupfen(c)) => c,
+                        _ => unreachable!("a Schupfen answer"),
+                    }
+                });
+            }
+            out
+        })
+        .collect()
+}
+
+/// The world after the Schupfen: the others pass `others`, the reviewed seat `mine`
+/// (None: left open for `exchange_mine`).
+fn exchange(w: &Game, seat: u8, mine: Option<Action>, others: &[Option<[u8; 3]>; 4]) -> Game {
+    let mut g = w.clone();
+    let Pending::Schupfen(_) = g.public.pending else { return g };
+    let mut pass = *others;
+    if let Some(Action::Schupfen(c)) = mine {
+        pass[seat as usize] = Some(c);
+    }
+    if pass.iter().any(Option::is_none) {
+        // Record what is known; the reviewed seat's pass comes later.
+        if let Pending::Schupfen(done) = &mut g.public.pending {
+            for (s, p) in pass.iter().enumerate() {
+                if let Some(p) = p {
+                    done[s] = *p;
+                }
+            }
+        }
+        return g;
+    }
+    while let Pending::Schupfen(_) = g.public.pending {
+        let s = g.public.current as usize;
+        g.step(Action::Schupfen(pass[s].expect("a pass per seat")));
+    }
+    g
+}
+
+/// The reviewed seat's Schupfen by the policy, if it is still open.
+fn exchange_mine(nets: &Nets, cfg: &Config, g: Game, seat: u8) -> Game {
+    let Pending::Schupfen(done) = g.public.pending else { return g };
+    let mine = match nets.act(&g.view(seat), cfg.decile, None) {
+        Some(Action::Schupfen(c)) => c,
+        _ => unreachable!("a Schupfen answer"),
+    };
+    let mut pass = done.map(Some);
+    pass[seat as usize] = Some(mine);
+    let mut g = g;
+    while let Pending::Schupfen(_) = g.public.pending {
+        let s = g.public.current as usize;
+        g.step(Action::Schupfen(pass[s].expect("a pass per seat")));
+    }
+    g
+}
+
+/// A full deal around the reviewed seat's first eight cards, at the Schupfen.
+fn deal_from_eight(v: &View, rng: &mut Rng) -> Game {
+    let mut rest: Vec<u8> = iter(ALL_CARDS & !v.hand).collect();
+    rng.shuffle(&mut rest);
+    let mut hands = [0 as Cards; 4];
+    hands[v.seat as usize] = v.hand;
+    let mut it = rest.into_iter();
+    for hand in &mut hands {
+        let want = 14 - hand.count_ones() as usize;
+        for c in it.by_ref().take(want) {
+            *hand |= 1 << c;
+        }
+    }
+    Game::at_schupfen(hands, v.public.scores, v.public.grand)
+}
+
+fn is_schupfen_of(v: &View, a: &Action) -> bool {
+    let Action::Schupfen(c) = a else { return false };
+    matches!(v.public.pending, Pending::Schupfen(_))
+        && c.iter().all(|c| *c < 56 && v.hand >> c & 1 == 1)
+        && c[0] != c[1] && c[1] != c[2] && c[0] != c[2]
+}
+
+/// Whether the Decision of `v`'s seat is reviewed: an on-turn play with a choice, the
+/// Mahjong Wish, the Dragon gift, an out-of-turn bomb or the Schupfen.
 pub fn is_reviewed(v: &View) -> bool {
-    match v.public.pending {
+    let p = v.public;
+    match p.pending {
         Pending::Wish(_) | Pending::Dragon { .. } => true,
-        _ => is_searched(v),
+        Pending::Schupfen(_) => v.hand.count_ones() == 14,
+        Pending::None if p.is_bomb_window_seat(v.seat) => {
+            let mut plays = Vec::new();
+            v.legal_plays(&mut plays);
+            !plays.is_empty()
+        }
+        Pending::None => is_searched(v),
     }
 }
 
@@ -142,9 +359,12 @@ fn find(ranked: &[Action], played: &Action) -> Option<usize> {
     if let Some(i) = ranked.iter().position(|a| a == played) {
         return Some(i);
     }
-    let Action::Play(p) = played else { return None };
+    let p = match played {
+        Action::Play(p) | Action::Bomb(_, p) => p,
+        _ => return None,
+    };
     ranked.iter().position(|a| match a {
-        Action::Play(c) => {
+        Action::Play(c) | Action::Bomb(_, c) => {
             c.kind == p.kind && c.cards == p.cards && (c.kind != Kind::Straight || p.aux == 0 || c.aux == p.aux)
         }
         _ => false,
@@ -215,7 +435,7 @@ mod tests {
         };
         let r = run(5);
         assert_eq!(r.deals, 16);
-        assert_eq!(r.candidates[0].action, played);
+        assert_eq!(r.candidates[0].choice, Choice::Move(played));
         assert_eq!(r.candidates[0].policy_rank, ranked.len() - 1);
         assert_eq!(r.candidates.len(), ranked.len().min(4));
         assert_eq!(r.candidates[1].policy_rank, 0);
@@ -261,7 +481,7 @@ mod tests {
                     let played = ranked[options - 1];
                     let r = review(&nets, &cfg, &v, played, &ranked, 3, 8, 1, None, &mut |rng| sample_world(&v, rng), Some(&round.game))
                         .unwrap();
-                    assert_eq!(r.candidates[0].action, played);
+                    assert_eq!(r.candidates[0].choice, Choice::Move(played));
                     assert_eq!(r.candidates.len(), options.min(4));
                     // Every card the seat cannot see is somewhere in every deal.
                     let unseen = !(v.hand | v.public.played()) & crate::cards::ALL_CARDS;
@@ -284,6 +504,113 @@ mod tests {
         panic!("no Wish or no Dragon gift in 400 random rounds (wish {wish}, dragon {dragon})");
     }
 
+    fn dealt(seed: u64) -> [Cards; 4] {
+        let mut rng = Rng(seed);
+        let mut cards: Vec<u8> = (0..56).collect();
+        rng.shuffle(&mut cards);
+        let mut hands = [0 as Cards; 4];
+        for (i, c) in cards.iter().enumerate() {
+            hands[i / 14] |= 1 << c;
+        }
+        hands
+    }
+
+    #[test]
+    fn reviews_the_schupfen() {
+        let nets = Nets::load(&Weights::random(7)).unwrap();
+        let cfg = Config::default();
+        let game = Game::at_schupfen(dealt(3), [0, 0], 0);
+        let v = game.view(0);
+        assert!(is_reviewed(&v));
+        let ranked = nets.schupfen_options(&v, 9);
+        assert_eq!(ranked.len(), 4);
+        // A pass the policy would not make: the three lowest cards.
+        let low: Vec<u8> = iter(v.hand).take(3).collect();
+        let played = Action::Schupfen([low[0], low[1], low[2]]);
+        let r = review(&nets, &cfg, &v, played, &ranked, 3, 8, 1, None, &mut |rng| sample_world(&v, rng), Some(&game))
+            .unwrap();
+        assert_eq!(r.candidates[0].choice, Choice::Move(played));
+        assert!(r.candidates.iter().all(|c| c.real.is_some() && c.mean.abs() <= 1000.0));
+        // Cards it does not hold are not a Schupfen.
+        let foreign: Vec<u8> = iter(!v.hand & ALL_CARDS).take(3).collect();
+        let bad = Action::Schupfen([foreign[0], foreign[1], foreign[2]]);
+        let e = review(&nets, &cfg, &v, bad, &ranked, 3, 4, 1, None, &mut |rng| sample_world(&v, rng), None);
+        assert_eq!(e.unwrap_err(), Refusal::NotLegal);
+    }
+
+    #[test]
+    fn reviews_calls() {
+        let nets = Nets::load(&Weights::random(7)).unwrap();
+        let cfg = Config::default();
+        // Tichu at the Schupfen, called and not.
+        let game = Game::at_schupfen(dealt(5), [0, 0], 0);
+        let v = game.view(1);
+        for called in [true, false] {
+            let r = review_call(&nets, &cfg, &v, false, called, 8, 2, None, &mut |rng| sample_world(&v, rng), Some(&game))
+                .unwrap();
+            assert_eq!(r.candidates.len(), 2);
+            assert_eq!(r.candidates[0].choice, Choice::Tichu(called));
+            assert_eq!(r.candidates[1].choice, Choice::Tichu(!called));
+            assert_eq!(r.candidates.iter().map(|c| c.policy_rank).sum::<usize>(), 1);
+            assert!(r.candidates.iter().all(|c| c.real.is_some()));
+        }
+        // A Tichu call is worth 100 either way: the two can differ by up to 200 a deal.
+        // Grand Tichu on eight cards.
+        let mut eight = game.clone();
+        let hand: Vec<u8> = iter(eight.hands[2]).take(8).collect();
+        eight.hands[2] = hand.iter().fold(0, |m, c| m | 1 << c);
+        eight.public.hand_sizes = [8; 4];
+        let v8 = eight.view(2);
+        let r = review_call(&nets, &cfg, &v8, true, true, 8, 2, None, &mut |rng| sample_world(&v, rng), None).unwrap();
+        assert_eq!(r.candidates[0].choice, Choice::Grand(true));
+        assert!(r.candidates.iter().all(|c| c.real.is_none()));
+        // Not with fourteen cards, and not as a Tichu.
+        assert_eq!(
+            review_call(&nets, &cfg, &v8, false, true, 4, 2, None, &mut |rng| sample_world(&v, rng), None).unwrap_err(),
+            Refusal::NotReviewed
+        );
+        assert_eq!(
+            review_call(&nets, &cfg, &v, true, true, 4, 2, None, &mut |rng| sample_world(&v, rng), None).unwrap_err(),
+            Refusal::NotReviewed
+        );
+    }
+
+    #[test]
+    fn reviews_an_out_of_turn_bomb() {
+        let nets = Nets::load(&Weights::random(7)).unwrap();
+        let cfg = Config::default();
+        // Play random rounds until a seat that is not to act holds a bomb over the top.
+        for seed in 0..600u64 {
+            let mut round = Round::new(Game::at_schupfen(dealt(seed), [0, 0], 0));
+            loop {
+                let (actor, _) = round.next_actor();
+                let game = round.game.clone();
+                for s in (0..4u8).filter(|s| *s != game.public.current) {
+                    let v = game.view(s);
+                    if game.public.pending != Pending::None || !is_reviewed(&v) {
+                        continue;
+                    }
+                    let mut ranked = Vec::new();
+                    nets.act(&v, 9, Some(&mut ranked));
+                    let bomb = *ranked.iter().find(|a| matches!(a, Action::Bomb(..))).unwrap();
+                    assert!(ranked.contains(&Action::Pass));
+                    let r = review(&nets, &cfg, &v, bomb, &ranked, 3, 8, 1, None, &mut |rng| sample_world(&v, rng), Some(&game))
+                        .unwrap();
+                    assert_eq!(r.candidates[0].choice, Choice::Move(bomb));
+                    assert!(r.candidates.iter().any(|c| c.choice == Choice::Move(Action::Pass)));
+                    assert!(r.candidates.iter().all(|c| c.real.is_some() && c.mean.abs() <= 1000.0));
+                    return;
+                }
+                let v = game.view(actor);
+                let action = nets.act(&v, 9, None).expect("a legal move");
+                if round.apply(action) {
+                    break;
+                }
+            }
+        }
+        panic!("no out-of-turn bomb in 600 random rounds");
+    }
+
     #[test]
     fn refuses_what_it_does_not_review() {
         let nets = Nets::load(&Weights::random(7)).unwrap();
@@ -297,11 +624,7 @@ mod tests {
         let illegal = Action::Play(Combo::single(not_held));
         let r = review(&nets, &cfg, &v, illegal, &ranked, 3, 4, 1, None, &mut |rng| sample_world(&v, rng), None);
         assert_eq!(r.unwrap_err(), Refusal::NotLegal);
-        // A Schupfen Decision is not reviewed.
-        let start = Game::at_schupfen(round.game.hands, [0, 0], 0);
-        let v = start.view(0);
-        let r = review(&nets, &cfg, &v, Action::Pass, &ranked, 3, 4, 1, None, &mut |rng| sample_world(&v, rng), None);
-        assert_eq!(r.unwrap_err(), Refusal::NotReviewed);
+        // Nor is a seat with nothing to choose: after the Schupfen, with no bomb, out of turn.
     }
 
     #[test]
