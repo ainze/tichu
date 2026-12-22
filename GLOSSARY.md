@@ -392,7 +392,7 @@ _Avoid_: test set, eval set, held-out pool.
 - **Difficulty** is a wire-level enum mapped via the **Difficulty Spec** to concrete Agents.
 - `easy` → **RuleAgent** Baseline (not a weak ML Agent — see [ADR-0003](docs/adr/0003-easy-difficulty-is-a-baseline.md)).
 - `medium / hard / master` → the same nets at **Skill Decile** 3 / 6 / 9 ([ADR-0027](docs/adr/0027-docker-serving-decile-mapped-single-bc-checkpoint.md)).
-- `grandmaster` → the `master` Agent plus **Value Search** on its card plays ([ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md), [ADR-0051](docs/adr/0051-grandmaster-deals-with-a-ranges-net.md)).
+- `grandmaster` → the `master` Agent plus **Value Search** on its card plays ([ADR-0049](docs/adr/0049-grandmaster-search-in-a-rust-service.md), [ADR-0051](docs/adr/0051-grandmaster-deals-with-a-ranges-net.md)), and the **Endgame Solver** once two seats are left ([ADR-0052](docs/adr/0052-grandmaster-solves-the-last-two-seats.md)).
 - Serve-time **Skill Decile** is a per-tier lever set in the **Difficulty Spec**; the **Neutral Skill Decile** is only the default when a tier leaves it unset (see [ADR-0005](docs/adr/0005-inference-time-skill-conditioning.md), [ADR-0024](docs/adr/0024-master-tier-conditions-on-top-skill-decile.md)).
 
 ### Phase 2 / online-RL terms
@@ -682,6 +682,10 @@ _Avoid_: forced win, sure out, claim (the bridge term — use Guaranteed Out).
 **Claim Solver**:
 The deterministic component that detects an **Unbeatable Lead** and a **Guaranteed Out** from a **PrivateState** by card-counting the **Unseen Cards** — categorically distinct from the Monte-Carlo **PIMC** (no sampling, no **Determinized World**, no **Leaf Rollout**, no learned value). Its first use is a diagnostic **EV-probe**, not a deployed Agent: it fires on two triggers — a **Tichu / Grand-Tichu** caller holding a Guaranteed Out (fulfil the call), and `out_order == (partner,)`, the partner being the sole player out so a Guaranteed Out secures the **Slam**.
 _Avoid_: endgame search, solver (bare), lookahead, claim search.
+
+**Endgame Solver**:
+Finds an exactly best move once only two seats hold cards: they are opponents, and the other **Hand** is the **Unseen Cards**, so nothing is hidden. Maximises card points to the end of the Round against best play, and keeps the **Value Search** move when that is exactly best. Part of `grandmaster`. Distinct from the **Claim Solver**, which proves going out against three unknown hands. See [ADR-0052](docs/adr/0052-grandmaster-solves-the-last-two-seats.md).
+_Avoid_: endgame search, solver (bare), Claim Solver.
 
 ## Example dialogue
 

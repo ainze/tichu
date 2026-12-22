@@ -23,12 +23,14 @@ core/src/
 ├── kernels.rs, net.rs      # float and int8 matrix code (AVX2 / AVX-512), the four nets
 ├── bot.rs, rule.rs         # one answer from the nets; the Easy bot
 ├── search.rs               # Value Search, all play-outs of a stage in one batch
+├── review.rs               # Game Review: points a played move gave up (ADR-0053)
+├── endgame.rs              # Endgame Solver: exact play once two seats hold cards (ADR-0052)
 ├── ranges.rs, belief.rs    # the ranges net and dealing by it; weighing past moves
 ├── table.rs                # many rounds side by side: matches and the co-train rollout
 ├── bsw.rs, drift.rs        # corpus replay; Behavioral Drift Benchmark rows
 ├── codec.rs, trace.rs      # the 14-byte action format of the frozen fixtures, and their check
 ├── wire.rs                 # JSON of the web API
-└── bin/                    # match, belief_test, trace_check, answer_check, netbench, replaybench, searchbench
+└── bin/                    # random_weights, match, belief_test, trace_check, answer_check, netbench, replaybench, searchbench
 service/src/main.rs         # the web service
 python/src/lib.rs           # tichu_rs
 ```

@@ -8,7 +8,9 @@
 //!   TICHU_REQUIRE_V7, _V8    1 = refuse states without the newer fields
 //!   TICHU_RANGES             ranges net: Grandmaster searches in its deals (unset: uniform
 //!                            deals; the image sets it, ADR-0051)
-//!   TICHU_API_TOKEN          when set, /act, /call and /metrics need
+//!   TICHU_REVIEW_WORKERS     Game Reviews at once (default 1), apart from the searches
+//!   TICHU_REVIEW_TIME_LIMIT  seconds a review may take, waiting included (30)
+//!   TICHU_API_TOKEN          when set, /act, /call, /review and /metrics need
 //!                            `Authorization: Bearer <token>`; /health stays open
 //!   PORT                     default 8000
 //!
@@ -29,12 +31,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tichu_core::actions::ACTION_SPACE_VERSION;
 use tichu_core::bot::Nets;
-use tichu_core::engine::Action;
+use tichu_core::endgame::Solver;
+use tichu_core::engine::{Action, Game};
 use tichu_core::features::FEATURIZER_VERSION;
 use tichu_core::net::Weights;
 use tichu_core::ranges::RangesNet;
-use tichu_core::search::{inconsistent, is_searched, search, search_in, Config};
-use tichu_core::wire::{action_to_json, observation, Observation};
+use tichu_core::review::{review, Refusal};
+use tichu_core::search::{grandmaster, inconsistent, is_considered, sample_world, world, Answer, Config, Rng};
+use tichu_core::wire::{action_to_json, combo_from_json, observation, Observation};
+use tichu_core::cards::Cards;
 use tichu_core::{kernels, rule};
 use tokio::sync::Semaphore;
 
@@ -49,12 +54,16 @@ const TIERS: [(&str, Option<usize>); 5] = [
 const GRAND_TICHU_HAND_SIZE: u32 = 8;
 const LATENCY_WINDOW: usize = 200;
 const OUTCOMES: [&str; 4] = ["kept", "changed", "timeout", "error"];
+/// Endgame Solver: finished, or past its limit (then the Value Search's move stands).
+const SOLVES: [&str; 2] = ["solved", "limit"];
 
 struct App {
     nets: Nets,
     search: Config,
     searches: Arc<Semaphore>,
     time_limit: Duration,
+    reviews: Arc<Semaphore>,
+    review_time_limit: Duration,
     model_id: Option<String>,
     require_v7: bool,
     require_v8: bool,
@@ -67,6 +76,7 @@ struct Metrics {
     requests: HashMap<&'static str, u64>,
     fallbacks: HashMap<&'static str, u64>,
     searches: HashMap<&'static str, u64>,
+    endgames: HashMap<&'static str, u64>,
     latency: VecDeque<f64>,
     search_latency: VecDeque<f64>,
 }
@@ -96,6 +106,8 @@ async fn main() -> Result<(), String> {
         search: Config::default(),
         searches: Arc::new(Semaphore::new(workers)),
         time_limit: Duration::from_secs_f64(number("TICHU_SEARCH_TIME_LIMIT", 10.0)?.max(0.0)),
+        reviews: Arc::new(Semaphore::new(number("TICHU_REVIEW_WORKERS", 1.0)?.max(1.0) as usize)),
+        review_time_limit: Duration::from_secs_f64(number("TICHU_REVIEW_TIME_LIMIT", 30.0)?.max(0.0)),
         model_id: var("TICHU_MODEL_ID"),
         require_v7: flag("TICHU_REQUIRE_V7"),
         require_v8: flag("TICHU_REQUIRE_V8"),
@@ -111,7 +123,7 @@ async fn main() -> Result<(), String> {
     );
     let token: Option<Arc<str>> = var("TICHU_API_TOKEN").map(Into::into);
     if token.is_none() {
-        println!("TICHU_API_TOKEN unset: /act, /call and /metrics answer anyone who can reach the port");
+        println!("TICHU_API_TOKEN unset: /act, /call, /review and /metrics answer anyone who can reach the port");
     }
     // The token guards the decisions and the counters; /health stays open so the
     // container's own health check and a deploy can ask it without the secret.
@@ -119,6 +131,7 @@ async fn main() -> Result<(), String> {
         .route("/metrics", get(metrics))
         .route("/act", post(act))
         .route("/call", post(call))
+        .route("/review", post(review_decision))
         .layer(middleware::from_fn(move |req: Request, next: Next| {
             let token = token.clone();
             async move { require_token(token.as_deref(), req, next).await }
@@ -209,7 +222,7 @@ impl App {
             "grandmaster" => {
                 let worlds = self.search.stages.last()?;
                 let ranges = if self.ranges.is_some() { "+ranges" } else { "" };
-                self.model_id.as_ref().map(|m| format!("{m}+search{worlds}{ranges}"))
+                self.model_id.as_ref().map(|m| format!("{m}+search{worlds}{ranges}+endgame"))
             }
             _ => self.model_id.clone(),
         }
@@ -281,14 +294,18 @@ async fn act(State(app): State<Arc<App>>, body: Bytes) -> Response {
         return refuse("malformed private_state: no legal move".into());
     };
     let mut outcome = None;
-    if tier == "grandmaster" && !fallback && is_searched(&o.view()) {
+    if tier == "grandmaster" && !fallback && is_considered(&o.view()) {
         // The same Decision imagines the same deals, so a reported move can be replayed.
         let seed = crc32fast::hash(body["private_state"].to_string().as_bytes()) as u64;
-        let found = searched(&app, o, ranked, seed, deadline).await;
+        let found = searched(&app, o, action, ranked, seed, deadline).await;
+        if let Ok(Some(Answer { solved: Some(solved), .. })) = &found {
+            let name = SOLVES[!solved as usize];
+            *app.metrics.lock().unwrap().endgames.entry(name).or_default() += 1;
+        }
         outcome = Some(match found {
-            Ok(Some(best)) if best == action => "kept",
+            Ok(Some(best)) if best.action == action => "kept",
             Ok(Some(best)) => {
-                action = best;
+                action = best.action;
                 "changed"
             }
             Ok(None) => "timeout",
@@ -317,8 +334,8 @@ async fn act(State(app): State<Arc<App>>, body: Bytes) -> Response {
 
 /// Ok(None) when the time ran out, waiting for a free worker included.
 async fn searched(
-    app: &Arc<App>, o: Arc<Observation>, ranked: Vec<Action>, seed: u64, deadline: Instant,
-) -> Result<Option<Action>, String> {
+    app: &Arc<App>, o: Arc<Observation>, policy: Action, ranked: Vec<Action>, seed: u64, deadline: Instant,
+) -> Result<Option<Answer>, String> {
     if let Some(why) = inconsistent(&o.view()) {
         return Err(why);
     }
@@ -328,13 +345,200 @@ async fn searched(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let v = o.view();
+        let mut solver = Solver::default();
+        let mut answer = |deal: &mut dyn FnMut(&mut Rng) -> Game| {
+            grandmaster(&app.nets, &app.search, &v, policy, &ranked, seed, Some(deadline), deal, Some(&mut solver))
+        };
         match &app.ranges {
-            Some(net) => search_in(&app.nets, &app.search, &v, &ranked, seed, Some(deadline), &mut net.dealer(&v)),
-            None => search(&app.nets, &app.search, &v, &ranked, seed, Some(deadline)),
+            Some(net) => answer(&mut net.dealer(&v)),
+            None => answer(&mut |rng| sample_world(&v, rng)),
         }
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The parts of a `/review` request past `private_state`.
+struct ReviewAsk {
+    played: Action,
+    real: Option<[Cards; 4]>,
+    deals: usize,
+    alternatives: usize,
+    seed: Option<u64>,
+}
+
+const MAX_REVIEW_DEALS: usize = 512;
+const MAX_REVIEW_ALTERNATIVES: usize = 8;
+
+fn review_ask(body: &Value) -> Result<ReviewAsk, String> {
+    let played = body.get("played").ok_or("played is required")?;
+    let played = match played["kind"].as_str() {
+        Some("Pass") => Action::Pass,
+        Some("MahjongWish") => match &played["rank"] {
+            Value::Null => Action::Wish(0),
+            r => Action::Wish(
+                r.as_u64().filter(|r| (2..=14).contains(r)).ok_or("malformed played: wish rank 2 to 14 or null")? as u8,
+            ),
+        },
+        Some("DragonGive") => Action::Dragon(
+            played["target"].as_u64().filter(|t| *t < 4).ok_or("malformed played: Dragon target 0 to 3")? as u8,
+        ),
+        _ => Action::Play(combo_from_json(played).map_err(|e| format!("malformed played: {e}"))?),
+    };
+    let count = |key: &str, default: usize, max: usize| match body.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=max as u64).contains(n))
+            .map(|n| n as usize)
+            .ok_or(format!("{key} is a whole number from 1 to {max}")),
+    };
+    let real = match body.get("real_hands") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(real_hands(v).map_err(|e| format!("malformed real_hands: {e}"))?),
+    };
+    Ok(ReviewAsk {
+        played,
+        real,
+        deals: count("deals", 64, MAX_REVIEW_DEALS)?,
+        alternatives: count("alternatives", 3, MAX_REVIEW_ALTERNATIVES)?,
+        seed: body.get("seed").and_then(Value::as_u64),
+    })
+}
+
+/// Four lists of card ids, by seat as `private_state` numbers them.
+fn real_hands(v: &Value) -> Result<[Cards; 4], String> {
+    let seats = v.as_array().filter(|s| s.len() == 4).ok_or("four lists of card ids")?;
+    let (mut hands, mut dealt) = ([0 as Cards; 4], 0 as Cards);
+    for (hand, ids) in hands.iter_mut().zip(seats) {
+        for id in ids.as_array().ok_or("four lists of card ids")? {
+            let id = id.as_u64().filter(|n| *n < 56).ok_or(format!("not a card id: {id}"))?;
+            if dealt >> id & 1 == 1 {
+                return Err(format!("card {id} is dealt twice"));
+            }
+            dealt |= 1 << id;
+            *hand |= 1 << id;
+        }
+    }
+    Ok(hands)
+}
+
+/// Game Review of one Decision: the played move and the policy's next choices, each
+/// played to the end of the round in the same deals, every number returned.
+async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let deadline = Instant::now() + app.review_time_limit;
+    let body: Value = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(e) => return refuse(format!("not JSON: {e}")),
+    };
+    let state = match body.get("private_state").filter(|s| !s.is_null()) {
+        Some(state) => state,
+        None => return refuse("private_state is required".into()),
+    };
+    let o = match observation(state, app.require_v7, app.require_v8) {
+        Ok(o) => o,
+        Err(e) => return refuse(format!("malformed private_state: {e}")),
+    };
+    let ask = match review_ask(&body) {
+        Ok(ask) => ask,
+        Err(e) => return refuse(e),
+    };
+    if let Some(why) = inconsistent(&o.view()) {
+        return refuse(format!("inconsistent private_state: {why}"));
+    }
+    if let Some(hands) = ask.real {
+        let v = o.view();
+        let sizes = hands.map(|h| h.count_ones() as u8);
+        if hands[v.seat as usize] != v.hand || sizes != v.public.hand_sizes {
+            return refuse("real_hands do not match the hand and hand sizes of private_state".into());
+        }
+    }
+    let seed = ask.seed.unwrap_or_else(|| crc32fast::hash(state.to_string().as_bytes()) as u64);
+    let wait = app.reviews.clone().acquire_owned();
+    let Ok(permit) = tokio::time::timeout_at(deadline.into(), wait).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": "review timed out"}))).into_response();
+    };
+    let a = app.clone();
+    let (deals, alternatives) = (ask.deals, ask.alternatives);
+    let done = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let v = o.view();
+        let mut ranked = Vec::new();
+        a.nets.act(&v, a.search.decile, Some(&mut ranked));
+        let real = ask.real.map(|hands| world(&v, hands));
+        let run = |deal: &mut dyn FnMut(&mut Rng) -> Game| {
+            review(
+                &a.nets, &a.search, &v, ask.played, &ranked, alternatives, deals, seed,
+                Some(deadline), deal, real.as_ref(),
+            )
+        };
+        match &a.ranges {
+            Some(net) => run(&mut net.dealer(&v)),
+            None => run(&mut |rng| sample_world(&v, rng)),
+        }
+    })
+    .await;
+    let r = match done {
+        Ok(Ok(r)) => r,
+        Ok(Err(Refusal::NotReviewed)) => {
+            return refuse("only an on-turn play with a choice, the Wish or the Dragon gift is reviewed".into());
+        }
+        Ok(Err(Refusal::NotLegal)) => return refuse("played is not a legal move here".into()),
+        Ok(Err(Refusal::Timeout)) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": "review timed out"}))).into_response();
+        }
+        Err(e) => {
+            eprintln!("review failed: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "review failed"}))).into_response();
+        }
+    };
+    let finite = |x: f64| if x.is_finite() { json!(x) } else { json!(if x > 0.0 { "inf" } else { "-inf" }) };
+    let candidates: Vec<Value> = r
+        .candidates
+        .iter()
+        .map(|c| {
+            json!({
+                "action": action_to_json(&c.action),
+                "policy_rank": c.policy_rank,
+                "mean": c.mean,
+                "lead": c.lead,
+                "t": finite(c.t),
+                "wins": c.wins,
+                "real": c.real,
+            })
+        })
+        .collect();
+    let ranges = if app.ranges.is_some() { "+ranges" } else { "" };
+    let mut res = Json(json!({
+        "model_id": app.model_id.as_ref().map(|m| format!("{m}+review{}{ranges}", r.deals)),
+        "deals": r.deals,
+        "seed": seed,
+        "played": r.played,
+        "best": r.best,
+        "points_lost": r.points_lost(),
+        "candidates": candidates,
+        "likely": likely(&r.holds),
+    }))
+    .into_response();
+    let note = format!("review lost={:.1} deals={}", r.points_lost(), r.deals);
+    res.extensions_mut().insert(Note(note));
+    res
+}
+
+/// Per seat (as `private_state` numbers them), the cards held in at least 5% of the
+/// imagined deals and that share, to two places; empty for the reviewed seat.
+fn likely(holds: &[[f32; 56]; 4]) -> Value {
+    let seats: Vec<Value> = holds
+        .iter()
+        .map(|seat| {
+            let cards: Vec<Value> = (0..56)
+                .filter(|c| seat[*c] >= 0.05)
+                .map(|c| json!([c, (seat[c] * 100.0).round() / 100.0]))
+                .collect();
+            json!(cards)
+        })
+        .collect();
+    json!(seats)
 }
 
 async fn call(State(app): State<Arc<App>>, body: Bytes) -> Response {
@@ -405,6 +609,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     counter("requests", "Inference requests per difficulty.", "difficulty", &tiers, &m.requests);
     counter("fallback", "Answers by the rule bot after a net failed.", "difficulty", &tiers, &m.fallbacks);
     counter("search", "Searched Decisions per outcome.", "outcome", &OUTCOMES, &m.searches);
+    counter("endgame", "Decisions given to the Endgame Solver.", "outcome", &SOLVES, &m.endgames);
     for (name, what, window) in [
         ("latency", "inference", &m.latency),
         ("search_latency", "search", &m.search_latency),

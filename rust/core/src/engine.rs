@@ -527,6 +527,12 @@ impl Round {
         }
     }
 
+    /// The open Bomb Window as a number: the seats still to ask, and whether it is the
+    /// closing one.
+    pub fn window_key(&self) -> u64 {
+        self.queue.iter().fold(1, |k, s| k << 2 | *s as u64) << 1 | self.resume.is_some() as u64
+    }
+
     /// Apply the answer of `next_actor`'s seat; returns whether the round is over.
     pub fn apply(&mut self, action: Action) -> bool {
         let (actor, in_window) = self.next_actor();

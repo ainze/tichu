@@ -78,6 +78,86 @@ impl Weights {
         Ok(out)
     }
 
+    /// Small random nets of the served layout, stamped with this build's versions: for
+    /// tests and for running the service without a trained export. They play legal
+    /// moves, badly.
+    pub fn random(seed: u64) -> Self {
+        use crate::actions::ACTION_SPACE_VERSION;
+        use crate::features::FEATURIZER_VERSION;
+        let mut state = seed | 1;
+        let mut tensors = HashMap::new();
+        let mut put = |name: String, shape: Vec<usize>| {
+            let fan_in = *shape.last().unwrap_or(&1) as f32;
+            let data = (0..shape.iter().product::<usize>())
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 / fan_in.sqrt()
+                })
+                .collect();
+            tensors.insert(name, Tensor { shape, data });
+        };
+        const HIDDEN: usize = 32;
+        const SKILL: usize = 4;
+        let layer = |put: &mut dyn FnMut(String, Vec<usize>), name: &str, outputs: usize, inputs: usize| {
+            put(format!("{name}.weight"), vec![outputs, inputs]);
+            put(format!("{name}.bias"), vec![outputs]);
+        };
+        let body = |put: &mut dyn FnMut(String, Vec<usize>), net: &str, prefix: &str, mask: usize| {
+            put(format!("{net}.skill.embedding.weight"), vec![10, SKILL]);
+            layer(put, &format!("{prefix}net.0"), HIDDEN, FEATURES + SKILL + mask);
+            layer(put, &format!("{prefix}net.2"), HIDDEN, HIDDEN);
+        };
+        body(&mut put, "policy", "policy.trunk.", PLAY_ACTIONS);
+        layer(&mut put, "policy.trunk.output_proj", HIDDEN, HIDDEN);
+        for (head, outputs) in [("play", PLAY_ACTIONS), ("wish", 14), ("dragon_assignment", 2)] {
+            layer(&mut put, &format!("policy.heads.{head}.net.0"), HIDDEN, HIDDEN);
+            layer(&mut put, &format!("policy.heads.{head}.net.2"), outputs, HIDDEN);
+        }
+        for (net, heads, outputs) in [
+            ("schupfen", &["head_to_next", "head_to_partner", "head_to_previous"][..], 56),
+            ("tichu", &["out"][..], 2),
+            ("grand", &["net.4"][..], 2),
+        ] {
+            body(&mut put, net, &format!("{net}."), 0);
+            for h in heads {
+                layer(&mut put, &format!("{net}.{h}"), outputs, HIDDEN);
+            }
+        }
+        let metadata = [
+            ("featurizer_version", FEATURIZER_VERSION),
+            ("action_space_version", ACTION_SPACE_VERSION),
+            ("use_legal_mask", "1"),
+        ];
+        Weights { tensors, metadata: metadata.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    /// Write in the safetensors format `load` reads.
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut names: Vec<&String> = self.tensors.keys().collect();
+        names.sort();
+        let mut head = serde_json::Map::new();
+        head.insert("__metadata__".into(), serde_json::json!(self.metadata));
+        let (mut body, mut at) = (Vec::new(), 0usize);
+        for name in names {
+            let t = &self.tensors[name];
+            let end = at + t.data.len() * 4;
+            head.insert(
+                name.clone(),
+                serde_json::json!({"dtype": "F32", "shape": t.shape, "data_offsets": [at, end]}),
+            );
+            body.extend(t.data.iter().flat_map(|x| x.to_le_bytes()));
+            at = end;
+        }
+        let mut head = serde_json::to_vec(&head).map_err(|e| e.to_string())?;
+        head.resize(head.len().div_ceil(8) * 8, b' ');
+        let mut raw = (head.len() as u64).to_le_bytes().to_vec();
+        raw.extend(head);
+        raw.extend(body);
+        std::fs::write(path, raw).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
     fn get(&self, name: &str) -> Result<&Tensor, String> {
         self.tensors.get(name).ok_or_else(|| format!("missing weight {name}"))
     }

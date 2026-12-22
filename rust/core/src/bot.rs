@@ -224,8 +224,21 @@ impl Question {
         }
     }
 
-    /// Every legal play, best first; those without a logit last.
+    /// Every legal play, best first; those without a logit last. For the Wish and the
+    /// Dragon, every option best first.
     fn ranked(&self, v: &View, logits: &[f32]) -> Vec<Action> {
+        if let Pending::Wish(_) | Pending::Dragon { .. } = v.public.pending {
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b)));
+            return order
+                .into_iter()
+                .map(|i| match v.public.pending {
+                    Pending::Wish(_) => Action::Wish(if i == 0 { 0 } else { i as u8 + 1 }),
+                    Pending::Dragon { winner, .. } => Action::Dragon((winner + [3, 1][i]) % 4),
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
         if self.head != Some(Head::Play) {
             return Vec::new();
         }

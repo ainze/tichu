@@ -19,7 +19,7 @@ Settings are environment variables:
 | `TICHU_SEARCH_WORKERS` | one per core | Searches at once. |
 | `TICHU_SEARCH_TIME_LIMIT` | `10` | Seconds, waiting for a worker included, before Grandmaster plays Master's move. |
 | `TICHU_REQUIRE_V7`, `TICHU_REQUIRE_V8` | off (the image sets `1`) | `1` turns strict input on (§3.4). |
-| `TICHU_API_TOKEN` | unset | When set, `/act`, `/call` and `/metrics` answer `401` unless the request carries `Authorization: Bearer <token>`. `/health` stays open. |
+| `TICHU_API_TOKEN` | unset | When set, `/act`, `/call`, `/review` and `/metrics` answer `401` unless the request carries `Authorization: Bearer <token>`. `/health` stays open. |
 | `PORT` | `8000` | |
 
 ---
@@ -59,12 +59,13 @@ Teams are fixed: **team 0 = seats 0 and 2, team 1 = seats 1 and 3**. Partners si
 | POST | `/act`     | One Play, Bomb Window, Mahjong-wish, Dragon-give or Schupfen decision |
 | POST | `/call`    | Binary Tichu or Grand Tichu call decision |
 | GET  | `/metrics` | Prometheus text (counters and latency) |
+| POST | `/review`  | Game Review: the points a played move gave up against the best choices (ADR-0053) |
 
 `difficulty` is one of `"easy" | "medium" | "hard" | "master" | "grandmaster"`. Any other value is a 400.
 
 - `easy` is the rule-based baseline (ADR-0003). It serves legal `/act` moves and always declines `/call`.
 - `medium`, `hard` and `master` are the same networks read at Skill Decile 3, 6 and 9 (ADR-0027). The co-train optimised decile 9 only.
-- `grandmaster` is `master` plus Value Search (ADR-0049, ADR-0051). Only on-turn plays with a choice are searched; calls, the wish, the Dragon give, Schupfen and Bomb Window polls get Master's answer.
+- `grandmaster` is `master` plus Value Search (ADR-0049, ADR-0051). Only on-turn plays with a choice are searched; calls, the wish, the Dragon give, Schupfen and Bomb Window polls get Master's answer. Once two seats hold cards, the Endgame Solver (ADR-0052) answers plays, the wish and the Dragon give exactly; it needs `out_order`.
 
 Every response carries an `X-Process-Time-Ms` header. Every error is a `400` with the body `{"detail": "..."}`, a body that is not JSON included.
 
@@ -82,7 +83,7 @@ Every response carries an `X-Process-Time-Ms` header. Every error is a `400` wit
     "medium": "cotrain_v8_rulesfix_iter37376",
     "hard": "cotrain_v8_rulesfix_iter37376",
     "master": "cotrain_v8_rulesfix_iter37376",
-    "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges"
+    "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges+endgame"
   },
   "requires_v7": true,
   "requires_v8": true,
@@ -162,8 +163,47 @@ Prometheus text:
 - `tichu_requests_total{difficulty=...}`
 - `tichu_fallback_total{difficulty=...}`
 - `tichu_search_total{outcome=...}`: searched plays by outcome (`kept`, `changed`, `timeout`, `error`)
+- `tichu_endgame_total{outcome=...}`: Decisions given to the Endgame Solver: `solved`, or `limit` when it gave up and the searched move stood
 - `tichu_latency_p50_ms`, `_p95_ms`, `_p99_ms`: rolling window over the last 200 `/act` requests that were not searched
 - `tichu_search_latency_p50_ms`, `_p95_ms`, `_p99_ms`: the same over the last 200 searched ones
+
+### 2.5 `POST /review`
+
+Game Review of one past on-turn play, Mahjong Wish or Dragon gift (ADR-0053). The played move and the policy's next choices are each played to the end of the round in the same imagined deals (ranges net when `TICHU_RANGES` is set), with the policy on all seats. Reviews run in their own pool (`TICHU_REVIEW_WORKERS`, default 1) and never take a Grandmaster search slot; `TICHU_REVIEW_TIME_LIMIT` (default 30 s, waiting included) bounds one.
+
+```json
+{
+  "private_state": { "...": "as for /act, the seat that played" },
+  "played": {"kind": "Pair", "cards": [10, 23]},
+  "real_hands": [[...], [...], [...], [...]],
+  "deals": 64,
+  "alternatives": 3,
+  "seed": 12345
+}
+```
+
+- `played`: `{"kind": "Pass"}` or a combination (section 4.1) for a play; `{"kind": "MahjongWish", "rank": 2..14 or null}` for the Wish; `{"kind": "DragonGive", "target": seat}` for the Dragon gift. It must be a legal move here.
+- `real_hands` (optional): every seat's hand at the moment of the decision, card ids, seats numbered as in `private_state`. Each candidate is then also played once in the real deal. They must match `hand` and `hand_sizes`.
+- `deals` 1 to 512 (default 64), `alternatives` 1 to 8 (default 3), `seed` (default: from the state, so the same request gives the same answer).
+
+Answer:
+
+```json
+{
+  "model_id": "<export>+review64+ranges",
+  "deals": 64, "seed": 12345,
+  "played": 0, "best": 2, "points_lost": 23.4,
+  "candidates": [
+    {"action": {...}, "policy_rank": 4, "mean": -12.5, "lead": 0.0, "t": 0.0, "wins": 0.0, "real": -40.0},
+    {"action": {...}, "policy_rank": 0, "mean": 8.1, "lead": 20.6, "t": 3.1, "wins": 0.62, "real": 10.0}
+  ],
+  "likely": [[], [[3, 0.41], [55, 0.33], ...], [...], [...]]
+}
+```
+
+The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`. `likely` gives per seat (numbered as in `private_state`, empty for the reviewed seat) each card held in at least 5% of the imagined deals and that share: the opponents' likely cards as the review saw them.
+
+Errors: `400` when the decision is not an on-turn play with a choice, the Wish or the Dragon gift (calls, Schupfen and Bomb Window polls are not reviewed), `played` is not legal, or the input is malformed; `503` when the review timed out.
 
 ---
 
