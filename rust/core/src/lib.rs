@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod net;
 pub mod ranges;
 pub mod rule;
+pub mod review;
 pub mod search;
 pub mod table;
 pub mod trace;
