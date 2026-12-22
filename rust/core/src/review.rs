@@ -7,7 +7,8 @@
 
 use crate::bot::Nets;
 use crate::cards::Kind;
-use crate::engine::{Action, Game, View};
+use crate::cards::iter;
+use crate::engine::{Action, Game, Pending, View};
 use crate::search::{is_searched, play_out, Config, Rng};
 use std::time::Instant;
 
@@ -37,6 +38,9 @@ pub struct Review {
     pub played: usize,
     pub best: usize,
     pub deals: usize,
+    /// Per seat and card, the share of the imagined deals where that seat holds it
+    /// (0 for the reviewed seat): the opponents' likely cards as the review saw them.
+    pub holds: [[f32; 56]; 4],
 }
 
 impl Review {
@@ -49,7 +53,8 @@ impl Review {
 /// Why a Decision cannot be reviewed.
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
-    /// Not an on-turn play with a choice (calls, wish, Dragon, Schupfen, Bomb Windows).
+    /// Not an on-turn play with a choice, a Wish or a Dragon gift (calls, Schupfen and
+    /// Bomb Windows are not reviewed).
     NotReviewed,
     /// The played move is not a legal move here.
     NotLegal,
@@ -66,7 +71,7 @@ pub fn review(
     deals: usize, seed: u64, deadline: Option<Instant>, deal: &mut dyn FnMut(&mut Rng) -> Game,
     real: Option<&Game>,
 ) -> Result<Review, Refusal> {
-    if !is_searched(v) {
+    if !is_reviewed(v) {
         return Err(Refusal::NotReviewed);
     }
     let rank_of_played = find(ranked, &played).ok_or(Refusal::NotLegal)?;
@@ -77,6 +82,14 @@ pub fn review(
 
     let mut rng = Rng(seed);
     let worlds: Vec<Game> = (0..deals.max(1)).map(|_| deal(&mut rng)).collect();
+    let mut holds = [[0f32; 56]; 4];
+    for w in &worlds {
+        for (seat, hand) in w.hands.iter().enumerate().filter(|(s, _)| *s != v.seat as usize) {
+            for card in iter(*hand) {
+                holds[seat][card as usize] += 1.0 / worlds.len() as f32;
+            }
+        }
+    }
     let values = play_out(nets, cfg, v.seat, &moves, &worlds, deadline).ok_or(Refusal::Timeout)?;
     let real = match real {
         Some(game) => {
@@ -111,7 +124,16 @@ pub fn review(
     let best = (0..candidates.len())
         .max_by(|a, b| candidates[*a].mean.total_cmp(&candidates[*b].mean).then(b.cmp(a)))
         .unwrap_or(0);
-    Ok(Review { candidates, played: 0, best, deals: worlds.len() })
+    Ok(Review { candidates, played: 0, best, deals: worlds.len(), holds })
+}
+
+/// Whether the Decision of `v`'s seat is reviewed: an on-turn play with a choice,
+/// the Mahjong Wish or the Dragon gift.
+pub fn is_reviewed(v: &View) -> bool {
+    match v.public.pending {
+        Pending::Wish(_) | Pending::Dragon { .. } => true,
+        _ => is_searched(v),
+    }
 }
 
 /// The legal move that is `played`: the same cards in the same kind of combination.
@@ -207,6 +229,59 @@ mod tests {
         // The same seed imagines the same deals.
         let again = run(5);
         assert!(r.candidates.iter().zip(&again.candidates).all(|(a, b)| a.mean == b.mean));
+    }
+
+    #[test]
+    fn reviews_the_wish_and_the_dragon() {
+        let nets = Nets::load(&Weights::random(7)).unwrap();
+        let cfg = Config::default();
+        let (mut wish, mut dragon) = (false, false);
+        for seed in 0..400u64 {
+            let mut rng = Rng(seed);
+            let mut cards: Vec<u8> = (0..56).collect();
+            rng.shuffle(&mut cards);
+            let mut hands = [0 as Cards; 4];
+            for (i, c) in cards.iter().enumerate() {
+                hands[i / 14] |= 1 << c;
+            }
+            let mut round = Round::new(Game::at_schupfen(hands, [0, 0], 0));
+            loop {
+                let (actor, _) = round.next_actor();
+                let game = round.game.clone();
+                let v = game.view(actor);
+                let kind = match v.public.pending {
+                    Pending::Wish(_) if !wish => Some(14),
+                    Pending::Dragon { .. } if !dragon => Some(2),
+                    _ => None,
+                };
+                if let Some(options) = kind {
+                    let mut ranked = Vec::new();
+                    nets.act(&v, 9, Some(&mut ranked));
+                    assert_eq!(ranked.len(), options);
+                    let played = ranked[options - 1];
+                    let r = review(&nets, &cfg, &v, played, &ranked, 3, 8, 1, None, &mut |rng| sample_world(&v, rng), Some(&round.game))
+                        .unwrap();
+                    assert_eq!(r.candidates[0].action, played);
+                    assert_eq!(r.candidates.len(), options.min(4));
+                    // Every card the seat cannot see is somewhere in every deal.
+                    let unseen = !(v.hand | v.public.played()) & crate::cards::ALL_CARDS;
+                    for card in iter(unseen) {
+                        let total: f32 = (0..4).map(|s| r.holds[s][card as usize]).sum();
+                        assert!((total - 1.0).abs() < 1e-4, "card {card}: {total}");
+                    }
+                    assert!(r.holds[v.seat as usize].iter().all(|p| *p == 0.0));
+                    if options == 14 { wish = true } else { dragon = true }
+                }
+                let action = nets.act(&v, 9, None).expect("a legal move");
+                if round.apply(action) {
+                    break;
+                }
+            }
+            if wish && dragon {
+                return;
+            }
+        }
+        panic!("no Wish or no Dragon gift in 400 random rounds (wish {wish}, dragon {dragon})");
     }
 
     #[test]

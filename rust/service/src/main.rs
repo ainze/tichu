@@ -336,6 +336,15 @@ fn review_ask(body: &Value) -> Result<ReviewAsk, String> {
     let played = body.get("played").ok_or("played is required")?;
     let played = match played["kind"].as_str() {
         Some("Pass") => Action::Pass,
+        Some("MahjongWish") => match &played["rank"] {
+            Value::Null => Action::Wish(0),
+            r => Action::Wish(
+                r.as_u64().filter(|r| (2..=14).contains(r)).ok_or("malformed played: wish rank 2 to 14 or null")? as u8,
+            ),
+        },
+        Some("DragonGive") => Action::Dragon(
+            played["target"].as_u64().filter(|t| *t < 4).ok_or("malformed played: Dragon target 0 to 3")? as u8,
+        ),
         _ => Action::Play(combo_from_json(played).map_err(|e| format!("malformed played: {e}"))?),
     };
     let count = |key: &str, default: usize, max: usize| match body.get(key) {
@@ -434,7 +443,7 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let r = match done {
         Ok(Ok(r)) => r,
         Ok(Err(Refusal::NotReviewed)) => {
-            return refuse("only an on-turn play with a choice is reviewed".into());
+            return refuse("only an on-turn play with a choice, the Wish or the Dragon gift is reviewed".into());
         }
         Ok(Err(Refusal::NotLegal)) => return refuse("played is not a legal move here".into()),
         Ok(Err(Refusal::Timeout)) => {
@@ -470,11 +479,28 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
         "best": r.best,
         "points_lost": r.points_lost(),
         "candidates": candidates,
+        "likely": likely(&r.holds),
     }))
     .into_response();
     let note = format!("review lost={:.1} deals={}", r.points_lost(), r.deals);
     res.extensions_mut().insert(Note(note));
     res
+}
+
+/// Per seat (as `private_state` numbers them), the cards held in at least 5% of the
+/// imagined deals and that share, to two places; empty for the reviewed seat.
+fn likely(holds: &[[f32; 56]; 4]) -> Value {
+    let seats: Vec<Value> = holds
+        .iter()
+        .map(|seat| {
+            let cards: Vec<Value> = (0..56)
+                .filter(|c| seat[*c] >= 0.05)
+                .map(|c| json!([c, (seat[c] * 100.0).round() / 100.0]))
+                .collect();
+            json!(cards)
+        })
+        .collect();
+    json!(seats)
 }
 
 async fn call(State(app): State<Arc<App>>, body: Bytes) -> Response {

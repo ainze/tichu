@@ -168,7 +168,7 @@ Prometheus text:
 
 ### 2.5 `POST /review`
 
-Game Review of one past on-turn play (ADR-0053). The played move and the policy's next choices are each played to the end of the round in the same imagined deals (ranges net when `TICHU_RANGES` is set), with the policy on all seats. Reviews run in their own pool (`TICHU_REVIEW_WORKERS`, default 1) and never take a Grandmaster search slot; `TICHU_REVIEW_TIME_LIMIT` (default 30 s, waiting included) bounds one.
+Game Review of one past on-turn play, Mahjong Wish or Dragon gift (ADR-0053). The played move and the policy's next choices are each played to the end of the round in the same imagined deals (ranges net when `TICHU_RANGES` is set), with the policy on all seats. Reviews run in their own pool (`TICHU_REVIEW_WORKERS`, default 1) and never take a Grandmaster search slot; `TICHU_REVIEW_TIME_LIMIT` (default 30 s, waiting included) bounds one.
 
 ```json
 {
@@ -181,7 +181,7 @@ Game Review of one past on-turn play (ADR-0053). The played move and the policy'
 }
 ```
 
-- `played`: `{"kind": "Pass"}` or a combination (section 4.1). It must be a legal move here.
+- `played`: `{"kind": "Pass"}` or a combination (section 4.1) for a play; `{"kind": "MahjongWish", "rank": 2..14 or null}` for the Wish; `{"kind": "DragonGive", "target": seat}` for the Dragon gift. It must be a legal move here.
 - `real_hands` (optional): every seat's hand at the moment of the decision, card ids, seats numbered as in `private_state`. Each candidate is then also played once in the real deal. They must match `hand` and `hand_sizes`.
 - `deals` 1 to 512 (default 64), `alternatives` 1 to 8 (default 3), `seed` (default: from the state, so the same request gives the same answer).
 
@@ -195,13 +195,14 @@ Answer:
   "candidates": [
     {"action": {...}, "policy_rank": 4, "mean": -12.5, "lead": 0.0, "t": 0.0, "wins": 0.0, "real": -40.0},
     {"action": {...}, "policy_rank": 0, "mean": 8.1, "lead": 20.6, "t": 3.1, "wins": 0.62, "real": 10.0}
-  ]
+  ],
+  "likely": [[], [[3, 0.41], [55, 0.33], ...], [...], [...]]
 }
 ```
 
-The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`.
+The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`. `likely` gives per seat (numbered as in `private_state`, empty for the reviewed seat) each card held in at least 5% of the imagined deals and that share: the opponents' likely cards as the review saw them.
 
-Errors: `400` when the decision is not an on-turn play with a choice (calls, wish, Dragon, Schupfen and Bomb Window polls are not reviewed), `played` is not legal, or the input is malformed; `503` when the review timed out.
+Errors: `400` when the decision is not an on-turn play with a choice, the Wish or the Dragon gift (calls, Schupfen and Bomb Window polls are not reviewed), `played` is not legal, or the input is malformed; `503` when the review timed out.
 
 ---
 
