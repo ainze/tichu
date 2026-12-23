@@ -34,6 +34,8 @@ ARG MODEL
 COPY --from=models ${MODEL}/ranges.safetensors /app/ranges.safetensors
 ENV TICHU_MODEL_ID=${MODEL}
 ENV TICHU_RANGES=/app/ranges.safetensors
+# Grandmaster's wider search (ADR-0054). 0 = the search of ADR-0049, about 3 times faster.
+ENV TICHU_SEARCH_WIDE=1
 # Strict input: answer 400 to a state with a field missing, instead of playing on
 # zeros. Set either to 0 to turn it off.
 ENV TICHU_REQUIRE_V7=1

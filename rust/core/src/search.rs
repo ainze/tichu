@@ -39,6 +39,20 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// The wider search (ADR-0054): four times the deals, three times the
+    /// alternatives and a lower bar to leave the policy's move.
+    pub fn wide() -> Self {
+        Config {
+            stages: vec![4, 8, 16, 32, 64, 128, 256],
+            alternatives: 6,
+            min_lead: 4.0,
+            min_t: 2.0,
+            ..Config::default()
+        }
+    }
+}
+
 /// Whether the move of this seat is searched: an on-turn play with a choice.
 pub fn is_searched(v: &View) -> bool {
     if v.public.pending != Pending::None || v.public.is_bomb_window_seat(v.seat) {

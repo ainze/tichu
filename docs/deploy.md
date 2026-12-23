@@ -7,9 +7,9 @@ that calls it at `http://tichu-inference:8000`. Images live in ECR repository
 pushes and points the service at a new tag. Stdlib Python only, no venv needed.
 
 ```powershell
-python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376            # build HEAD + that export, push, then ask
-python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376 --deploy   # build, push, deploy
-python scripts/deploy.py --tag <yyyyMMdd>-<sha>-cotrain_v8_rulesfix_iter37376   # promote / roll back, no build
+python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376_b20m            # build HEAD + that export, push, then ask
+python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376_b20m --deploy   # build, push, deploy
+python scripts/deploy.py --tag <yyyyMMdd>-<sha>-cotrain_v8_rulesfix_iter37376_b20m   # promote / roll back, no build
 ```
 
 - **The image is code + weights.** Code is `HEAD` (a dirty tree is refused;
@@ -40,6 +40,9 @@ python scripts/deploy.py --tag <yyyyMMdd>-<sha>-cotrain_v8_rulesfix_iter37376   
 - **Grandmaster** (ADR-0049): watch `tichu_search_total` (timeouts and errors
   serve Master's move) and `tichu_search_latency_p95_ms` on `/metrics` after a
   deploy. The website offers the level only when an admin switches it on.
+- **Wider search** (ADR-0054): the image sets `TICHU_SEARCH_WIDE=1`, 3 to 4 times the
+  work a move. If too many searches time out, set `TICHU_SEARCH_WIDE: 0` in the
+  compose block; that needs no new image.
 - **The image is the Rust service** (`rust/`) and holds one binary: no shell, no
   Python. Ask it for its health with
   `docker compose exec tichu-inference /tichu-service health`. Before the first
