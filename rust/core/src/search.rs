@@ -24,6 +24,8 @@ pub struct Config {
     /// Play the deals out with the int8 net.
     pub compressed: bool,
     pub decile: usize,
+    /// Also compare plays that differ only in suits, as before ADR-0055 (for matches).
+    pub twins: bool,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             min_t: 2.5,
             compressed: true,
             decile: 9,
+            twins: false,
         }
     }
 }
@@ -94,6 +97,30 @@ pub fn grandmaster(
     Some(Answer { action: best.unwrap_or(action), solved: Some(best.is_some()) })
 }
 
+/// `ranked` without the plays that differ only in suits from an earlier one.
+pub fn distinct(v: &View, ranked: &[Action]) -> Vec<Action> {
+    let mut seen = Vec::new();
+    let is_new = |a: &&Action| match a {
+        Action::Play(c) | Action::Bomb(_, c) => {
+            let outcome = outcome(v.hand, c);
+            let new = !seen.contains(&outcome);
+            if new {
+                seen.push(outcome);
+            }
+            new
+        }
+        _ => true,
+    };
+    ranked.iter().filter(is_new).copied().collect()
+}
+
+/// The policy's move and the alternatives to compare it with.
+pub fn candidates(cfg: &Config, v: &View, ranked: &[Action]) -> Vec<Action> {
+    let mut out = if cfg.twins { ranked.to_vec() } else { distinct(v, ranked) };
+    out.truncate(cfg.alternatives + 1);
+    out
+}
+
 /// The move to play, given every legal move best first (`ranked`). None when the
 /// deadline passed first.
 pub fn search(
@@ -107,7 +134,10 @@ pub fn search_in(
     nets: &Nets, cfg: &Config, v: &View, ranked: &[Action], seed: u64, deadline: Option<Instant>,
     deal: &mut dyn FnMut(&mut Rng) -> Game,
 ) -> Option<Action> {
-    let candidates = &ranked[..ranked.len().min(cfg.alternatives + 1)];
+    let candidates = candidates(cfg, v, ranked);
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
     let mut rng = Rng(seed);
     let mut live: Vec<usize> = (0..candidates.len()).collect();
     let mut values = vec![Vec::new(); candidates.len()];

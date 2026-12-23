@@ -3,8 +3,8 @@
 //!     suittwins WEIGHTS RANGES OUT.jsonl [rounds] [threads] [sample 1 in n] [seed]
 //!
 //! Master plays all seats. Every searched Decision is counted; one in n is searched
-//! three ways in the same deals: as served, twins dropped, twins replaced by the next
-//! distinct plays. Where the served and replaced picks differ, both are scored in
+//! three ways in the same deals: as before ADR-0055, twins dropped, twins replaced by the next
+//! distinct plays. Where the first and last picks differ, both are scored in
 //! 1,000 fresh deals.
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,35 +18,16 @@ use tichu_core::endgame::is_solvable;
 use tichu_core::engine::{Action, Game, Pending, Public, View};
 use tichu_core::net::Weights;
 use tichu_core::ranges::RangesNet;
-use tichu_core::search::{is_searched, play_out, search_in, Config, Rng};
+use tichu_core::search::{distinct, is_searched, play_out, search_in, Config, Rng};
 
-/// Cards of `hand` in a straight flush of 5 or more.
-fn flush_cards(hand: Cards) -> Cards {
-    let mut out = 0;
-    for s in 0..4 {
-        let suit = (hand >> (13 * s)) & 0x1fff;
-        for start in 0..9 {
-            let run = 0x1fu64 << start;
-            if suit & run == run {
-                out |= run << (13 * s);
-            }
-        }
-    }
-    out
-}
-
-type Key = (u8, u8, u8, u8, u64, Cards);
+type Key = Option<(Kind, [u8; 3], u64, Cards)>;
 
 /// Equal for plays that the rules cannot tell apart from here on: the same
 /// combination, leaving the same ranks and the same straight flushes.
 fn key(v: &View, a: &Action) -> Key {
     match a {
-        Action::Play(c) => {
-            let rest = v.hand & !c.cards;
-            let ranks = (2..=14).fold(rest >> 52, |k, r| k << 3 | of_rank(rest, r).count_ones() as u64);
-            (c.kind as u8, c.rank, c.len, c.aux, ranks, flush_cards(rest))
-        }
-        _ => (255, 0, 0, 0, 0, 0),
+        Action::Play(c) => Some(outcome(v.hand, c)),
+        _ => None,
     }
 }
 
@@ -55,19 +36,6 @@ fn intent(a: &Action) -> Option<u16> {
         Action::Play(c) => play_index(c),
         _ => None,
     }
-}
-
-fn distinct(v: &View, plays: &[Action]) -> Vec<Action> {
-    let mut seen = Vec::new();
-    let mut out = Vec::new();
-    for a in plays {
-        let k = key(v, a);
-        if !seen.contains(&k) {
-            seen.push(k);
-            out.push(*a);
-        }
-    }
-    out
 }
 
 fn lead(a: &[f64], b: &[f64]) -> (f64, f64) {
@@ -128,7 +96,7 @@ fn main() {
     let ranges = RangesNet::load(&Weights::load(args[2].as_ref()).unwrap()).unwrap();
     let file = Mutex::new(std::fs::File::create(&args[3]).unwrap());
     let (rounds, threads, every, seed0) = (num(4, 20), num(5, 1), num(6, 10), num(7, 1) as u64);
-    let cfg = Config::wide();
+    let cfg = Config { twins: true, ..Config::wide() };
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -209,7 +177,10 @@ fn decision(nets: &Nets, ranges: &RangesNet, cfg: &Config, v: &View, ranked: &[A
         }
         if rng.below(20) == 0 {
             let real = search_in(nets, cfg, v, ranked, seed, None, &mut ranges.dealer(v)).unwrap();
-            assert_eq!(real, picks[0], "the copy differs from the served search");
+            assert_eq!(real, picks[0], "the copy differs from the search with twins");
+            let wide = Config::wide();
+            let real = search_in(nets, &wide, v, ranked, seed, None, &mut ranges.dealer(v)).unwrap();
+            assert_eq!(real, picks[2], "the copy differs from the served search");
         }
         let live = |t: &Vec<Vec<usize>>| t.iter().map(Vec::len).collect::<Vec<_>>();
         let last_distinct = traces[0].last().map_or(0, |l| {

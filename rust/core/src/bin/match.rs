@@ -8,12 +8,13 @@
 //!
 //!           [--b-ranges NET] [--endgame] [--b-endgame]
 //!
-//!           [--alternatives 2] [--min-lead 10] [--min-t 2.5]   (and --b-...)
+//!           [--alternatives 2] [--min-lead 10] [--min-t 2.5] [--twins]   (and --b-...)
 //!
 //! --b-stages gives the other team a search too, to compare two settings. --pools lets
 //! the first team search in weighted deals, one step per pool; --ranges in deals
 //! made by a ranges net; --endgame lets it use the Endgame Solver. --alternatives,
 //! --min-lead and --min-t are the search settings of `Config`, for one team each.
+//! --twins also compares plays that differ only in suits, as before ADR-0055.
 //! --differs also searches in uniform deals, to count the answers that change.
 //! --out appends a line per deal; --start skips the deals of an earlier run.
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -135,6 +136,7 @@ fn main() {
                 min_t: float(&flag("min-t"), d.min_t),
                 compressed: !has(&flag("full-net")),
                 decile: d.decile,
+                twins: has(&flag("twins")),
             },
             pools: list(&flag("pools")).unwrap_or_default(),
             ranges: get(&flag("ranges")).map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap()),

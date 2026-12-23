@@ -7,9 +7,9 @@
 
 use crate::bot::Nets;
 use crate::cards::Kind;
-use crate::cards::{iter, Cards, ALL_CARDS, NO_CARD};
+use crate::cards::{iter, outcome, Cards, ALL_CARDS, NO_CARD};
 use crate::engine::{Action, Game, Pending, View};
-use crate::search::{is_searched, play_out_starts, Config, Rng, Start};
+use crate::search::{distinct, is_searched, play_out_starts, Config, Rng, Start};
 use std::time::Instant;
 
 /// One scored move. Points are the round's result: the reviewed seat's team minus the
@@ -18,7 +18,8 @@ use std::time::Instant;
 #[derive(Clone, Debug)]
 pub struct Scored {
     pub choice: Choice,
-    /// Its place in the policy's ranking, 0 = the policy's own move.
+    /// Its place in the policy's ranking, 0 = the policy's own move. Plays that differ
+    /// only in suits share a place.
     pub policy_rank: usize,
     pub mean: f64,
     /// Mean lead over the played move, paired by deal, and its t-statistic
@@ -97,10 +98,13 @@ pub fn review(
         }
         None => return Err(Refusal::NotLegal),
     };
-    // The played move first, then the policy's best that are not it.
-    let mut ranks = vec![rank_of_played];
-    ranks.extend((0..ranked.len()).filter(|r| *r != rank_of_played).take(alternatives));
-    let choices: Vec<(Choice, usize)> = ranks.iter().map(|r| (Choice::Move(ranked[*r]), *r)).collect();
+    let played = ranked[rank_of_played];
+    // The played move first, then the policy's best that are not it, suits aside.
+    let ranked = distinct(v, &ranked);
+    let place = ranked.iter().position(|a| same(v, a, &played)).expect("the played move is ranked");
+    let mut choices = vec![(Choice::Move(played), place)];
+    let others = (0..ranked.len()).filter(|r| *r != place).take(alternatives);
+    choices.extend(others.map(|r| (Choice::Move(ranked[r]), r)));
 
     let mut rng = Rng(seed);
     let worlds: Vec<Game> = (0..deals.max(1)).map(|_| deal(&mut rng)).collect();
@@ -353,6 +357,16 @@ pub fn is_reviewed(v: &View) -> bool {
     }
 }
 
+/// Whether two moves are one option: equal, or plays that differ only in suits.
+fn same(v: &View, a: &Action, b: &Action) -> bool {
+    match (a, b) {
+        (Action::Play(x), Action::Play(y)) | (Action::Bomb(_, x), Action::Bomb(_, y)) => {
+            outcome(v.hand, x) == outcome(v.hand, y)
+        }
+        _ => a == b,
+    }
+}
+
 /// The legal move that is `played`: the same cards in the same kind of combination.
 /// Where the Phoenix makes that ambiguous, the exact combination wins.
 fn find(ranked: &[Action], played: &Action) -> Option<usize> {
@@ -436,8 +450,9 @@ mod tests {
         let r = run(5);
         assert_eq!(r.deals, 16);
         assert_eq!(r.candidates[0].choice, Choice::Move(played));
-        assert_eq!(r.candidates[0].policy_rank, ranked.len() - 1);
-        assert_eq!(r.candidates.len(), ranked.len().min(4));
+        let options = distinct(&v, &ranked);
+        assert_eq!(r.candidates[0].policy_rank, options.iter().position(|a| same(&v, a, &played)).unwrap());
+        assert_eq!(r.candidates.len(), options.len().min(4));
         assert_eq!(r.candidates[1].policy_rank, 0);
         assert_eq!((r.candidates[0].lead, r.candidates[0].wins), (0.0, 0.0));
         assert!(r.candidates.iter().all(|c| c.real.is_some()));
@@ -638,6 +653,39 @@ mod tests {
         assert!((t - 15.0 / (166.666_666_666_666_66f64.sqrt() / 2.0)).abs() < 1e-9);
         let (m, t) = paired(&[-5.0], &[0.0]);
         assert_eq!((m, t), (-5.0, f64::NEG_INFINITY));
+    }
+
+    /// 3-3-3-10-10 in every choice of 10s, as a player saw it in a Game Review.
+    #[test]
+    fn scores_plays_that_differ_only_in_suits_once() {
+        let nets = Nets::load(&Weights::random(7)).unwrap();
+        let cfg = Config::default();
+        let card = |rank: u8, suit: u8| suit * 13 + rank - 2;
+        let mine = [(3, 0), (3, 1), (3, 2), (10, 0), (10, 2), (10, 3), (5, 0), (6, 1), (8, 2), (9, 3), (12, 0), (13, 1), (14, 2), (14, 3)];
+        let hand = mine.iter().fold(0, |m: Cards, (r, s)| m | 1 << card(*r, *s));
+        let mut hands = [hand, 0, 0, 0];
+        for (i, c) in iter(ALL_CARDS & !hand).enumerate() {
+            hands[i / 14 + 1] |= 1 << c;
+        }
+        let mut game = Game::at_schupfen(hands, [0, 0], 0);
+        game.public.pending = Pending::None;
+        game.public.current = 0;
+        let v = game.view(0);
+        let mut ranked = Vec::new();
+        nets.act(&v, 9, Some(&mut ranked));
+        let full: Vec<Action> = ranked
+            .iter()
+            .filter(|a| matches!(a, Action::Play(c) if c.kind == Kind::FullHouse && c.rank == 3 && c.aux == 10))
+            .copied()
+            .collect();
+        assert_eq!(full.len(), 3);
+        // The player's own cards are shown, whichever of the three it was.
+        for played in &full {
+            let r = review(&nets, &cfg, &v, *played, &ranked, 20, 1, 1, None, &mut |rng| sample_world(&v, rng), None).unwrap();
+            assert_eq!(r.candidates[0].choice, Choice::Move(*played));
+            let shown = |a: &Action| r.candidates.iter().filter(|c| c.choice == Choice::Move(*a)).count();
+            assert_eq!(full.iter().map(shown).sum::<usize>(), 1);
+        }
     }
 
     #[test]

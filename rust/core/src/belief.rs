@@ -7,7 +7,7 @@ use crate::engine::{Action, Game, Pending, Public, Round, View};
 use crate::features::featurize;
 use crate::kernels::MAX_BATCH;
 use crate::net::{Query, Scratch, SparseInput};
-use crate::search::{play_out, sample_world, world, Config, Rng};
+use crate::search::{candidates, play_out, sample_world, world, Config, Rng};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 
 /// One on-turn play or pass, and the public state it was made in.
@@ -220,7 +220,7 @@ pub fn draw(w: &[f64], n: usize, rng: &mut Rng) -> Vec<usize> {
 pub fn search_weighted(
     nets: &Nets, cfg: &Config, pools: &[usize], v: &View, ranked: &[Action], log: &[Event], seed: u64,
 ) -> Action {
-    let candidates = &ranked[..ranked.len().min(cfg.alternatives + 1)];
+    let candidates = candidates(cfg, v, ranked);
     let mut rng = Rng(seed);
     let mut live: Vec<usize> = (0..candidates.len()).collect();
     let mut weigher = Weigher::new(nets, log, v.seat, cfg.decile);

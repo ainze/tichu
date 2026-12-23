@@ -166,6 +166,29 @@ pub fn resolution_cost(hand: Cards, cards: Cards) -> (u32, u32) {
     (bomb_count(hand) - bomb_count(after), flush_edges(hand) - flush_edges(after))
 }
 
+/// The cards of `hand` that are part of a straight flush of 5 or more.
+fn flush_cards(hand: Cards) -> Cards {
+    let mut out = 0;
+    for shift in [0, 13, 26, 39] {
+        let suit = (hand >> shift) & 0x1fff;
+        for run in (0..9).map(|start| 0x1fu64 << start) {
+            if suit & run == run {
+                out |= run << shift;
+            }
+        }
+    }
+    out
+}
+
+/// What the rules see of playing `c` from `hand`: the combination, and of the cards
+/// left the number per rank and those in a straight flush. Plays with equal outcomes
+/// differ only in suits that no longer matter to the hand.
+pub fn outcome(hand: Cards, c: &Combo) -> (Kind, [u8; 3], u64, Cards) {
+    let rest = hand & !c.cards;
+    let counts = (2..=14).fold(rest >> 52, |k, r| k << 3 | of_rank(rest, r).count_ones() as u64);
+    (c.kind, [c.rank, c.len, c.aux], counts, flush_cards(rest))
+}
+
 pub fn bombs(hand: Cards, out: &mut Vec<Combo>) {
     if bomb_count(hand) == 0 {
         return;
@@ -397,4 +420,58 @@ pub fn legal_plays(hand: Cards, top: Option<&Combo>, wish: u8, out: &mut Vec<Com
         return false;
     }
     top.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cards by rank and suit.
+    fn cards(list: &[(u8, u8)]) -> Cards {
+        list.iter().fold(0, |m, (rank, suit)| m | 1 << (suit * 13 + rank - 2))
+    }
+
+    fn pairs(hand: Cards, rank: u8) -> Vec<Combo> {
+        let mut out = Vec::new();
+        combos(hand, None, &mut out);
+        out.retain(|c| c.kind == Kind::Pair && c.rank == rank && !c.has_phoenix());
+        out
+    }
+
+    #[test]
+    fn suits_matter_only_for_a_straight_flush() {
+        // Three 10s next to nothing: every pair is the same play.
+        let hand = cards(&[(10, 0), (10, 1), (10, 2), (4, 0), (7, 3)]);
+        let p = pairs(hand, 10);
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|c| outcome(hand, c) == outcome(hand, &p[0])));
+
+        // One of the 10s ends a straight flush: the pair that spares it is another play.
+        let hand = cards(&[(6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (10, 1), (10, 2)]);
+        let p = pairs(hand, 10);
+        let spares = |c: &&Combo| c.cards & cards(&[(10, 0)]) == 0;
+        let keep: Vec<_> = p.iter().filter(spares).collect();
+        let breaks: Vec<_> = p.iter().filter(|c| !spares(c)).collect();
+        assert_eq!((keep.len(), breaks.len()), (1, 2));
+        assert_eq!(outcome(hand, breaks[0]), outcome(hand, breaks[1]));
+        assert_ne!(outcome(hand, keep[0]), outcome(hand, breaks[0]));
+
+        // A longer run stays a bomb without its end, but a shorter one.
+        let hand = hand | cards(&[(5, 0)]);
+        let p = pairs(hand, 10);
+        assert_eq!(p.iter().filter(|c| outcome(hand, c) == outcome(hand, &p[0])).count(), 2);
+    }
+
+    #[test]
+    fn the_phoenix_is_not_a_suit() {
+        let hand = cards(&[(10, 0), (10, 1), (4, 0)]) | PHOENIX_BIT;
+        let mut all = Vec::new();
+        combos(hand, None, &mut all);
+        let p: Vec<_> = all.iter().filter(|c| c.kind == Kind::Pair && c.rank == 10).collect();
+        assert_eq!(p.len(), 3);
+        let with: Vec<_> = p.iter().filter(|c| c.has_phoenix()).collect();
+        assert_eq!(outcome(hand, with[0]), outcome(hand, with[1]));
+        let without = p.iter().find(|c| !c.has_phoenix()).unwrap();
+        assert_ne!(outcome(hand, with[0]), outcome(hand, without));
+    }
 }
