@@ -198,7 +198,7 @@ Answer:
 ```json
 {
   "model_id": "<export>+review64+ranges",
-  "deals": 64, "seed": 12345,
+  "deals": 64, "exact": false, "seed": 12345,
   "played": 0, "best": 2, "points_lost": 23.4,
   "candidates": [
     {"action": {...}, "policy_rank": 4, "mean": -12.5, "lead": 0.0, "t": 0.0, "wins": 0.0, "real": -40.0},
@@ -208,7 +208,9 @@ Answer:
 }
 ```
 
-The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees, as with two seats left), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`. `likely` gives per seat (numbered as in `private_state`, empty for the reviewed seat) each card held in at least 5% of the imagined deals and that share: the opponents' likely cards as the review saw them.
+The played move is always candidate 0. Points are the reviewed seat's team minus the other team's at the end of the round, Tichu bonuses and double wins included. `lead` is the mean gain over the played move paired by deal, `t` its t-statistic (`"inf"` when every deal agrees), `wins` the share of deals it scores more than the played move, `real` its result in the real deal or null; points are the round's result for the reviewed team (match score before the round left out). `best` indexes the highest `mean`; `points_lost` is its `lead`. `likely` gives per seat (numbered as in `private_state`, empty for the reviewed seat) each card held in at least 5% of the imagined deals and that share: the opponents' likely cards as the review saw them.
+
+With two seats left nothing is hidden, and the Endgame Solver scores plays, Wishes, Dragon gifts and bombs instead (ADR-0056): `exact` is true, `deals` is 1, `model_id` ends in `+review+endgame`, and every `mean` is the round's result under best play by both sides, whatever `deals` asked for. An exactly best move is always among the candidates of an on-turn decision. This needs `out_order`; without it, or when the ending is too long to solve (about 3%), the play-outs above answer and `exact` is false.
 
 Errors: `400` when the decision is not one of these with a choice, `played` is not legal, or the input is malformed; `503` when the review timed out.
 

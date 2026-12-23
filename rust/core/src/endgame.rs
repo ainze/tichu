@@ -50,6 +50,11 @@ impl Default for Solver {
 /// Whether this Decision can be solved: the seat holds cards, one other seat does, and
 /// it is not a Bomb Window (those keep the policy's answer, as in Value Search).
 pub fn is_solvable(v: &View) -> bool {
+    is_open(v) && !v.public.is_bomb_window_seat(v.seat)
+}
+
+/// Whether nothing is hidden from this seat: it and one opponent hold the last cards.
+pub fn is_open(v: &View) -> bool {
     let p = v.public;
     // Who went out first decides where points go: without it nothing can be solved.
     let &[first, second] = p.out_order.get() else { return false };
@@ -57,11 +62,10 @@ pub fn is_solvable(v: &View) -> bool {
         && first % 2 != second % 2
         && (0..4).all(|s| (p.hand_sizes[s as usize] == 0) == (s == first || s == second))
         && !matches!(p.pending, Pending::Schupfen(_))
-        && !p.is_bomb_window_seat(v.seat)
 }
 
-/// The one deal that fits a solvable view.
-fn open_round(v: &View) -> Round {
+/// The one deal that fits an open view.
+pub fn open_round(v: &View) -> Round {
     let mut hands = [0; 4];
     hands[v.seat as usize] = v.hand;
     let other = (0..4).find(|s| *s != v.seat as usize && v.public.hand_sizes[*s] > 0);
