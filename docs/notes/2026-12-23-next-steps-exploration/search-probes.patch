@@ -1,0 +1,620 @@
+diff --git a/rust/src/belief.rs b/rust/src/belief.rs
+index d93d00d..ef89bd9 100644
+--- a/rust/src/belief.rs
++++ b/rust/src/belief.rs
+@@ -31,6 +31,7 @@ pub fn past_view<'a>(world: &Game, before: &'a Public, seat: u8) -> View<'a> {
+ }
+ 
+ /// A round that keeps the log of its on-turn plays and passes.
++#[derive(Clone)]
+ pub struct Logged {
+     pub round: Round,
+     pub log: Vec<Event>,
+@@ -309,7 +310,16 @@ pub fn split(hands: &[Cards; 4], seat: u8, cards: Cards) -> [u8; 3] {
+ /// cards that still fit (hand sizes, known passed cards, wishes not followed) and the
+ /// splits chosen so far, and returns a weight for each. Suits are dealt at random.
+ pub fn deal_by_slots(
+-    v: &View, rng: &mut Rng, mut choose: impl FnMut(usize, &[[u8; 3]], &[[u8; 3]]) -> Vec<f64>,
++    v: &View, rng: &mut Rng, choose: impl FnMut(usize, &[[u8; 3]], &[[u8; 3]]) -> Vec<f64>,
++) -> Game {
++    deal_by_slots_fixed(v, rng, None, choose)
++}
++
++/// `deal_by_slots`, with the partner's hand known (`partner`): its cards are pinned to
++/// it and only splits that give it exactly its own count of each slot are offered.
++pub fn deal_by_slots_fixed(
++    v: &View, rng: &mut Rng, partner: Option<Cards>,
++    mut choose: impl FnMut(usize, &[[u8; 3]], &[[u8; 3]]) -> Vec<f64>,
+ ) -> Game {
+     let p = v.public;
+     let others = [1u8, 2, 3].map(|o| ((v.seat + o) % 4) as usize);
+@@ -320,6 +330,11 @@ pub fn deal_by_slots(
+             pinned[k] |= 1 << card;
+         }
+     }
++    if let Some(hand) = partner {
++        assert_eq!(hand & !unseen, 0, "the partner holds only unseen cards");
++        assert_eq!(hand.count_ones(), p.hand_sizes[others[1]] as u32, "partner hand size");
++        pinned[1] |= hand;
++    }
+     let void = others.map(|s| {
+         (2..=14u8).filter(|r| p.history.wish_void[s] >> (r - 2) & 1 == 1)
+             .fold(0, |m, r| m | of_rank(ALL_CARDS, r))
+@@ -344,7 +359,7 @@ pub fn deal_by_slots(
+                 let fits = (0..3).all(|k| {
+                     let need = (pinned[k] & here).count_ones() as u8;
+                     x[k] as i32 <= room[k] && x[k] >= need && (x[k] == 0 || void[k] & here == 0)
+-                }) && (1..8).all(|set: usize| {
++                }) && (partner.is_none() || x[1] as u32 == (pinned[1] & here).count_ones()) && (1..8).all(|set: usize| {
+                     // Hall: the seats in `set` can still be filled from what they may get.
+                     let seats = (0..3).filter(|k| set >> k & 1 == 1);
+                     let want: i32 = seats.clone().map(|k| room[k] - x[k] as i32).sum();
+@@ -374,5 +389,8 @@ pub fn deal_by_slots(
+         chosen.push(x);
+     }
+     assert!(room == [0; 3] && hands.iter().map(|h| h.count_ones()).sum::<u32>() == hands.iter().fold(0, |m: Cards, h| m | h).count_ones());
++    if let Some(hand) = partner {
++        assert_eq!(hands[others[1]], hand, "the partner's hand is dealt as known");
++    }
+     world(v, hands)
+ }
+diff --git a/rust/src/bin/match.rs b/rust/src/bin/match.rs
+index 8aaafa3..aba99e6 100644
+--- a/rust/src/bin/match.rs
++++ b/rust/src/bin/match.rs
+@@ -1,49 +1,79 @@
+-//! Grandmaster against Master: full rounds, every deal played twice with the teams
+-//! swapped.
++//! Team A against team B: full rounds, every deal played twice with the teams swapped.
++//! (Throwaway exploration flags, 2026-12-17.)
+ //!
+-//!     match --weights FILE --deals 1000 [--threads 8] [--seed 0]
+-//!           [--stages 4,8,16] [--b-stages 4,8,16] [--full-net] [--b-full-net]
++//!     match --weights FILE --deals 1000 [--threads 8] [--seed 0] [--start 0] [--out FILE]
+ //!
+-//!           [--pools 256,2048] [--ranges NET] [--start 0] [--out FILE]
+-//!
+-//! --b-stages gives the other team a search too, to compare two settings. --pools lets
+-//! the first team search in weighted deals, one step per pool; --ranges in deals
+-//! made by a ranges net. --out appends a line per
+-//! deal; --start skips the deals of an earlier run.
++//! Team A searches (Grandmaster) unless --a-plain; team B searches only with --b-stages.
++//! Per team (prefix --b- for team B):
++//!   --stages 4,8,16  --full-net  --ranges NET  --alternatives N  --min-lead X  --min-t X
++//!   --reveal     imagined deals hold the partner's true hand
++//!   --opp-true   the opposing seats of the play-outs use the other team's nets
++//! --b-weights FILE: team B plays with these nets (moves, calls, Schupfen); default A's.
++//! --llr FILE: per searched-type move of team B, log p_B(move) - log p_A(move).
++//! --cont FILE: Grandmaster self-play (team A's settings in all four seats, each deal
++//!   once). At every override, the real-hand value of the override and of the policy's
++//!   move, the rest of the round played by the net and by Grandmaster in all seats.
++use std::io::Write;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::Mutex;
+ use std::time::Instant;
+-use std::io::Write;
+-use tichu_service::belief::{search_weighted, Logged};
+-use tichu_service::bot::Nets;
++use tichu_service::belief::Logged;
++use tichu_service::bot::{Nets, Question};
+ use tichu_service::cards::Cards;
+-use tichu_service::engine::{Game, Pending, Public};
+-use tichu_service::net::Weights;
++use tichu_service::engine::{Action, Game, Pending, Public};
++use tichu_service::net::{Scratch, Weights};
+ use tichu_service::ranges::RangesNet;
+-use tichu_service::search::{is_searched, search, search_in, Config, Rng};
++use tichu_service::search::{is_searched, sample_world, search_full, Config, Rng};
+ 
+ const MASTER: usize = 9;
+ 
+-#[derive(Default)]
+-struct Tally {
+-    /// Per deal: team A's points minus team B's, the mean of both seatings.
+-    deals: Vec<f64>,
+-    search_ms: Vec<f64>,
++struct Bot<'a> {
++    cfg: Config,
++    ranges: Option<&'a RangesNet>,
++    reveal: bool,
++    opp_true: bool,
++}
++
++struct Team<'a> {
++    nets: &'a Nets,
++    bot: Option<Bot<'a>>,
++}
++
++#[derive(Default, Clone)]
++struct Side {
++    searched: usize,
+     changed: usize,
+-    /// Weighted searches that uniform deals would have answered differently.
+-    differs: usize,
++    ms: f64,
+ }
+ 
+-/// A team's search, and its pools of weighted deals (none: uniform deals).
+-struct Bot {
+-    cfg: Config,
+-    pools: Vec<usize>,
+-    ranges: Option<RangesNet>,
++#[derive(Default)]
++struct DealTally {
++    /// By team: 0 = A, 1 = B.
++    sides: [Side; 2],
++    /// (seating, llr, llr with floor, options)
++    llr: Vec<(usize, f64, f64, usize)>,
++    /// Override lines of --cont.
++    cont: Vec<String>,
++}
++
++struct Ctx<'a> {
++    /// Indexed by table team (seat % 2).
++    teams: [&'a Team<'a>; 2],
++    /// Tally index (0 = A, 1 = B) of each table team.
++    who: [usize; 2],
++    seed: u64,
++    deal: usize,
++    llr: bool,
++    cont: bool,
++    cont_check: bool,
++}
++
++fn set(cards: &[u8]) -> Cards {
++    cards.iter().fold(0, |m: Cards, c| m | 1 << c)
+ }
+ 
+-/// Points of team 0 minus team 1. `bots[team]` is that team's search, if any.
+-fn play_round(nets: &Nets, bots: [Option<&Bot>; 2], deck: &[u8], seed: u64, t: &mut Tally) -> f64 {
+-    let set = |cards: &[u8]| cards.iter().fold(0, |m: Cards, c| m | 1 << c);
++/// The round after Grand calls and the deal, ready for Schupfen.
++fn start(ctx: &Ctx, deck: &[u8]) -> Logged {
+     let dealt = [0, 1, 2, 3].map(|s| &deck[s * 14..s * 14 + 14]);
+     let mut grand = 0;
+     for s in 0..4u8 {
+@@ -51,41 +81,94 @@ fn play_round(nets: &Nets, bots: [Option<&Bot>; 2], deck: &[u8], seed: u64, t: &
+         public.grand = grand;
+         let hands = dealt.map(|d| set(&d[..8]));
+         let state = Game { hands, public, received: [[tichu_service::cards::NO_CARD; 3]; 4] };
++        let nets = ctx.teams[s as usize % 2].nets;
+         grand |= (nets.calls_grand(&state.view(s), MASTER) as u8) << s;
+     }
+-    let mut table = Logged::new(Game::at_schupfen(dealt.map(set), [0, 0], grand));
+-    let mut step = 0;
++    Logged::new(Game::at_schupfen(dealt.map(set), [0, 0], grand))
++}
++
++/// Play the round to its end. `first`: the move of the next actor, given. `search`: whether
++/// the teams' searches run. `t`: the main line, tallied (forks are not). Returns scores.
++fn finish(
++    ctx: &Ctx, mut table: Logged, mut step: u64, mut first: Option<Action>, search: bool,
++    mut t: Option<&mut DealTally>,
++) -> [i32; 2] {
++    // Overrides of the main line waiting for the final score: (seat, line so far).
++    let mut open: Vec<(u8, String)> = Vec::new();
+     loop {
+         let (actor, _) = table.round.next_actor();
++        let team = ctx.teams[actor as usize % 2];
+         let v = table.round.game.view(actor);
+-        let mut ranked = Vec::new();
+-        let mut action = nets.act(&v, MASTER, Some(&mut ranked)).expect("a legal move");
+-        if let Some(Bot { cfg, pools, ranges }) = bots[actor as usize % 2] {
+-            if is_searched(&v) {
+-                let start = Instant::now();
+-                let uniform = || search(nets, cfg, &v, &ranked, seed ^ step, None).unwrap();
+-                let special = !pools.is_empty() || ranges.is_some();
+-                let best = if let Some(net) = ranges {
+-                    search_in(nets, cfg, &v, &ranked, seed ^ step, None, &mut net.dealer(&v)).unwrap()
+-                } else if pools.is_empty() {
+-                    uniform()
+-                } else {
+-                    search_weighted(nets, cfg, pools, &v, &ranked, &table.log, seed ^ step)
+-                };
+-                if bots.iter().flatten().all(|b| b.pools.is_empty() && b.ranges.is_none()) || special {
+-                    t.search_ms.push(start.elapsed().as_secs_f64() * 1e3);
+-                    t.changed += (best != action) as usize;
++        let mut action;
++        if let Some(a) = first.take() {
++            action = a;
++        } else {
++            let mut ranked = Vec::new();
++            action = team.nets.act(&v, MASTER, Some(&mut ranked)).expect("a legal move");
++            let searched = is_searched(&v);
++            if searched && ctx.llr && ctx.who[actor as usize % 2] == 1 {
++                if let Some(t) = t.as_deref_mut() {
++                    let a_nets = ctx.teams[1 - actor as usize % 2].nets;
++                    let mut q = Question::default();
++                    if q.ask(&v).is_none() {
++                        let (mut out, mut s) = (Vec::new(), Scratch::default());
++                        team.nets.policy.logits(&[q.query()], MASTER, &mut out, &mut s);
++                        let pb = q.probability(&action, &out);
++                        a_nets.policy.logits(&[q.query()], MASTER, &mut out, &mut s);
++                        let pa = q.probability(&action, &out);
++                        let n = q.options() as f64;
++                        let f = |p: f64| (0.99 * p + 0.01 / n).ln();
++                        t.llr.push((ctx.who[0], pb.ln() - pa.ln(), f(pb) - f(pa), q.options()));
++                    }
++                }
++            }
++            if let (true, true, Some(bot)) = (search, searched, &team.bot) {
++                let clock = Instant::now();
++                let others = bot.opp_true.then(|| ctx.teams[1 - actor as usize % 2].nets);
++                let seed = ctx.seed ^ step;
++                let found = match bot.ranges {
++                    Some(net) => {
++                        let partner = bot.reveal.then(|| table.round.game.hands[(actor as usize + 2) % 4]);
++                        let mut deal = net.dealer_fixed(&v, partner);
++                        search_full(team.nets, others, &bot.cfg, &v, &ranked, seed, None, &mut deal)
++                    }
++                    None => {
++                        assert!(!bot.reveal, "--reveal needs --ranges");
++                        search_full(team.nets, others, &bot.cfg, &v, &ranked, seed, None, &mut |rng: &mut Rng| sample_world(&v, rng))
++                    }
+                 }
+-                if special {
+-                    t.differs += (best != uniform()) as usize;
++                .unwrap();
++                if let Some(t) = t.as_deref_mut() {
++                    let side = &mut t.sides[ctx.who[actor as usize % 2]];
++                    side.searched += 1;
++                    side.ms += clock.elapsed().as_secs_f64() * 1e3;
++                    side.changed += (found.action != action) as usize;
+                 }
+-                action = best;
++                if ctx.cont && t.is_some() && found.action != action {
++                    let mine = |s: [i32; 2]| (s[actor as usize % 2] - s[1 - actor as usize % 2]) as f64;
++                    let fork = |a: Action, search: bool| mine(finish(ctx, table.clone(), step, Some(a), search, None));
++                    let net_best = fork(found.action, false);
++                    let net_policy = fork(action, false);
++                    let gm_policy = fork(action, true);
++                    let check = if ctx.cont_check { format!(",\"gm_best_fork\":{}", fork(found.action, true)) } else { String::new() };
++                    open.push((actor, format!(
++                        "{{\"deal\":{},\"step\":{step},\"seat\":{actor},\"lead\":{:.3},\"t\":{:.3},\"net_best\":{net_best},\"net_policy\":{net_policy},\"gm_policy\":{gm_policy}{check}",
++                        ctx.deal, found.lead, found.t)));
++                }
++                action = found.action;
+             }
+         }
+         step += 1;
+-        if table.play(action, |v| nets.calls_tichu(v, MASTER)) {
++        let over = table.play(action, |v| ctx.teams[v.seat as usize % 2].nets.calls_tichu(v, MASTER));
++        if over {
+             let s = table.round.game.public.scores;
+-            return (s[0] - s[1]) as f64;
++            if let Some(t) = t {
++                for (seat, line) in open {
++                    let mine = (s[seat as usize % 2] - s[1 - seat as usize % 2]) as f64;
++                    t.cont.push(format!("{line},\"gm_best\":{mine}}}\n"));
++                }
++            }
++            return s;
+         }
+     }
+ }
+@@ -93,24 +176,48 @@ fn play_round(nets: &Nets, bots: [Option<&Bot>; 2], deck: &[u8], seed: u64, t: &
+ fn main() {
+     let args: Vec<String> = std::env::args().collect();
+     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
++    let has = |name: &str| args.iter().any(|a| a == name);
+     let num = |name: &str, default: usize| get(name).map_or(default, |s| s.parse().expect("a number"));
+-    let nets = Nets::load(&Weights::load(get("--weights").expect("--weights").as_ref()).unwrap()).unwrap();
+-    let config = |name: &str, full: &str| {
+-        get(name).map(|s| Config {
+-            stages: s.split(',').map(|n| n.parse().expect("a number")).collect(),
+-            compressed: !args.iter().any(|a| a == full),
+-            ..Config::default()
+-        })
++    let float = |name: &str, default: f64| get(name).map_or(default, |s| s.parse().expect("a number"));
++    let load = |p: String| Nets::load(&Weights::load(p.as_ref()).unwrap()).unwrap();
++    let nets_a = load(get("--weights").expect("--weights"));
++    let nets_b = get("--b-weights").map(load);
++    let ranges_a = get("--ranges").map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap());
++    let ranges_b = get("--b-ranges").map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap());
++    let bot = |pre: &str| -> Bot {
++        let d = Config::default();
++        let stages = get(&format!("--{pre}stages"))
++            .map_or(d.stages.clone(), |s| s.split(',').map(|n| n.parse().expect("a number")).collect());
++        Bot {
++            cfg: Config {
++                stages,
++                alternatives: num(&format!("--{pre}alternatives"), d.alternatives),
++                min_lead: float(&format!("--{pre}min-lead"), d.min_lead),
++                min_t: float(&format!("--{pre}min-t"), d.min_t),
++                compressed: !has(&format!("--{pre}full-net")),
++                ..d
++            },
++            ranges: None,
++            reveal: has(&format!("--{pre}reveal")),
++            opp_true: has(&format!("--{pre}opp-true")),
++        }
+     };
+-    let pools = get("--pools").map_or(vec![], |s| s.split(',').map(|n| n.parse().expect("a number")).collect());
+-    let ranges = get("--ranges").map(|p| RangesNet::load(&Weights::load(p.as_ref()).unwrap()).unwrap());
+-    let a = Bot { cfg: config("--stages", "--full-net").unwrap_or_default(), pools, ranges };
+-    let b = config("--b-stages", "--b-full-net").map(|cfg| Bot { cfg, pools: vec![], ranges: None });
+-    let file = get("--out").map(|p| Mutex::new(std::fs::File::options().create(true).append(true).open(p).unwrap()));
++    let a = Team { nets: &nets_a, bot: (!has("--a-plain")).then(|| Bot { ranges: ranges_a.as_ref(), ..bot("") }) };
++    let b = Team {
++        nets: nets_b.as_ref().unwrap_or(&nets_a),
++        bot: get("--b-stages").map(|_| Bot { ranges: ranges_b.as_ref(), ..bot("b-") }),
++    };
++    let cont = get("--cont");
++    let open = |p: Option<String>| p.map(|p| Mutex::new(std::fs::File::options().create(true).append(true).open(p).unwrap()));
++    let file = open(get("--out"));
++    let llr_file = open(get("--llr"));
++    let cont_file = open(cont.clone());
+     let (n, seed) = (num("--deals", 1000), num("--seed", 0) as u64);
+     let next = AtomicUsize::new(num("--start", 0));
+-    let total = Mutex::new(Tally::default());
+-    let start = Instant::now();
++    let total = Mutex::new((Vec::<f64>::new(), [Side::default(), Side::default()], 0usize));
++    let clock = Instant::now();
++    let a = &a;
++    let b = &b;
+     std::thread::scope(|s| {
+         for _ in 0..num("--threads", 8) {
+             s.spawn(|| loop {
+@@ -122,42 +229,74 @@ fn main() {
+                 let mut deck: Vec<u8> = (0..56).collect();
+                 rng.shuffle(&mut deck);
+                 let seed = rng.next();
+-                let mut t = Tally::default();
+-                let first = play_round(&nets, [Some(&a), b.as_ref()], &deck, seed, &mut t);
+-                let second = play_round(&nets, [b.as_ref(), Some(&a)], &deck, seed, &mut t);
++                let mut t = DealTally::default();
++                let (llr, is_cont, cont_check) = (llr_file.is_some(), cont.is_some(), has("--cont-check"));
++                let line;
++                let mut diff = 0.0;
++                if cont.is_some() {
++                    let c = make_ctx([a, a], [0, 0], seed, deal, llr, is_cont, cont_check);
++                    let sc = finish(&c, start(&c, &deck), 0, None, true, Some(&mut t));
++                    line = format!(
++                        "{{\"deal\":{deal},\"s0\":{},\"s1\":{},\"searched\":{},\"changed\":{},\"ms\":{:.1}}}\n",
++                        sc[0], sc[1], t.sides[0].searched, t.sides[0].changed, t.sides[0].ms);
++                } else {
++                    let c1 = make_ctx([a, b], [0, 1], seed, deal, llr, is_cont, cont_check);
++                    let s1 = finish(&c1, start(&c1, &deck), 0, None, true, Some(&mut t));
++                    let c2 = make_ctx([b, a], [1, 0], seed, deal, llr, is_cont, cont_check);
++                    let s2 = finish(&c2, start(&c2, &deck), 0, None, true, Some(&mut t));
++                    let (first, second) = ((s1[0] - s1[1]) as f64, (s2[0] - s2[1]) as f64);
++                    diff = (first - second) / 2.0;
++                    let [sa, sb] = &t.sides;
++                    line = format!(
++                        "{{\"deal\":{deal},\"a\":{first},\"b\":{second},\"diff\":{diff},\"searched_a\":{},\"changed_a\":{},\"ms_a\":{:.1},\"searched_b\":{},\"changed_b\":{},\"ms_b\":{:.1}}}\n",
++                        sa.searched, sa.changed, sa.ms, sb.searched, sb.changed, sb.ms);
++                }
+                 if let Some(f) = &file {
+-                    let line = format!(
+-                        "{{\"deal\":{deal},\"a\":{first},\"b\":{second},\"searched\":{},\"changed\":{},\"differs\":{},\"secs\":{:.1}}}\n",
+-                        t.search_ms.len(), t.changed, t.differs, t.search_ms.iter().sum::<f64>() / 1e3);
+                     f.lock().unwrap().write_all(line.as_bytes()).unwrap();
+                 }
++                if let Some(f) = &llr_file {
++                    let text: String = t.llr.iter().map(|(seating, l, lf, o)| {
++                        format!("{{\"deal\":{deal},\"a_team\":{seating},\"llr\":{l:.5},\"llr_floor\":{lf:.5},\"options\":{o}}}\n")
++                    }).collect();
++                    f.lock().unwrap().write_all(text.as_bytes()).unwrap();
++                }
++                if let Some(f) = &cont_file {
++                    f.lock().unwrap().write_all(t.cont.concat().as_bytes()).unwrap();
++                }
+                 let mut all = total.lock().unwrap();
+-                all.deals.push((first - second) / 2.0);
+-                all.search_ms.append(&mut t.search_ms);
+-                all.changed += t.changed;
+-                all.differs += t.differs;
+-                if all.deals.len() % 250 == 0 {
+-                    report(&all, start);
++                all.0.push(diff);
++                for k in 0..2 {
++                    all.1[k].searched += t.sides[k].searched;
++                    all.1[k].changed += t.sides[k].changed;
++                    all.1[k].ms += t.sides[k].ms;
++                }
++                all.2 += t.cont.len();
++                if all.0.len() % 250 == 0 {
++                    report(&all.0, &all.1, all.2, clock);
+                 }
+             });
+         }
+     });
+-    report(&total.lock().unwrap(), start);
++    let all = total.lock().unwrap();
++    report(&all.0, &all.1, all.2, clock);
++}
++
++fn make_ctx<'a>(
++    teams: [&'a Team<'a>; 2], who: [usize; 2], seed: u64, deal: usize, llr: bool, cont: bool, cont_check: bool,
++) -> Ctx<'a> {
++    Ctx { teams, who, seed, deal, llr, cont, cont_check }
+ }
+ 
+-fn report(t: &Tally, start: Instant) {
+-    let n = t.deals.len() as f64;
+-    let mean = t.deals.iter().sum::<f64>() / n;
+-    let var = t.deals.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
++fn report(deals: &[f64], sides: &[Side; 2], overrides: usize, start: Instant) {
++    let n = deals.len() as f64;
++    let mean = deals.iter().sum::<f64>() / n;
++    let var = deals.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
+     let half = 1.96 * (var / n).sqrt();
+-    let mut ms = t.search_ms.clone();
+-    ms.sort_by(f64::total_cmp);
++    let side = |s: &Side| format!(
++        "{:.2}% of {} changed, {:.0} ms",
++        100.0 * s.changed as f64 / s.searched.max(1) as f64, s.searched, s.ms / s.searched.max(1) as f64);
+     println!(
+-        "{n} deals: {mean:+.2} points a round [{:+.2}, {:+.2}], {:.1}% of {} searched moves changed ({:.1}% not as in uniform deals), \
+-         search mean {:.0} p95 {:.0} ms, {:.0} s",
+-        mean - half, mean + half,
+-        100.0 * t.changed as f64 / ms.len() as f64, ms.len(), 100.0 * t.differs as f64 / ms.len() as f64,
+-        ms.iter().sum::<f64>() / ms.len() as f64, ms[(ms.len() as f64 * 0.95) as usize],
+-        start.elapsed().as_secs_f64()
++        "{n} deals: {mean:+.2} points a round [{:+.2}, {:+.2}]; A {}; B {}; {overrides} overrides logged; {:.0} s",
++        mean - half, mean + half, side(&sides[0]), side(&sides[1]), start.elapsed().as_secs_f64()
+     );
+ }
+diff --git a/rust/src/ranges.rs b/rust/src/ranges.rs
+index 8824190..97829ca 100644
+--- a/rust/src/ranges.rs
++++ b/rust/src/ranges.rs
+@@ -1,7 +1,8 @@
+ //! The ranges net (`scripts/train_ranges_net.py`): deals the hidden cards slot by slot,
+ //! each split drawn with the net's chance for it.
+ 
+-use crate::belief::deal_by_slots;
++use crate::belief::{deal_by_slots, deal_by_slots_fixed};
++use crate::cards::Cards;
+ use crate::engine::{Game, View};
+ use crate::features::{featurize, FEATURES};
+ use crate::kernels::{gelu, layer_norm, matmul_f32};
+@@ -72,6 +73,12 @@ impl RangesNet {
+         move |rng| deal_by_slots(v, rng, &mut chance)
+     }
+ 
++    /// Deals for the seat of `v` in which the partner holds `partner`.
++    pub fn dealer_fixed<'a>(&'a self, v: &'a View, partner: Option<Cards>) -> impl FnMut(&mut Rng) -> Game + 'a {
++        let mut chance = self.chances(v);
++        move |rng| deal_by_slots_fixed(v, rng, partner, &mut chance)
++    }
++
+     /// `n` deals for the seat of `v`.
+     pub fn deals(&self, v: &View, n: usize, rng: &mut Rng) -> Vec<Game> {
+         let mut chance = self.chances(v);
+diff --git a/rust/src/search.rs b/rust/src/search.rs
+index bbf7055..6d4ff2f 100644
+--- a/rust/src/search.rs
++++ b/rust/src/search.rs
+@@ -61,6 +61,24 @@ pub fn search_in(
+     nets: &Nets, cfg: &Config, v: &View, ranked: &[Action], seed: u64, deadline: Option<Instant>,
+     deal: &mut dyn FnMut(&mut Rng) -> Game,
+ ) -> Option<Action> {
++    search_full(nets, None, cfg, v, ranked, seed, deadline, deal).map(|f| f.action)
++}
++
++/// What a search found: the move, and its lead and t over the policy's move in the
++/// imagined deals (0, 0 when it keeps the policy's move).
++#[derive(Clone, Copy, Debug)]
++pub struct Found {
++    pub action: Action,
++    pub lead: f64,
++    pub t: f64,
++}
++
++/// `search_in`; the opposing seats of the play-outs use `others` when given.
++pub fn search_full(
++    nets: &Nets, others: Option<&Nets>, cfg: &Config, v: &View, ranked: &[Action], seed: u64,
++    deadline: Option<Instant>, deal: &mut dyn FnMut(&mut Rng) -> Game,
++) -> Option<Found> {
++    let keep = |c: &[Action]| Found { action: c[0], lead: 0.0, t: 0.0 };
+     let candidates = &ranked[..ranked.len().min(cfg.alternatives + 1)];
+     let mut rng = Rng(seed);
+     let mut live: Vec<usize> = (0..candidates.len()).collect();
+@@ -69,7 +87,7 @@ pub fn search_in(
+     for (i, stage) in cfg.stages.iter().enumerate() {
+         let worlds: Vec<Game> = (done..*stage).map(|_| deal(&mut rng)).collect();
+         let moves: Vec<Action> = live.iter().map(|c| candidates[*c]).collect();
+-        let block = play_out(nets, cfg, v.seat, &moves, &worlds, deadline)?;
++        let block = play_out_with(nets, others, cfg, v.seat, &moves, &worlds, deadline)?;
+         for (c, block) in live.iter().zip(block) {
+             values[*c].extend(block);
+         }
+@@ -78,17 +96,20 @@ pub fn search_in(
+             live.retain(|c| *c == 0 || lead(&values[*c], &values[0]).0 >= cfg.min_lead);
+         }
+         if live.len() == 1 {
+-            return Some(candidates[0]);
++            return Some(keep(candidates));
+         }
+     }
+-    let mut best = (0, f64::NEG_INFINITY);
++    let mut best = (0, f64::NEG_INFINITY, 0.0);
+     for c in live.into_iter().skip(1) {
+         let (mean, t) = lead(&values[c], &values[0]);
+         if mean >= cfg.min_lead && t >= cfg.min_t && mean > best.1 {
+-            best = (c, mean);
++            best = (c, mean, t);
+         }
+     }
+-    Some(candidates[best.0])
++    if best.0 == 0 {
++        return Some(keep(candidates));
++    }
++    Some(Found { action: candidates[best.0], lead: best.1, t: best.2 })
+ }
+ 
+ /// Mean of `a - b` and its t-statistic.
+@@ -106,7 +127,17 @@ pub fn play_out(
+     nets: &Nets, cfg: &Config, seat: u8, candidates: &[Action], worlds: &[Game],
+     deadline: Option<Instant>,
+ ) -> Option<Vec<Vec<f64>>> {
+-    let net = if cfg.compressed { &nets.fast } else { &nets.policy };
++    play_out_with(nets, None, cfg, seat, candidates, worlds, deadline)
++}
++
++/// `play_out`; the seats not on `seat`'s team play with `others` when given.
++pub fn play_out_with(
++    nets: &Nets, others: Option<&Nets>, cfg: &Config, seat: u8, candidates: &[Action], worlds: &[Game],
++    deadline: Option<Instant>,
++) -> Option<Vec<Vec<f64>>> {
++    let theirs = others.unwrap_or(nets);
++    // Which nets answer for the actor of run `i`.
++    let team = seat % 2;
+     let mut runs: Vec<PlayOut> = candidates
+         .iter()
+         .flat_map(|c| worlds.iter().map(|w| PlayOut::start(w.clone(), *c)))
+@@ -117,13 +148,17 @@ pub fn play_out(
+             return None;
+         }
+         // The Tichu asks first: they leave their run waiting for a move or finished.
+-        let asking: Vec<usize> =
++        let calls: Vec<usize> =
+             (0..runs.len()).filter(|i| matches!(runs[*i].need, Need::Call(_))).collect();
+-        if !asking.is_empty() {
+-            let rows: Vec<&SparseInput> = asking.iter().map(|i| &runs[*i].question.input).collect();
+-            nets.tichu.logits(&rows, cfg.decile, &mut out, &mut s);
+-            for (i, logits) in asking.iter().zip(out.chunks_exact(2)) {
+-                runs[*i].answer_call(is_call(logits));
++        let (mine, other): (Vec<usize>, Vec<usize>) =
++            calls.into_iter().partition(|i| runs[*i].round.next_actor().0 % 2 == team);
++        for (asking, n) in [(mine, nets), (other, theirs)] {
++            if !asking.is_empty() {
++                let rows: Vec<&SparseInput> = asking.iter().map(|i| &runs[*i].question.input).collect();
++                n.tichu.logits(&rows, cfg.decile, &mut out, &mut s);
++                for (i, logits) in asking.iter().zip(out.chunks_exact(2)) {
++                    runs[*i].answer_call(is_call(logits));
++                }
+             }
+         }
+         let moving: Vec<usize> =
+@@ -134,13 +169,22 @@ pub fn play_out(
+             }
+             continue;
+         }
+-        let rows: Vec<Query> = moving.iter().map(|i| runs[*i].question.query()).collect();
+-        let counts: Vec<usize> = rows.iter().map(|r| r.wanted.len()).collect();
+-        net.logits(&rows, cfg.decile, &mut out, &mut s);
+-        let mut at = 0;
+-        for (i, n) in moving.iter().zip(counts) {
+-            runs[*i].answer_move(&out[at..at + n]);
+-            at += n;
++        // Split before answering: an answered run moves on and may change seat or need.
++        let (mine, other): (Vec<usize>, Vec<usize>) =
++            moving.iter().copied().partition(|i| runs[*i].round.next_actor().0 % 2 == team);
++        for (group, n) in [(mine, nets), (other, theirs)] {
++            if group.is_empty() {
++                continue;
++            }
++            let net = if cfg.compressed { &n.fast } else { &n.policy };
++            let rows: Vec<Query> = group.iter().map(|i| runs[*i].question.query()).collect();
++            let counts: Vec<usize> = rows.iter().map(|r| r.wanted.len()).collect();
++            net.logits(&rows, cfg.decile, &mut out, &mut s);
++            let mut at = 0;
++            for (i, k) in group.iter().zip(counts) {
++                runs[*i].answer_move(&out[at..at + k]);
++                at += k;
++            }
+         }
+     }
+     let team = seat as usize % 2;
