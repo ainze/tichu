@@ -1,6 +1,6 @@
 # ADR-0055: Plays that differ only in suits are one option
 
-- **Status:** Proposed 2026-12-23. Not deployed. The match against ADR-0054's search is running.
+- **Status:** Proposed 2026-12-23. Not deployed. The match found no difference in strength.
 - **Date:** 2026-12-23
 - **Related:** [ADR-0043](0043-concrete-resolver-bomb-preserving-tie-break.md), [ADR-0053](0053-game-review-scores-moves-with-the-value-search.md), [ADR-0054](0054-grandmaster-searches-wider.md)
 
@@ -28,3 +28,8 @@ What this ignores: the nets see exact suits, so play-outs of two twins drift sli
 
 3,843 Decisions searched each way in the same deals, on the desktop: 12% less time
 [9, 14] with the places refilled, 21% [19, 23] had they been left empty.
+
+A match of 4,000 deals, fixed in advance, against ADR-0054's search with twins, both sides
+with the 20M ranges net and the Endgame Solver: **+0.20 points a round [-1.11, +1.52]**, no
+measurable difference. A search took 236 ms on average against 273 (14% less), and 1,367 ms
+against 1,571 at the 95th percentile (13% less), on 8 desktop threads.
