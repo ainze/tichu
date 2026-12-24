@@ -83,7 +83,7 @@ Every response carries an `X-Process-Time-Ms` header. Every error is a `400` wit
     "medium": "cotrain_v8_rulesfix_iter37376",
     "hard": "cotrain_v8_rulesfix_iter37376",
     "master": "cotrain_v8_rulesfix_iter37376",
-    "grandmaster": "cotrain_v8_rulesfix_iter37376+search64+ranges+endgame"
+    "grandmaster": "cotrain_v8_rulesfix_iter37376+search256+ranges+endgame"
   },
   "requires_v7": true,
   "requires_v8": true,

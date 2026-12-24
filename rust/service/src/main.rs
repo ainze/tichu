@@ -5,6 +5,7 @@
 //!   TICHU_MODEL_ID           name of the served net, on /health, /act and /call
 //!   TICHU_SEARCH_WORKERS     searches at once (default: one per core)
 //!   TICHU_SEARCH_TIME_LIMIT  seconds before Grandmaster plays Master's move (10)
+//!   TICHU_SEARCH_WIDE        1 = Grandmaster's wider search (ADR-0054; the image sets it)
 //!   TICHU_REQUIRE_V7, _V8    1 = refuse states without the newer fields
 //!   TICHU_RANGES             ranges net: Grandmaster searches in its deals (unset: uniform
 //!                            deals; the image sets it, ADR-0051)
@@ -114,7 +115,7 @@ async fn main() -> Result<(), String> {
     let workers = number("TICHU_SEARCH_WORKERS", cores as f64)?.max(1.0) as usize;
     let app = Arc::new(App {
         nets: Nets::load(&Weights::load(path.as_ref())?)?,
-        search: Config::default(),
+        search: if flag("TICHU_SEARCH_WIDE") { Config::wide() } else { Config::default() },
         searches: Arc::new(Semaphore::new(workers)),
         time_limit: Duration::from_secs_f64(number("TICHU_SEARCH_TIME_LIMIT", 10.0)?.max(0.0)),
         reviews: Arc::new(Semaphore::new(number("TICHU_REVIEW_WORKERS", 1.0)?.max(1.0) as usize)),
