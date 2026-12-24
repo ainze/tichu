@@ -4,10 +4,14 @@
 //! in the same imagined deals, exactly as the Value Search does (ADR-0049), but every
 //! candidate runs through every deal and all the numbers come back. Each candidate
 //! can also be played once in the real deal, which says whether the result was luck.
+//!
+//! With two seats left nothing is hidden, and every candidate gets its exact result
+//! under best play by both instead (ADR-0056).
 
 use crate::bot::Nets;
 use crate::cards::Kind;
 use crate::cards::{iter, Cards, ALL_CARDS, NO_CARD};
+use crate::endgame::{is_open, is_solvable, open_round, Solver};
 use crate::engine::{Action, Game, Pending, View};
 use crate::search::{is_searched, play_out_starts, Config, Rng, Start};
 use std::time::Instant;
@@ -38,6 +42,8 @@ pub struct Review {
     pub played: usize,
     pub best: usize,
     pub deals: usize,
+    /// The points are the Endgame Solver's, not play-outs by the policy.
+    pub exact: bool,
     /// Per seat and card, the share of the imagined deals where that seat holds it
     /// (0 for the reviewed seat): the opponents' likely cards as the review saw them.
     pub holds: [[f32; 56]; 4],
@@ -101,6 +107,12 @@ pub fn review(
     let mut ranks = vec![rank_of_played];
     ranks.extend((0..ranked.len()).filter(|r| *r != rank_of_played).take(alternatives));
     let choices: Vec<(Choice, usize)> = ranks.iter().map(|r| (Choice::Move(ranked[*r]), *r)).collect();
+    if is_open(v) {
+        // Too long an ending to solve is played out like any other Decision.
+        if let Some(solved) = solve(v, &choices, &ranked, deadline)? {
+            return Ok(solved);
+        }
+    }
 
     let mut rng = Rng(seed);
     let worlds: Vec<Game> = (0..deals.max(1)).map(|_| deal(&mut rng)).collect();
@@ -191,6 +203,66 @@ pub fn review_call(
     score(nets, cfg, v, &choices, &worlds, real, deadline, &start, &real_start)
 }
 
+/// The review with two seats left: every choice's exact result (ADR-0056). A best move
+/// of `ranked` takes the last place when none of `choices` is one. None past the
+/// solver's limit.
+fn solve(
+    v: &View, choices: &[(Choice, usize)], ranked: &[Action], deadline: Option<Instant>,
+) -> Result<Option<Review>, Refusal> {
+    let mut choices = choices.to_vec();
+    let open = open_round(v);
+    let begin = v.public.scores_at_round_start();
+    let sign = if v.seat % 2 == 0 { 1 } else { -1 };
+    let mut solver = Solver::default();
+    if is_solvable(v) {
+        let listed: Vec<Action> = choices
+            .iter()
+            .filter_map(|(c, _)| if let Choice::Move(a) = c { Some(*a) } else { None })
+            .chain(ranked.iter().copied())
+            .collect();
+        let Some(best) = solver.choose(v, listed[0], &listed) else { return Ok(None) };
+        if !choices.iter().any(|(c, _)| *c == Choice::Move(best)) {
+            let rank = find(ranked, &best).expect("every legal move is ranked");
+            if choices.len() > 1 {
+                choices.pop();
+            }
+            choices.push((Choice::Move(best), rank));
+        }
+    }
+    let mut results = Vec::with_capacity(choices.len());
+    for (choice, _) in &choices {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Refusal::Timeout);
+        }
+        let Choice::Move(a) = choice else { unreachable!("calls are not solved") };
+        let mut round = open.clone();
+        let over = match a {
+            _ if round.next_actor().0 == v.seat => round.apply(*a),
+            Action::Bomb(..) => round.interrupt(*a),
+            _ => false, // no bomb: play goes on
+        };
+        let rest = if over { Some(0) } else { solver.value(&round) };
+        let Some(rest) = rest else { return Ok(None) };
+        let s = round.game.public.scores;
+        results.push((sign * (s[0] - begin[0] - (s[1] - begin[1]) + rest)) as f64);
+    }
+    let candidates: Vec<Scored> = choices
+        .iter()
+        .zip(&results)
+        .map(|((choice, rank), x)| {
+            let (lead, t) = paired(&[*x], &results[..1]);
+            let wins = f64::from(u8::from(*x > results[0]));
+            Scored { choice: *choice, policy_rank: *rank, mean: *x, lead, t, wins, real: Some(*x) }
+        })
+        .collect();
+    let best = (0..candidates.len()).fold(0, |b, i| if results[i] > results[b] { i } else { b });
+    let mut holds = [[0f32; 56]; 4];
+    for (seat, hand) in open.game.hands.iter().enumerate().filter(|(s, _)| *s != v.seat as usize) {
+        iter(*hand).for_each(|card| holds[seat][card as usize] = 1.0);
+    }
+    Ok(Some(Review { candidates, played: 0, best, deals: 1, exact: true, holds }))
+}
+
 /// Plays every choice out in every world (and once in the real deal) and compares.
 #[allow(clippy::too_many_arguments)]
 fn score(
@@ -244,7 +316,7 @@ fn score(
     let best = (0..candidates.len())
         .max_by(|a, b| candidates[*a].mean.total_cmp(&candidates[*b].mean).then(b.cmp(a)))
         .unwrap_or(0);
-    Ok(Review { candidates, played: 0, best, deals: worlds.len(), holds })
+    Ok(Review { candidates, played: 0, best, deals: worlds.len(), exact: false, holds })
 }
 
 /// Per world, the Schupfen the policy makes for every seat but `v`'s (empty when the
@@ -638,6 +710,90 @@ mod tests {
         assert!((t - 15.0 / (166.666_666_666_666_66f64.sqrt() / 2.0)).abs() < 1e-9);
         let (m, t) = paired(&[-5.0], &[0.0]);
         assert_eq!((m, t), (-5.0, f64::NEG_INFINITY));
+    }
+
+    /// The ending of a real Game Review: 2 or 3 on lead, partner out first with a Grand
+    /// Tichu, one opponent left. Every lead loses to best play, so none is a mistake.
+    fn two_or_three() -> Game {
+        let set = |cards: &[(u8, u8)]| cards.iter().fold(0, |m: Cards, (r, s)| m | 1 << (s * 13 + r - 2));
+        let me = set(&[(2, 0), (3, 1), (7, 0), (7, 1), (7, 3), (8, 0), (8, 2), (11, 1), (11, 2), (12, 3)]);
+        let kite = set(&[(2, 1), (2, 3), (4, 0), (4, 3), (8, 1), (9, 3), (10, 1), (10, 3), (13, 1), (13, 3)]);
+        let mut p = crate::engine::Public::new(0, [10, 10, 0, 0], [40, 420], Pending::None);
+        p.round_points = [20, 40, 20, -20];
+        p.out_order.push(2);
+        p.out_order.push(3);
+        p.grand = 1 << 2;
+        p.played_by[2] = ALL_CARDS & !me & !kite;
+        Game { hands: [me, kite, 0, 0], public: p, received: [[NO_CARD; 3]; 4] }
+    }
+
+    #[test]
+    fn an_ending_with_two_seats_left_is_solved() {
+        let game = two_or_three();
+        // Whatever the net likes: the verdict is not its business.
+        for seed in 0..4 {
+            let nets = Nets::load(&Weights::random(seed)).unwrap();
+            let v = game.view(0);
+            let mut ranked = Vec::new();
+            nets.act(&v, 9, Some(&mut ranked));
+            for card in [0, 14] {
+                let played = Action::Play(Combo::single(card));
+                let r = review(&nets, &Config::default(), &v, played, &ranked, 3, 64, 1, None, &mut |rng| sample_world(&v, rng), None)
+                    .unwrap();
+                assert!(r.exact);
+                assert_eq!((r.best, r.points_lost()), (0, 0.0));
+                assert!(r.candidates.iter().all(|c| c.mean == 180.0 && c.real == Some(180.0)));
+            }
+        }
+    }
+
+    /// Endings reached by random nets: no result beats the best one, the best move is
+    /// always listed, and a move's result does not depend on what it is compared with.
+    #[test]
+    fn solved_reviews_agree_with_every_move() {
+        let nets = Nets::load(&Weights::random(7)).unwrap();
+        let cfg = Config::default();
+        let (mut seen, mut lost, mut bombs) = (0, 0, 0);
+        for seed in 0..400u64 {
+            let mut round = Round::new(Game::at_schupfen(dealt(seed), [100, 0], 0));
+            loop {
+                let game = round.game.clone();
+                for s in 0..4u8 {
+                    let v = game.view(s);
+                    let small = v.public.hand_sizes.iter().sum::<u8>() <= 9;
+                    if !small || !is_open(&v) || !is_reviewed(&v) {
+                        continue;
+                    }
+                    let mut ranked = Vec::new();
+                    nets.act(&v, 9, Some(&mut ranked));
+                    let run = |a: Action, n| {
+                        review(&nets, &cfg, &v, a, &ranked, n, 4, 1, None, &mut |rng| sample_world(&v, rng), None).unwrap()
+                    };
+                    let played = *ranked.last().unwrap();
+                    let few = run(played, 1);
+                    let all = run(played, ranked.len());
+                    assert_eq!(all.candidates.len(), ranked.len());
+                    assert!(few.exact && few.candidates[0].choice == Choice::Move(played));
+                    if is_solvable(&v) {
+                        assert_eq!(few.points_lost(), all.points_lost());
+                    } else {
+                        bombs += 1;
+                    }
+                    // Alone, a move is worth what it is worth next to the others.
+                    for c in &all.candidates {
+                        let Choice::Move(a) = c.choice else { unreachable!() };
+                        assert_eq!(run(a, 0).candidates[0].mean, c.mean);
+                    }
+                    seen += 1;
+                    lost += usize::from(all.points_lost() > 0.0);
+                }
+                let action = nets.act(&game.view(round.next_actor().0), 9, None).expect("a legal move");
+                if round.apply(action) {
+                    break;
+                }
+            }
+        }
+        assert!(seen > 100 && lost > 10, "seen {seen}, lost {lost}, bombs {bombs}");
     }
 
     #[test]

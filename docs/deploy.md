@@ -5,12 +5,15 @@
 that calls it at `http://tichu-inference:8000`. Images live in ECR repository
 `tichu`. `scripts/deploy.py` (a port of usolan's `scripts/deploy.mjs`) builds,
 pushes and points the service at a new tag. Stdlib Python only, no venv needed.
+It deploys the same tag to the VM and to the [home server](#home-server).
 
 ```powershell
 python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376_b20m            # build HEAD + that export, push, then ask
 python scripts/deploy.py --model cotrain_v8_rulesfix_iter37376_b20m --deploy   # build, push, deploy
 python scripts/deploy.py --tag <yyyyMMdd>-<sha>-cotrain_v8_rulesfix_iter37376_b20m   # promote / roll back, no build
 ```
+
+Add `--target vm` or `--target home` to deploy to one of them only.
 
 - **The image is code + weights.** Code is `HEAD` (a dirty tree is refused;
   a branch other than `main` or behind `origin/main` asks first). Weights are
@@ -120,11 +123,16 @@ If `tichu-bot-wg` is restarted, restart `tichu-bot` after it: a container
 that shares another's network loses it when that one restarts. The website
 plays through the VM meanwhile.
 
-**Deploying.** Set `TICHU_HOME_SSH_HOST` to the ssh alias of the home server
-(root on Unraid). `deploy.py` then deploys to the VM first and the home server
-second (`--target both`, the default when the variable is set), so the home
-server never serves a model the VM does not; the website keeps a home server
-with another `model_id` out of play anyway. `--target home` deploys only
-there. The ECR login for the home pull is made on your machine and used in a
+**Deploying.** `deploy.py` deploys to the VM first and the home server second
+(`--target both`, the default). It reaches the home server through the ssh
+alias `tower` (root on Unraid); override it with `TICHU_HOME_SSH_HOST`. Before
+it builds or changes anything it checks that the home server answers, that
+`tichu-bot-wg` runs, that the token file is there and that the CPU has AVX2. If
+the home server is down, that check stops the deploy; `--target vm` deploys
+without it. If the VM deploy fails, the home server is not touched. If the home
+deploy fails after the VM's, the script prints the `--target home` command that
+brings the home server to the same tag; run it soon, because the website only
+skips a home server with another `model_id`, not one with older code and the
+same model. The ECR login for the home pull is made on your machine and used in a
 throwaway docker config on the server, so the home server holds no AWS
 credentials.
