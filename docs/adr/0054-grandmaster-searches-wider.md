@@ -1,6 +1,6 @@
 # ADR-0054: Grandmaster searches wider, in deals from the 20M ranges net
 
-- **Status:** Proposed 2026-12-23. In the image (not deployed on that date).
+- **Status:** Accepted 2026-12-24. Served from 2026-12-23 20:20Z until a deploy from `main` on 2026-12-24 dropped it.
 - **Date:** 2026-12-23
 - **Related:** [ADR-0049](0049-grandmaster-search-in-a-rust-service.md), [ADR-0051](0051-grandmaster-deals-with-a-ranges-net.md), [ADR-0052](0052-grandmaster-solves-the-last-two-seats.md), [exploration](../notes/2026-12-23-next-steps-exploration.md)
 
@@ -28,5 +28,6 @@ Wide search, 20M net and Endgame Solver together:
 ## Consequences
 
 - A searched move costs 3 to 4 times as much: mean 540 against 165 ms on 4 tower threads.
-  Not timed on the production VM (2 vCPU). A search past `TICHU_SEARCH_TIME_LIMIT` (10 s)
+  On the production VM (2 vCPU) the first 51 searches took 0.93 s on average, p95 about
+  5 s, with 1 timeout; the narrower search took 0.27 s there. A search past `TICHU_SEARCH_TIME_LIMIT` (10 s)
   plays Master's move, so watch `tichu_search_total{outcome="timeout"}` after a deploy.
