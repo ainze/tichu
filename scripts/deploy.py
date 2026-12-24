@@ -1,4 +1,4 @@
-"""Build, push and deploy the inference image to the usolan VM. Stdlib only.
+"""Build, push and deploy the inference image to the usolan VM and the home server. Stdlib only.
 
 Port of usolan's scripts/deploy.mjs. The `tichu-inference` service runs on the
 same VM, in the same compose project (~/usolan/docker-compose.yml), next to
@@ -11,8 +11,8 @@ the Nuxt backend `tichu_production` that calls it.
     python scripts/deploy.py --tag 20261205-7c3ed7b-cotrain_v8_reanchor_all_iter12160
         deploy an existing image (promote / roll back) — no build
     ... --target vm|home|both
-        where to deploy. With TICHU_HOME_SSH_HOST set the default is both, so
-        the home server and the VM always serve the same model.
+        where to deploy. The default is both, so the VM and the home server
+        serve the same version. Use vm when the home server is down.
 
 The image is code (HEAD) + weights (an export dir OUTSIDE the repo, passed as a
 BuildKit named context see rust/Dockerfile). Tags are
@@ -27,6 +27,7 @@ import argparse
 import datetime as dt
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -40,8 +41,8 @@ IMAGE = "tichu"
 PLATFORM = "linux/amd64"  # the VM's arch
 SSH_HOST = os.environ.get("TICHU_SSH_HOST") or os.environ.get("USOLAN_SSH_HOST") or "uso"
 SERVICE = "tichu-inference"
-# The home server (docs/deploy.md → Home server): unset = no home server.
-HOME_SSH_HOST = os.environ.get("TICHU_HOME_SSH_HOST")
+# The home server (docs/deploy.md → Home server).
+HOME_SSH_HOST = os.environ.get("TICHU_HOME_SSH_HOST") or "tower"
 HOME_NAME = "tichu-bot"
 HOME_SIDECAR = os.environ.get("TICHU_HOME_SIDECAR") or "tichu-bot-wg"
 HOME_ENV_FILE = os.environ.get("TICHU_HOME_ENV_FILE") or "/mnt/user/appdata/tichu-bot/bot.env"
@@ -161,6 +162,34 @@ def check_vm_cpu() -> None:
         fail(f"The VM's CPU has no AVX2, which the service needs (or ssh {SSH_HOST} failed):\n{err}")
 
 
+def check_home() -> None:
+    # Before the build and before the VM changes: a home server that can't take
+    # the deploy would otherwise leave the two on different versions.
+    # deploy-home.sh checks the same things again right before it acts.
+    sidecar, env_file = shlex.quote(HOME_SIDECAR), shlex.quote(HOME_ENV_FILE)
+    remote = (
+        f"[ \"$(docker inspect -f '{{{{.State.Running}}}}' {sidecar} 2>/dev/null)\" = true ] || echo NO_SIDECAR; "
+        f"grep -qsE '^TICHU_API_TOKEN=.+' {env_file} || echo NO_ENV_FILE; "
+        "grep -qw avx2 /proc/cpuinfo || echo NO_AVX2; echo CHECKED"
+    )
+    _, out, err = capture(["ssh", "-o", "ConnectTimeout=15", HOME_SSH_HOST, remote], allow_failure=True)
+    found = out.split()
+    problems = []
+    if "CHECKED" not in found:
+        problems.append(f"could not check it over ssh {HOME_SSH_HOST}: {err or 'no output'}")
+    if "NO_SIDECAR" in found:
+        problems.append(f"the WireGuard container {HOME_SIDECAR} is not running")
+    if "NO_ENV_FILE" in found:
+        problems.append(f"{HOME_ENV_FILE} is missing or has no TICHU_API_TOKEN=")
+    if "NO_AVX2" in found:
+        problems.append("its CPU has no AVX2, which the service needs")
+    if problems:
+        fail("The home server can't take this deploy:\n  " + "\n  ".join(problems)
+             + "\nNothing was built or deployed. See docs/deploy.md → Home server, "
+             "or add --target vm to deploy to the VM only.")
+    print(f"==> Home server ({HOME_SSH_HOST}): ready")
+
+
 def report_vm_disk() -> None:
     # The VM's disk is small and every pulled image lands on it. Report only — shown before the build, so Ctrl+C is still cheap.
     ok, out, err = capture(
@@ -232,22 +261,30 @@ def deploy_home(tag: str, password: str) -> tuple[int, dict]:
     return proc.wait(), state
 
 
-def finish_home(tag: str) -> None:
-    password = capture(["aws", "ecr", "get-login-password", "--region", REGION])[1].strip()
+def finish_home(tag: str, *, vm_updated: bool) -> None:
+    split = (
+        f"\n{SERVICE} on the VM already runs {tag}, so the two may now differ. The website skips the home "
+        f"server only if its model differs, not for older code with the same model.\nTry the home server again with: python scripts/deploy.py --target home --tag {tag}"
+        if vm_updated else ""
+    )
+    ok, password, err = capture(["aws", "ecr", "get-login-password", "--region", REGION], allow_failure=True)
+    if not ok:
+        fail(f"Could not get an ECR login for the home server:\n{err}{split}")
     code, state = deploy_home(tag, password)
     prev = state["previous_ref"]
     prev_tag = prev.rsplit(":", 1)[-1] if prev else None
-    rollback = f"Roll back with: python scripts/deploy.py --target home --tag {prev_tag}" if prev_tag else ""
+    only = "" if vm_updated else "--target home "
+    rollback = f"Roll back with: python scripts/deploy.py {only}--tag {prev_tag}" if prev_tag else ""
     if state["no_sidecar"]:
         fail(f"The WireGuard container {HOME_SIDECAR} is not running on the home server. "
-             "Do the one-time home setup in docs/deploy.md. Nothing was changed.")
+             f"Do the one-time home setup in docs/deploy.md. Nothing was changed there.{split}")
     if state["no_env_file"]:
         fail(f"{HOME_ENV_FILE} on the home server is missing or has no TICHU_API_TOKEN=. "
-             "Do the one-time home setup in docs/deploy.md. Nothing was changed.")
+             f"Do the one-time home setup in docs/deploy.md. Nothing was changed there.{split}")
     if code != 0 or not state["healthy"]:
-        fail(f"Home deploy failed (exit {code}).\n{rollback}")
+        fail(f"Home deploy failed (exit {code}).{split}\n{rollback}")
     print(f"\n✔ {HOME_NAME} (home): {prev_tag or '?'} → {tag} (healthy)")
-    if prev_tag and prev_tag != tag:
+    if prev_tag and prev_tag != tag and not vm_updated:
         print(f"  {rollback}")
 
 
@@ -262,13 +299,12 @@ def main() -> None:
     src.add_argument("--tag", help="existing ECR tag to deploy (promote / roll back, no build)")
     p.add_argument("--export-root", type=Path, default=DEFAULT_EXPORT_ROOT, help=f"default {DEFAULT_EXPORT_ROOT}")
     p.add_argument("--deploy", action="store_true", help="deploy after the build without the menu")
-    p.add_argument("--target", choices=("vm", "home", "both"), default="both" if HOME_SSH_HOST else "vm",
-                   help="where to deploy (default: both when TICHU_HOME_SSH_HOST is set, else vm)")
+    p.add_argument("--target", choices=("vm", "home", "both"), default="both",
+                   help="where to deploy (default: both, so they run the same version)")
     args = p.parse_args()
     to_vm = args.target in ("vm", "both")
     to_home = args.target in ("home", "both")
-    if to_home and not HOME_SSH_HOST:
-        fail("--target home/both needs TICHU_HOME_SSH_HOST (the ssh alias of the home server).")
+    where = " and ".join(([f"{SERVICE} (VM)"] if to_vm else []) + ([f"{HOME_NAME} (home)"] if to_home else []))
 
     if args.tag and not TAG_RE.match(args.tag):
         fail(f"Not a valid image tag: {args.tag}")
@@ -293,23 +329,24 @@ def main() -> None:
     do_deploy = not build or args.deploy
     if build and not args.deploy:
         print(f"\nBuild {tag}, then:")
-        where = " and ".join(([SERVICE] if to_vm else []) + ([f"{HOME_NAME} (home)"] if to_home else []))
         print(f"  1) deploy to production ({where})")
         print("  0) build and push only")
         do_deploy = ask("> ") == "1"
 
     if do_deploy:
-        typed = ask(f"\nProduction deploy. Retype the tag to confirm ({tag}): ")
+        typed = ask(f"\nProduction deploy to {where}. Retype the tag to confirm ({tag}): ")
         if typed != tag:
             fail("Tag did not match — nothing built or deployed.")
         if build and to_vm:
             check_vm_cpu()
+        if to_home:
+            check_home()
         if to_vm:
             report_vm_disk()
 
     print(
         f"\n==> {'Build ' + tag if build else 'Image ' + tag}"
-        + (f" → {SERVICE}" if do_deploy else " (build and push only)")
+        + (f" → {where}" if do_deploy else " (build and push only)")
         + ". No more questions from here."
     )
 
@@ -334,23 +371,24 @@ def main() -> None:
         return
 
     if not to_vm:
-        finish_home(tag)
+        finish_home(tag, vm_updated=False)
         return
 
     code, state = deploy(tag)
     prev = state["previous_tag"]
     rollback = f"Roll back with: python scripts/deploy.py --tag {prev}" if prev else ""
+    untouched = " The home server was not touched." if to_home else ""
     if state["missing_key"]:
         fail(f"~/usolan/.env on the VM has no {TAG_KEY}= line. Do the one-time VM setup in docs/deploy.md. Nothing was changed.")
     if state["not_interpolated"]:
         fail(f"~/usolan/docker-compose.yml still hardcodes the {SERVICE} image instead of using ${{{TAG_KEY}}}. "
              "Do the one-time VM setup in docs/deploy.md. Nothing was changed.")
     if code != 0:
-        fail(f"Deploy failed (exit {code}).\n{rollback}")
+        fail(f"Deploy to the VM failed (exit {code}).{untouched}\n{rollback}")
     if not state["healthy"]:
         # Exit 0 without the marker = the remote script ended early (it once
         # did: a stdin-reading command swallowed the rest of `bash -s`).
-        fail(f"The remote script exited 0 but never reported {SERVICE} healthy; the deploy did not complete.\n{rollback}")
+        fail(f"The remote script exited 0 but never reported {SERVICE} healthy; the deploy did not complete.{untouched}\n{rollback}")
 
     print(f"\n✔ {SERVICE}: {prev or '?'} → {tag} (healthy)")
     if prev and prev != tag:
@@ -358,8 +396,9 @@ def main() -> None:
     print("  Check the /health contract above (featurizer_version, requires_v7/v8) matches what tichu-nuxt sends.")
     if to_home:
         # After the VM, so the home server never serves a model the VM does not:
-        # the website keeps a home server with another model out of play anyway.
-        finish_home(tag)
+        # the website keeps a home server with another model (not other code) out of play.
+        finish_home(tag, vm_updated=True)
+        print(f"\n✔ The VM and the home server both run {tag}")
 
 
 if __name__ == "__main__":
