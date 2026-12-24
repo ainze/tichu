@@ -38,6 +38,8 @@ ENV TICHU_RANGES=/app/ranges.safetensors
 # zeros. Set either to 0 to turn it off.
 ENV TICHU_REQUIRE_V7=1
 ENV TICHU_REQUIRE_V8=1
+# Log lines carry this zone's time.
+ENV TZ=Europe/Brussels
 USER 10001
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 CMD ["/tichu-service", "health"]
