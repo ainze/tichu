@@ -549,8 +549,12 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
         .collect();
     let ranges = if app.ranges.is_some() { "+ranges" } else { "" };
     let mut res = Json(json!({
-        "model_id": app.model_id.as_ref().map(|m| format!("{m}+review{}{ranges}", r.deals)),
+        "model_id": app.model_id.as_ref().map(|m| match r.exact {
+            true => format!("{m}+review+endgame"),
+            false => format!("{m}+review{}{ranges}", r.deals),
+        }),
         "deals": r.deals,
+        "exact": r.exact,
         "seed": seed,
         "played": r.played,
         "best": r.best,
