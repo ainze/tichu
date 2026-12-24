@@ -13,6 +13,7 @@
 //!   TICHU_API_TOKEN          when set, /act, /call, /review and /metrics need
 //!                            `Authorization: Bearer <token>`; /health stays open
 //!   PORT                     default 8000
+//!   TZ                       time zone of the log lines (the image sets it; unset: the host's)
 //!
 //! `tichu-service health` prints a running service's /health and fails if it is not
 //! healthy: the image holds nothing else that could ask.
@@ -42,6 +43,16 @@ use tichu_core::wire::{action_to_json, combo_from_json, observation, Observation
 use tichu_core::cards::Cards;
 use tichu_core::{kernels, rule};
 use tokio::sync::Semaphore;
+
+/// The time a log line starts with, such as `2026-12-24 10:01:27 CET`.
+fn stamp(at: &jiff::ZonedDateTime) -> impl std::fmt::Display {
+    at.strftime("%Y-%m-%d %H:%M:%S %Z")
+}
+
+/// Prints one log line, with the time in front: Unraid's log window adds none.
+macro_rules! log {
+    ($($arg:tt)*) => { println!("{} {}", stamp(&jiff::ZonedDateTime::now()), format_args!($($arg)*)) };
+}
 
 /// Each Difficulty and the Skill Decile its net plays at (None = the rule bot).
 const TIERS: [(&str, Option<usize>); 5] = [
@@ -117,13 +128,14 @@ async fn main() -> Result<(), String> {
         },
         metrics: Mutex::default(),
     });
-    println!(
+    std::panic::set_hook(Box::new(|p| log!("{}", p.to_string().replace('\n', " "))));
+    log!(
         "serving model_id={:?} cpu={:?} searches_at_once={workers}",
         app.model_id, kernels::isa()
     );
     let token: Option<Arc<str>> = var("TICHU_API_TOKEN").map(Into::into);
     if token.is_none() {
-        println!("TICHU_API_TOKEN unset: /act, /call, /review and /metrics answer anyone who can reach the port");
+        log!("TICHU_API_TOKEN unset: /act, /call, /review and /metrics answer anyone who can reach the port");
     }
     // The token guards the decisions and the counters; /health stays open so the
     // container's own health check and a deploy can ask it without the secret.
@@ -203,7 +215,7 @@ async fn log_time(ConnectInfo(from): ConnectInfo<SocketAddr>, req: Request, next
     let mut res = next.run(req).await;
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     let note = res.extensions().get::<Note>().map_or(String::new(), |n| format!(" {}", n.0));
-    println!("{from} - \"{method} {uri} {version:?}\" {} {ms:.1}ms{note}", res.status());
+    log!("{from} - \"{method} {uri} {version:?}\" {} {ms:.1}ms{note}", res.status());
     if let Ok(value) = format!("{ms:.1}").parse() {
         res.headers_mut().insert("x-process-time-ms", value);
     }
@@ -310,7 +322,7 @@ async fn act(State(app): State<Arc<App>>, body: Bytes) -> Response {
             }
             Ok(None) => "timeout",
             Err(why) => {
-                eprintln!("search failed, serving the policy's move: {why}");
+                log!("search failed, serving the policy's move: {why}");
                 "error"
             }
         });
@@ -527,7 +539,7 @@ async fn review_decision(State(app): State<Arc<App>>, body: Bytes) -> Response {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": "review timed out"}))).into_response();
         }
         Err(e) => {
-            eprintln!("review failed: {e}");
+            log!("review failed: {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "review failed"}))).into_response();
         }
     };
@@ -714,6 +726,14 @@ mod tests {
     async fn no_token_lets_everyone_through() {
         assert_eq!(status(guarded(None), None).await, StatusCode::OK);
         assert_eq!(status(guarded(None), Some("Bearer anything")).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn log_lines_start_with_local_time() {
+        let at = |t: &str, zone| t.parse::<jiff::Timestamp>().unwrap().in_tz(zone).unwrap();
+        let line = |z| stamp(&z).to_string();
+        assert_eq!(line(at("2026-12-24T09:01:27Z", "Europe/Brussels")), "2026-12-24 10:01:27 CET");
+        assert_eq!(line(at("2026-07-24T09:01:27Z", "Europe/Brussels")), "2026-07-24 11:01:27 CEST");
     }
 
     #[test]
