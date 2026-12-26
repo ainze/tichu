@@ -219,6 +219,80 @@ pub fn action_to_json(a: &Action) -> Value {
     }
 }
 
+/// The move in an `/act` answer: the inverse of `action_to_json`.
+pub fn action_from_json(v: &Value) -> Result<Action> {
+    let slot = |key: &str| card(field(v, key)?);
+    Ok(match field(v, "kind")?.as_str().unwrap_or("") {
+        "Pass" => Action::Pass,
+        "BombInterrupt" => Action::Bomb(seat(field(v, "player")?)?, combo_from_json(field(v, "bomb")?)?),
+        "MahjongWish" => Action::Wish(match v.get("rank") {
+            None | Some(Value::Null) => 0,
+            Some(r) => in_range(r, "wish", 14)?,
+        }),
+        "DragonGive" => Action::Dragon(seat(field(v, "target")?)?),
+        "SchupfenPass" => Action::Schupfen([slot("to_next")?, slot("to_partner")?, slot("to_previous")?]),
+        _ => Action::Play(combo_from_json(v)?),
+    })
+}
+
+/// The `private_state` a client sends for `v`: the inverse of `observation`. `plays`
+/// are the open trick's plays with their seats, oldest first, which the state itself
+/// does not keep.
+pub fn observation_to_json(v: &View, plays: &[(u8, Combo)]) -> Value {
+    let p = v.public;
+    let h = &p.history;
+    let slots = |s: &[u8; 3]| s.iter().map(|c| (*c != NO_CARD).then_some(*c)).collect::<Vec<_>>();
+    let seats = |bits: u8| (0..4u8).filter(|s| bits >> s & 1 == 1).collect::<Vec<_>>();
+    let bits = |m: u16| (0..13).map(|i| (m >> i & 1) as i32).collect::<Vec<_>>();
+    let pending = match &p.pending {
+        Pending::None => Value::Null,
+        Pending::Schupfen(sent) => json!({
+            "kind": "schupfen",
+            "submitted": sent.iter().map(|s| (*s != [NO_CARD; 3]).then(|| slots(s))).collect::<Vec<_>>(),
+        }),
+        Pending::Dragon { winner, points } => json!({"kind": "dragon_give", "winner": winner, "points": points}),
+        Pending::Wish(seat) => json!({"kind": "mahjong_wish", "player": seat}),
+    };
+    json!({
+        "player": v.seat,
+        "hand": iter(v.hand).collect::<Vec<_>>(),
+        "schupfen_received": slots(&v.received),
+        "schupfen_given": slots(&v.given),
+        "public": {
+            "current_player": p.current,
+            "hand_sizes": p.hand_sizes,
+            "scores": p.scores_at_round_start(),
+            "trick": {
+                "leader": p.trick.leader,
+                "passes": seats(p.trick.passes),
+                "plays": plays.iter().map(|(s, c)| json!({"player": s, "combination": combo_to_json(c)})).collect::<Vec<_>>(),
+            },
+            "mahjong_wish": (p.wish != 0).then_some(p.wish),
+            "pending_decision": pending,
+            "out_order": p.out_order.get(),
+            "tichu_callers": seats(p.tichu),
+            "grand_tichu_callers": seats(p.grand),
+            "round_points_by_player": p.round_points,
+            "played_cards_by_player": p.played_by.map(|c| iter(c).collect::<Vec<_>>()),
+            "declined_top_by_player": vec![vec![0; 6]; 4],
+            "lead_summary_by_player": h.lead_summary,
+            "pass_stats_by_player": h.pass_stats,
+            "rich_history": {
+                "declined_ctx": h.declined_ctx.map(|r| r.to_vec()),
+                "declined_counts": h.declined_counts,
+                "declined_lengths": h.declined_lengths,
+                "declined_stake": h.declined_stake,
+                "declined_bomb": h.declined_bomb,
+                "wish_void": h.wish_void.map(bits),
+                "wish_soft": h.wish_soft.map(bits),
+                "lead_high_single": h.lead_high_single,
+                "card_play_order": h.card_play_order.to_vec(),
+                "plays_so_far": h.plays_so_far,
+            },
+        },
+    })
+}
+
 /// Fields that decode to zeros when absent, which strict mode refuses.
 const FEATURE_KEYS: [&str; 5] = [
     "round_points_by_player", "played_cards_by_player", "declined_top_by_player",
